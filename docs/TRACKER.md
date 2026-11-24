@@ -44,7 +44,7 @@ under "Milestones and gates" — that section stays authoritative.)
 | T13 | Tool result formatting | A | todo | — |
 | T14 | Dynamic sandbox manual | A | todo | — |
 | T15 | LLM client, keys, usage | A | done | merged to main (PR #4, merge 1b70613); 72 tests, ruff/mypy clean; ADR-0006 Accepted; particle-1 slot open (shared-pool 429, follow-up) |
-| T16 | Code extractor | A | todo | no dependencies |
+| T16 | Code extractor | A | in-progress | branch feat/agt-extractor off main 1b70613; red-first tests then green: 84 passed incl. 12 extractor tests, ruff/format/mypy clean; ladder per ADR-0004: python fence (closed; unclosed = malformed with partial) -> plain fence -> Hermes `<tool_call>` JSON (trailing-comma repair) -> Anthropic `<invoke>`/`<parameter>` XML (numeric coercion) -> ReAct Action/Action Input (dict form); normalizes `result = name(**args)`; repairs/coercions labeled |
 | T17 | System prompts | A | todo | after T14 |
 | T18 | Agent loop + budget | A | todo | critical path |
 | T19 | MBPP CLI | A | todo | critical path |
