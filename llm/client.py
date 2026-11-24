@@ -163,10 +163,32 @@ def _provider_error_message(response: httpx.Response) -> str:
     if isinstance(payload, dict):
         error = payload.get("error")
         if isinstance(error, dict) and "message" in error:
-            return str(error["message"])
+            return str(error["message"])[:200]
         if isinstance(error, str):
-            return error
+            return error[:200]
     return response.text[:200]
+
+
+def _content_text(content: Any) -> str:
+    """Text from an OpenAI-style message content field.
+
+    A string passes through as-is; None is empty; a list of parts
+    (multimodal / reasoning shapes) contributes only its dict parts
+    with type == "text", each value str()'d and joined; any other
+    shape is empty — never a Python repr no extractor could parse.
+    """
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        texts = [
+            str(part.get("text"))
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        ]
+        return "".join(texts)
+    return ""
 
 
 def _as_int(value: Any, field: str, provider_name: str) -> int:
@@ -467,14 +489,16 @@ class LLMClient:
                         )
                         continue
                     if exc.status == 400 and (
-                        exc.message == "Provider returned error"
+                        "provider returned error" in exc.message.lower()
                     ):
                         # OpenRouter :free endpoints transiently return
                         # 400 "Provider returned error" for upstream
                         # failures; identical payloads succeed on
                         # retry — retry with backoff, capped like
-                        # 5xx. Any other 400 is a real request error
-                        # and fails fast.
+                        # 5xx. The match is a case-insensitive
+                        # substring so one wording change upstream
+                        # cannot disable the retry. Any other 400 is
+                        # a real request error and fails fast.
                         last_rate_limited = False
                         last_failure = "transient provider error (HTTP 400)"
                         backoff_stage += 1
@@ -612,14 +636,18 @@ class LLMClient:
             body["stop"] = list(stop)
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
-        self._request_count += 1
+        # The attempt timeout is computed BEFORE anything is counted:
+        # a deadline exceeded before any HTTP must not count as a
+        # request, and must not force a phantom pace on the next call.
+        timeout = self._attempt_timeout(deadline)
         endpoint = provider.api_url.rstrip("/") + "/chat/completions"
+        self._request_count += 1
         try:
             response = self._http.post(
                 endpoint,
                 json=body,
                 headers={"Authorization": f"Bearer {key}"},
-                timeout=self._attempt_timeout(deadline),
+                timeout=timeout,
             )
         finally:
             # Wall-clock pacing counts every completed exchange —
@@ -661,7 +689,7 @@ class LLMClient:
             )
         message = choice.get("message") or {}
         content = message.get("content")
-        text = "" if content is None else str(content)
+        text = _content_text(content)
         usage = payload.get("usage")
         if isinstance(usage, dict) and usage:
             # Top-level counts only: detail fields (reasoning, cache)

@@ -1359,3 +1359,132 @@ def test_sanity_check_usage_quiet_when_aligned(
     )
     resp = client.generate(_MESSAGES, "zephyr")
     assert sanity_check_usage(resp.text, resp) is None
+
+
+def test_transient_400_gate_is_substring_case_insensitive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: the exact-match gate disabling the retry on one
+    # wording change — a variant message ("Provider returned error:
+    # upstream timeout") must still be retried with the same backoff.
+    scripted = _Scripted()
+    scripted.add(
+        400,
+        {"error": {"message": "Provider returned error: upstream timeout"}},
+    )
+    scripted.add(200, _reply())
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.text == "hi"
+    assert resp.retries == 1
+    assert scripted.auths == ["Bearer sk-a1"] * 2  # same key
+    assert scripted.sleeps == [1.0]  # backoff, not pacing
+
+
+def test_provider_error_message_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: the JSON error branch rendering an unbounded
+    # provider message into the raised LLMError while the text
+    # fallback truncates at 200 — both must truncate alike.
+    scripted = _Scripted()
+    scripted.add(400, {"error": {"message": "x" * 300}})
+    client = _client(
+        scripted, _models_a(), monkeypatch, {"T15_KEY_A1": "sk-a1"}
+    )
+    with pytest.raises(LLMError) as excinfo:
+        client.generate(_MESSAGES, "zephyr")
+    assert str(excinfo.value).count("x") == 200
+
+
+def test_pre_request_deadline_raise_leaves_next_call_unpaced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: a deadline-exceeded raise from _attempt_timeout
+    # BEFORE any HTTP going out counting as a request — the phantom
+    # request must not force a pacing sleep on the next call.
+    scripted = _Scripted()
+    scripted.add(200, _reply())  # consumed by the second call only
+    readings = iter([1000.0, 2000.0])
+
+    def two_phase_clock() -> float:
+        return next(readings, 2000.0)
+
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+        clock=two_phase_clock,
+    )
+    with pytest.raises(LLMDeadlineExceeded):
+        client.generate(_MESSAGES, "zephyr", deadline=1500.0)
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.text == "hi"
+    assert scripted.sleeps == []  # no phantom 4 s pace
+    assert len(scripted.auths) == 1  # exactly one HTTP call
+
+
+def test_content_list_of_parts_joins_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: str() over a multimodal content list — a Python
+    # repr no extractor can parse. Only text parts are joined.
+    scripted = _Scripted()
+    body = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Step one: "},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "https://x/y.png"},
+                        },
+                        {"type": "text", "text": "print(1)"},
+                    ],
+                },
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+    }
+    scripted.add(200, body)
+    client = _client(
+        scripted, _models_a(), monkeypatch, {"T15_KEY_A1": "sk-a1"}
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.text == "Step one: print(1)"
+
+
+def test_content_list_without_text_parts_is_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: a list with no text parts yielding the list
+    # repr as the reply text — the text must be empty instead.
+    scripted = _Scripted()
+    body = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "u"}},
+                    ],
+                },
+                "finish_reason": "length",
+            }
+        ]
+    }
+    scripted.add(200, body)
+    client = _client(
+        scripted, _models_a(), monkeypatch, {"T15_KEY_A1": "sk-a1"}
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.text == ""
