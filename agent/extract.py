@@ -11,7 +11,10 @@ Ladder, first match wins, matches are found inside surrounding prose:
 2. unclosed ```python fence (reply cut mid-block, e.g. by max_tokens)
    -> malformed; the partial code is retained and the truncation is
    reported
-3. closed plain fence without a language tag -> ok
+3. closed plain fence without a language tag -> ok. Parity rule: a
+   tagged fence's closing marker never anchors a plain-fence match —
+   the scan steps over whole tagged fences, so the first genuine
+   plain fence wins and a lone tagged fence is no_block
 4. Hermes `<tool_call>` JSON object with "name" and "arguments" -> ok;
    trailing commas are repaired and every repair is reported
 5. Anthropic `<invoke>`/`<parameter>` XML -> ok; string parameter
@@ -21,6 +24,9 @@ Ladder, first match wins, matches are found inside surrounding prose:
    parses to a JSON object (dict); a non-dict Action Input is
    malformed
 
+An empty block (closed, or cut off before any content) is malformed
+with no salvageable code in every fence shape. A call name that is
+not a Python identifier is malformed in every tool-call dialect.
 Repairs are never silent: each repair or coercion appends a note to
 `explanation`. Fences tagged with languages other than `python` and
 other unrecognized shapes yield `no_block` (nothing to extract).
@@ -34,8 +40,8 @@ from typing import Literal
 Status = Literal["ok", "no_block", "malformed"]
 
 _PY_OPEN = re.compile(r"```python[ \t]*\r?\n")
-_CLOSED_FENCE = re.compile(r"```")
-_PLAIN_FENCE = re.compile(r"```[ \t]*\r?\n(.*?)```", re.DOTALL)
+_FENCE = re.compile(r"```")
+_PLAIN_OPEN = re.compile(r"[ \t]*\r?\n")
 _HERMES = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|\Z)", re.DOTALL)
 _XML_INVOKE = re.compile(
     r"<invoke\s+name=\"([^\"]+)\"\s*>(.*?)</invoke>", re.DOTALL
@@ -87,34 +93,78 @@ def extract_code(text: str) -> ExtractionResult:
 
 
 def _py_fence(text: str) -> ExtractionResult | None:
-    """Closed python fence -> ok; unclosed -> malformed with partial.
+    """Closed python fence -> ok; unclosed or empty -> malformed.
 
     The first ```python opening decides: if it closes, its content is
     the code; if the reply ends first, the partial content is kept as
     malformed (prompts demand one block per step, so we never skip
-    ahead to a later fence).
+    ahead to a later fence). An empty block in either shape is
+    malformed with no salvageable code.
     """
     opening = _PY_OPEN.search(text)
     if opening is None:
         return None
     rest = text[opening.end() :]
-    closing = _CLOSED_FENCE.search(rest)
+    closing = _FENCE.search(rest)
     if closing is not None:
-        return ExtractionResult("ok", rest[: closing.start()].strip(), None)
+        content = rest[: closing.start()].strip()
+        if not content:
+            return ExtractionResult(
+                "malformed",
+                None,
+                "python code block is empty; nothing to execute",
+            )
+        return ExtractionResult("ok", content, None)
+    content = rest.strip()
+    if not content:
+        return ExtractionResult(
+            "malformed",
+            None,
+            "python code block is empty and was cut off before its"
+            " closing fence (reply truncated, e.g. by max_tokens);"
+            " nothing to execute",
+        )
     return ExtractionResult(
         "malformed",
-        rest.strip(),
+        content,
         "python code block was cut off before its closing fence"
         " (reply truncated, e.g. by max_tokens); partial code retained",
     )
 
 
 def _plain_fence(text: str) -> ExtractionResult | None:
-    """Closed fence without a language tag -> ok."""
-    fence = _PLAIN_FENCE.search(text)
-    if fence is None:
-        return None
-    return ExtractionResult("ok", fence.group(1).strip(), None)
+    """Closed plain fence -> ok; parity-checked against tagged fences.
+
+    A tagged fence's closing marker never anchors a plain-fence match:
+    the scan steps over whole tagged fences (opening marker through
+    closing marker) before looking again, so the first GENUINE plain
+    fence wins. A lone tagged fence leaves nothing for this step.
+    """
+    pos = 0
+    while True:
+        opening = text.find("```", pos)
+        if opening == -1:
+            return None
+        plain_open = _PLAIN_OPEN.match(text, opening + 3)
+        if plain_open is None:
+            # Tagged (or inline) marker: skip past this whole fence.
+            closing = text.find("```", opening + 3)
+            if closing == -1:
+                return None
+            pos = closing + 3
+            continue
+        content_start = plain_open.end()
+        closing = text.find("```", content_start)
+        if closing == -1:
+            return None
+        content = text[content_start:closing].strip()
+        if not content:
+            return ExtractionResult(
+                "malformed",
+                None,
+                "fenced code block is empty; nothing to execute",
+            )
+        return ExtractionResult("ok", content, None)
 
 
 def _hermes_json(text: str) -> ExtractionResult | None:
@@ -136,7 +186,7 @@ def _hermes_json(text: str) -> ExtractionResult | None:
                 None,
                 f"unparseable tool-call JSON: {err}",
             )
-        note = "repaired trailing comma in tool-call JSON"
+        note = "repaired trailing comma(s) in tool-call JSON"
     name = payload.get("name") if isinstance(payload, dict) else None
     arguments = payload.get("arguments") if isinstance(payload, dict) else None
     if not isinstance(name, str) or not isinstance(arguments, dict):
@@ -146,6 +196,8 @@ def _hermes_json(text: str) -> ExtractionResult | None:
             'tool-call JSON must hold a string "name" and an object'
             ' "arguments"',
         )
+    if not name.isidentifier():
+        return _reject_name(name)
     return ExtractionResult("ok", _normalize_call(name, arguments), note)
 
 
@@ -155,9 +207,17 @@ def _anthropic_xml(text: str) -> ExtractionResult | None:
     if match is None:
         return None
     name = match.group(1)
+    if not name.isidentifier():
+        return _reject_name(name)
     arguments: dict[str, object] = {}
     notes: list[str] = []
+    seen: set[str] = set()
     for param_name, raw in _XML_PARAM.findall(match.group(2)):
+        if param_name in seen:
+            notes.append(
+                f"duplicate parameter '{param_name}'; the last value wins"
+            )
+        seen.add(param_name)
         value, kind = _coerce_number(raw.strip())
         arguments[param_name] = value
         if kind is not None:
@@ -186,12 +246,15 @@ def _react(text: str) -> ExtractionResult:
     if action is None and action_input is None:
         return ExtractionResult("no_block", None, None)
     if action is None or action_input is None:
-        missing = "Action Input" if action is None else "Action"
+        missing = "Action" if action is None else "Action Input"
         return ExtractionResult(
             "malformed",
             None,
             f"ReAct block is missing the {missing} line",
         )
+    name = action.group(1).strip()
+    if not name.isidentifier():
+        return _reject_name(name)
     try:
         payload = json.loads(action_input.group(1).strip())
     except json.JSONDecodeError as err:
@@ -209,8 +272,25 @@ def _react(text: str) -> ExtractionResult:
         )
     return ExtractionResult(
         "ok",
-        _normalize_call(action.group(1).strip(), payload),
+        _normalize_call(name, payload),
         None,
+    )
+
+
+def _short(value: str) -> str:
+    """repr(), truncated to 40 characters for explanation messages."""
+    shown = repr(value)
+    if len(shown) > 40:
+        shown = shown[:37] + "..."
+    return shown
+
+
+def _reject_name(name: str) -> ExtractionResult:
+    """Malformed result for a call name that is not an identifier."""
+    return ExtractionResult(
+        "malformed",
+        None,
+        f"invalid tool name {_short(name)}: not a Python identifier",
     )
 
 

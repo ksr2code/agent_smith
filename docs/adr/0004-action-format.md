@@ -65,6 +65,11 @@ Repairs are always labeled.
   dropping the step outright.
 - Tool-call JSON that fails to parse even after trailing-comma repair
   is `malformed` with the parser's failure reason in `explanation`.
+- An empty block is `malformed` with no salvageable code; a tagged
+  fence's closing marker never anchors a plain-fence match (the first
+  genuine plain fence wins; a lone tagged fence is `no_block`); and a
+  call name that is not a Python identifier is `malformed` in every
+  tool-call dialect.
 - Fences tagged with languages other than python and other
   unrecognized shapes are `no_block` (nothing to extract) rather than
   guesses.

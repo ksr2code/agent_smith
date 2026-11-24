@@ -191,3 +191,158 @@ def test_unparseable_json_after_repair_is_malformed() -> None:
     assert result.code is None
     assert result.explanation is not None
     assert "unparseable" in result.explanation.lower()
+
+
+def test_tagged_fence_closing_never_anchors_plain_fence() -> None:
+    reply = (
+        "Here is the data:\n"
+        "\n"
+        "```json\n"
+        '{"records": [1, 2, 3]}\n'
+        "```\n"
+        "\n"
+        "Now the step that runs on it:\n"
+        "\n"
+        "```\n"
+        "total = sum(records)\n"
+        "print(total)\n"
+        "```\n"
+    )
+    result = extract_code(reply)
+    assert result.status == "ok"
+    assert result.code == "total = sum(records)\nprint(total)"
+
+
+def test_lone_tagged_fence_is_no_block() -> None:
+    reply = (
+        "Here is the parsed payload:\n"
+        "\n"
+        "```json\n"
+        '{"records": [1, 2, 3]}\n'
+        "```\n"
+        "\n"
+        "The records look good, so I will continue."
+    )
+    result = extract_code(reply)
+    assert result.status == "no_block"
+    assert result.code is None
+
+
+def test_empty_closed_python_fence_is_malformed() -> None:
+    result = extract_code("```python\n```\n")
+    assert result.status == "malformed"
+    assert result.code is None
+    assert "empty" in result.explanation.lower()
+
+
+def test_empty_unclosed_python_fence_is_malformed() -> None:
+    result = extract_code("```python\n")
+    assert result.status == "malformed"
+    assert result.code is None
+    assert "empty" in result.explanation.lower()
+    assert "cut off" in result.explanation.lower()
+
+
+def test_empty_plain_fence_is_malformed() -> None:
+    result = extract_code("```\n```\n")
+    assert result.status == "malformed"
+    assert result.code is None
+    assert "empty" in result.explanation.lower()
+
+
+def test_react_non_dict_action_input_is_malformed() -> None:
+    reply = "Action: run_tests\nAction Input: [1, 2]"
+    result = extract_code(reply)
+    assert result.status == "malformed"
+    assert result.code is None
+    assert result.explanation is not None
+    assert "JSON object" in result.explanation
+    assert "list" in result.explanation
+
+
+def test_react_missing_line_is_malformed() -> None:
+    action_only = "Thought: run the suite.\nAction: run_tests"
+    result = extract_code(action_only)
+    assert result.status == "malformed"
+    assert result.code is None
+    assert "Action Input" in result.explanation
+
+    input_only = 'Action Input: {"code": "print(1)"}'
+    result = extract_code(input_only)
+    assert result.status == "malformed"
+    assert result.code is None
+    assert "Action" in result.explanation
+
+
+def test_crlf_fences_parse() -> None:
+    py_reply = "Thought:\r\n\r\n```python\r\nprint(1)\r\n```\r\nDone."
+    result = extract_code(py_reply)
+    assert result.status == "ok"
+    assert result.code == "print(1)"
+
+    plain_reply = "Step:\r\n\r\n```\r\nx = 1\r\nprint(x)\r\n```\r\n"
+    result = extract_code(plain_reply)
+    assert result.status == "ok"
+    assert result.code == "x = 1\r\nprint(x)"
+
+
+def test_hermes_non_dict_payload_is_malformed() -> None:
+    reply = "<tool_call>\n[1, 2, 3]\n</tool_call>"
+    result = extract_code(reply)
+    assert result.status == "malformed"
+    assert result.code is None
+    assert result.explanation is not None
+    assert "arguments" in result.explanation
+
+
+def test_xml_exponent_coerces_to_float() -> None:
+    reply = (
+        '<invoke name="run_tests">\n'
+        '<parameter name="delay">2.5e3</parameter>\n'
+        "</invoke>"
+    )
+    result = extract_code(reply)
+    assert result.status == "ok"
+    assert result.code == "result = run_tests(**{'delay': 2500.0})"
+    assert result.explanation is not None
+    assert "delay" in result.explanation
+    assert "float" in result.explanation
+
+
+def test_react_trailing_period_name_is_malformed() -> None:
+    reply = 'Action: run_tests.\nAction Input: {"code": "print(1)"}'
+    result = extract_code(reply)
+    assert result.status == "malformed"
+    assert result.code is None
+    assert result.explanation is not None
+    assert "'run_tests.'" in result.explanation
+    assert "identifier" in result.explanation.lower()
+
+
+def test_hermes_dotted_name_is_malformed() -> None:
+    reply = (
+        "<tool_call>\n"
+        '{"name": "tools.run", "arguments": {"code": "print(1)"}}\n'
+        "</tool_call>"
+    )
+    result = extract_code(reply)
+    assert result.status == "malformed"
+    assert result.code is None
+    assert result.explanation is not None
+    assert "'tools.run'" in result.explanation
+    assert "identifier" in result.explanation.lower()
+
+
+def test_xml_duplicate_parameter_is_reported() -> None:
+    reply = (
+        '<invoke name="run_tests">\n'
+        '<parameter name="timeout">10</parameter>\n'
+        '<parameter name="timeout">20</parameter>\n'
+        "</invoke>"
+    )
+    result = extract_code(reply)
+    assert result.status == "ok"
+    assert result.code == "result = run_tests(**{'timeout': 20})"
+    assert result.explanation is not None
+    assert "timeout" in result.explanation
+    assert "duplicate" in result.explanation.lower()
