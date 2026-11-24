@@ -6,7 +6,9 @@ trailing-comma repair, XML numeric coercion, ReAct dict input, empty
 text, fences inside prose, first-fence-wins, and unparseable JSON.
 """
 
+import ast
 import dataclasses
+import re
 
 import pytest
 
@@ -473,3 +475,33 @@ def test_react_keyword_action_name_is_malformed() -> None:
     assert result.explanation is not None
     assert "'for'" in result.explanation
     assert "keyword" in result.explanation.lower()
+
+
+def test_xml_plus_signed_numbers_coerce() -> None:
+    reply = (
+        '<invoke name="run_tests">\n'
+        '<parameter name="count">+5</parameter>\n'
+        '<parameter name="ratio">+1.5</parameter>\n'
+        "</invoke>"
+    )
+    result = extract_code(reply)
+    assert result.status == "ok"
+    assert result.code == "result = run_tests(**{'count': 5, 'ratio': 1.5})"
+    assert result.explanation is not None
+    assert "count" in result.explanation
+    assert "ratio" in result.explanation
+
+
+def test_short_truncation_keeps_repr_well_formed() -> None:
+    name = "x" * 35 + "\\" + "y" * 5
+    reply = f"Action: {name}\nAction Input: {{}}"
+    result = extract_code(reply)
+    assert result.status == "malformed"
+    assert result.explanation is not None
+    match = re.search(r"invalid tool name (.*?): not", result.explanation)
+    assert match is not None
+    shown = match.group(1)
+    assert shown.count("\\") % 2 == 0  # no dangling escape
+    quoted = shown[: shown.index("'", 1) + 1]  # repr token w/o ellipsis
+    parsed = ast.literal_eval(quoted)
+    assert name.startswith(parsed)

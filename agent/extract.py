@@ -70,8 +70,8 @@ _XML_PARAM = re.compile(
 )
 _REACT_ACTION = re.compile(r"^Action:[ \t]*(.+?)[ \t]*$", re.MULTILINE)
 _REACT_INPUT = re.compile(r"^Action Input:[ \t]*(.+?)[ \t]*$", re.MULTILINE)
-_INT_LITERAL = re.compile(r"-?\d+")
-_FLOAT_LITERAL = re.compile(r"-?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?")
+_INT_LITERAL = re.compile(r"[+-]?\d+")
+_FLOAT_LITERAL = re.compile(r"[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?")
 
 
 @dataclass(frozen=True)
@@ -385,11 +385,21 @@ def _reject_non_finite() -> ExtractionResult:
 
 
 def _short(value: str) -> str:
-    """repr(), truncated to 40 characters for explanation messages."""
-    shown = repr(value)
-    if len(shown) > 40:
-        shown = shown[:37] + "..."
-    return shown
+    """Well-formed repr(), at most 40 characters, ellipsis-marked.
+
+    Truncating the repr could cut an escape sequence in half and
+    produce a misleading explanation; truncating the raw string
+    FIRST keeps the repr well-formed.
+    """
+    if len(repr(value)) <= 37:
+        return repr(value)
+    cut = len(value)
+    while cut > 0:
+        shown = repr(value[:cut])
+        if len(shown) <= 37:
+            return shown + "..."
+        cut -= 1
+    return "..."
 
 
 def _reject_name(name: str) -> ExtractionResult:

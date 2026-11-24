@@ -140,10 +140,13 @@ class _Provider:
 def _parse_env_file(path: Path) -> dict[str, str]:
     """Stdlib-only .env parsing: KEY=VALUE lines, quotes stripped.
     (Kept simple on purpose: the value is split on the FIRST '=' and
-    only whole surrounding quotes are stripped.)"""
+    only whole surrounding quotes are stripped. An optional leading
+    'export ' is accepted; inline comments are not supported.)"""
     values: dict[str, str] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
+        if line.startswith("export "):
+            line = line[7:].lstrip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         name, _, value = line.partition("=")
@@ -272,6 +275,8 @@ class LLMClient:
             env_names = item.get("keys_env", [])
             if not isinstance(name, str) or not isinstance(api_url, str):
                 raise LLMError("models_json: provider needs name + api_url")
+            if name in by_name:
+                raise LLMError(f"models_json: duplicate provider '{name}'")
             if not isinstance(env_names, list):
                 raise LLMError("models_json: bad keys_env type")
             keys = [
@@ -306,6 +311,7 @@ class LLMClient:
         raw_models = data.get("models", [])
         if not isinstance(raw_models, list):
             raise LLMError("models_json: 'models' must be a list")
+        seen_canonical: set[str] = set()
         for entry in raw_models:
             if not isinstance(entry, dict):
                 raise LLMError("models_json: model entries must be objects")
@@ -315,6 +321,11 @@ class LLMClient:
                 raise LLMError(
                     "models_json: model needs canonical + providers"
                 )
+            if canonical in seen_canonical:
+                raise LLMError(
+                    f"models_json: duplicate canonical model '{canonical}'"
+                )
+            seen_canonical.add(canonical)
             for provider_name, alias in mapping.items():
                 target = by_name.get(provider_name)
                 if target is None or not isinstance(alias, str):
@@ -516,7 +527,7 @@ class LLMClient:
                         f"provider '{provider.name}' rejected the "
                         f"request: {exc.message}"
                     ) from None
-                except httpx.TransportError as exc:
+                except (httpx.TransportError, httpx.DecodingError) as exc:
                     retries += 1
                     last_rate_limited = False
                     last_failure = f"transport error ({type(exc).__name__})"
@@ -576,7 +587,7 @@ class LLMClient:
                             f"'{model}' (last failure: HTTP "
                             f"{exc.status}: {exc.message})"
                         ) from None
-                    except httpx.TransportError as exc:
+                    except (httpx.TransportError, httpx.DecodingError) as exc:
                         retries += 1
                         raise LLMError(
                             f"all providers exhausted for model "
