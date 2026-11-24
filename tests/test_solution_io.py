@@ -95,7 +95,9 @@ def test_load_task_dispatches_swebench_by_instance_id(tmp_path: Path) -> None:
     data = {
         "instance_id": "sympy__sympy-14711",
         "problem_statement": "vector add 0 error\n```python\r\nimport sympy",
-        "docker_image": "swebench/sweb.eval.x86_64.sympy_1776_sympy-14711:latest",
+        "docker_image": (
+            "swebench/sweb.eval.x86_64.sympy_1776_sympy-14711:latest"
+        ),
         "eval_script": "#!/bin/bash\nset -uxo pipefail\n",
         "hints_text": "",
         "repo": "sympy/sympy",
