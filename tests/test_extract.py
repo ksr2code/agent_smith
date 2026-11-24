@@ -346,3 +346,130 @@ def test_xml_duplicate_parameter_is_reported() -> None:
     assert result.explanation is not None
     assert "timeout" in result.explanation
     assert "duplicate" in result.explanation.lower()
+
+
+def test_xml_entities_decode_before_coercion() -> None:
+    reply = (
+        '<invoke name="run_tests">\n'
+        '<parameter name="code">'
+        "if a &lt; b &amp;&amp; c: print(&quot;hi&quot;)"
+        "</parameter>\n"
+        "</invoke>"
+    )
+    result = extract_code(reply)
+    assert result.status == "ok"
+    assert result.code == (
+        "result = run_tests(**{'code': 'if a < b && c: print(\"hi\")'})"
+    )
+
+
+def test_hermes_trailing_comma_repair_is_string_safe() -> None:
+    reply = (
+        "<tool_call>\n"
+        '{"name": "run_tests", "arguments": '
+        '{"code": "d = {\'a\': 1,}",},}\n'
+        "</tool_call>"
+    )
+    result = extract_code(reply)
+    assert result.status == "ok"
+    assert result.code == ("result = run_tests(**{'code': \"d = {'a': 1,}\"})")
+    assert result.explanation is not None
+    assert "trailing comma" in result.explanation.lower()
+
+
+def test_react_multiline_action_input() -> None:
+    reply = (
+        "Thought: run the suite.\n"
+        "Action: run_tests\n"
+        "Action Input: {\n"
+        '  "code": "print(1)",\n'
+        '  "timeout": 10\n'
+        "}\n"
+        "Then the observation comes back."
+    )
+    result = extract_code(reply)
+    assert result.status == "ok"
+    assert result.code == (
+        "result = run_tests(**{'code': 'print(1)', 'timeout': 10})"
+    )
+    assert result.explanation is None
+
+
+def test_indented_python_fence_is_dedented() -> None:
+    reply = (
+        "Steps:\n"
+        "  1. Prepare the helper:\n"
+        "  ```python\n"
+        "  def double(x):\n"
+        "      return x * 2\n"
+        "  ```\n"
+        "  2. Run it.\n"
+    )
+    result = extract_code(reply)
+    assert result.status == "ok"
+    assert result.code == "def double(x):\n    return x * 2"
+
+
+def test_python_tag_capitalized_and_spaced() -> None:
+    for opener in ("```Python\n", "```python3\n", "``` python\n"):
+        reply = opener + "print(1)\n```\n"
+        result = extract_code(reply)
+        assert result.status == "ok", opener
+        assert result.code == "print(1)", opener
+
+
+def test_python3_tagged_fence_wins_over_later_plain() -> None:
+    reply = (
+        "```python3\n"
+        "x = 1\n"
+        "print(x)\n"
+        "```\n"
+        "\n"
+        "Next, a plain block:\n"
+        "\n"
+        "```\n"
+        "y = 2\n"
+        "print(y)\n"
+        "```\n"
+    )
+    result = extract_code(reply)
+    assert result.status == "ok"
+    assert result.code == "x = 1\nprint(x)"
+    assert "y = 2" not in (result.code or "")
+
+
+def test_antml_namespaced_single_quoted_invoke() -> None:
+    reply = (
+        "<antml:invoke name='run_tests'>\n"
+        "<antml:parameter name='timeout'>30</antml:parameter>\n"
+        "</antml:invoke>"
+    )
+    result = extract_code(reply)
+    assert result.status == "ok"
+    assert result.code == "result = run_tests(**{'timeout': 30})"
+    assert result.explanation is not None
+    assert "timeout" in result.explanation
+
+
+def test_hermes_non_finite_number_is_malformed() -> None:
+    reply = (
+        "<tool_call>\n"
+        '{"name": "run_tests", "arguments": '
+        '{"code": "print(1)", "weight": NaN}}\n'
+        "</tool_call>"
+    )
+    result = extract_code(reply)
+    assert result.status == "malformed"
+    assert result.code is None
+    assert result.explanation is not None
+    assert "non-finite" in result.explanation.lower()
+
+
+def test_react_keyword_action_name_is_malformed() -> None:
+    reply = 'Action: for\nAction Input: {"code": "print(1)"}'
+    result = extract_code(reply)
+    assert result.status == "malformed"
+    assert result.code is None
+    assert result.explanation is not None
+    assert "'for'" in result.explanation
+    assert "keyword" in result.explanation.lower()

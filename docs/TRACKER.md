@@ -44,7 +44,7 @@ under "Milestones and gates" — that section stays authoritative.)
 | T13 | Tool result formatting | A | todo | — |
 | T14 | Dynamic sandbox manual | A | todo | — |
 | T15 | LLM client, keys, usage | A | done | merged to main (PR #4, merge 1b70613); 72 tests, ruff/mypy clean; ADR-0006 Accepted; particle-1 slot open (shared-pool 429, follow-up) |
-| T16 | Code extractor | A | in-progress | branch feat/agt-extractor off main 1b70613; red-first tests then green: 97 passed incl. 25 extractor tests, ruff/format/mypy clean; review round 1 applied (fence parity, empty blocks malformed, identifier-only call names); ladder per ADR-0004: python fence (closed; unclosed = malformed with partial) -> plain fence -> Hermes `<tool_call>` JSON (trailing-comma repair) -> Anthropic `<invoke>`/`<parameter>` XML (numeric coercion) -> ReAct Action/Action Input (dict form); normalizes `result = name(**args)`; repairs/coercions labeled |
+| T16 | Code extractor | A | in-progress | branch feat/agt-extractor off main 1b70613; red-first tests then green: 106 passed incl. 34 extractor tests, ruff/format/mypy/flake8 clean; review rounds 1-3 applied (fence parity, empty blocks, string-safe repairs, entity decoding, dedent, tag/attr leniency, non-finite + keyword rejects); ladder per ADR-0004: python fence (closed; unclosed = malformed with partial) -> plain fence -> Hermes `<tool_call>` JSON (trailing-comma repair) -> Anthropic `<invoke>`/`<parameter>` XML (numeric coercion) -> ReAct Action/Action Input (dict form, multi-line OK); normalizes `result = name(**args)`; repairs/coercions labeled |
 | T17 | System prompts | A | todo | after T14 |
 | T18 | Agent loop + budget | A | todo | critical path |
 | T19 | MBPP CLI | A | todo | critical path |

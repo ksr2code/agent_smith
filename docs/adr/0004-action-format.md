@@ -73,3 +73,20 @@ Repairs are always labeled.
 - Fences tagged with languages other than python and other
   unrecognized shapes are `no_block` (nothing to extract) rather than
   guesses.
+
+## Amendment (2026-11-24, extractor review round 3 — pre-ratification)
+
+- XML parameter values are entity-decoded (`html.unescape`) before
+  numeric coercion.
+- The trailing-comma repair is string-aware: comma-plus-brace
+  sequences inside string literals are never mutated.
+- ReAct Action Input may span multiple lines; the first JSON value
+  wins and trailing prose is ignored.
+- Uniformly-indented fence content is dedented (common prefix only)
+  so list-nested blocks extract clean top-level code.
+- Accepted python-tag spellings: python, python3, py —
+  case-insensitive, optional spaces after the marker; invoke and
+  parameter tags accept an optional `antml:` prefix and single-quoted
+  name attributes.
+- Non-finite numbers (NaN/Infinity) in arguments and keyword tool
+  names are `malformed` in every tool-call dialect.

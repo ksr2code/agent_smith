@@ -7,51 +7,69 @@ normalizes every tool-call dialect to one executable line,
 
 Ladder, first match wins, matches are found inside surrounding prose:
 
-1. closed ```python fence -> ok
-2. unclosed ```python fence (reply cut mid-block, e.g. by max_tokens)
-   -> malformed; the partial code is retained and the truncation is
-   reported
-3. closed plain fence without a language tag -> ok. Parity rule: a
-   tagged fence's closing marker never anchors a plain-fence match —
-   the scan steps over whole tagged fences, so the first genuine
-   plain fence wins and a lone tagged fence is no_block
-4. Hermes `<tool_call>` JSON object with "name" and "arguments" -> ok;
-   trailing commas are repaired and every repair is reported
-5. Anthropic `<invoke>`/`<parameter>` XML -> ok; string parameter
-   values that are pure integers or floats are coerced to numbers and
-   every coercion is reported
-6. ReAct `Action:` / `Action Input:` lines -> ok when the Action Input
-   parses to a JSON object (dict); a non-dict Action Input is
-   malformed
+1. closed python-tagged fence (```python / ```python3 / ```py, any
+   case, optional spaces after the marker) -> ok; uniformly-indented
+   content is dedented (common prefix only, relative structure kept)
+2. unclosed python-tagged fence (reply cut mid-block, e.g. by
+   max_tokens) -> malformed; the partial code is retained and the
+   truncation is reported
+3. closed plain fence without a language tag -> ok, dedented the same
+   way. Parity rule: a tagged fence's closing marker never anchors a
+   plain-fence match — the scan steps over whole tagged fences, so
+   the first genuine plain fence wins and a lone tagged fence is
+   no_block
+4. Hermes `<tool_call>` JSON object with "name" and "arguments" ->
+   ok; trailing commas OUTSIDE string literals are repaired (the
+   repair is string-aware) and every repair is reported
+5. Anthropic `<invoke>`/`<parameter>` XML (optional `antml:` prefix
+   on the tags, single- or double-quoted names) -> ok; parameter
+   values are entity-decoded (html.unescape), then string values that
+   are pure integers or floats are coerced to numbers — every
+   coercion is reported
+6. ReAct `Action:` / `Action Input:` lines -> ok when the Action
+   Input parses to a JSON object (dict); the input may span multiple
+   lines (the first JSON value wins, trailing prose is ignored); a
+   non-dict Action Input is malformed
 
 An empty block (closed, or cut off before any content) is malformed
 with no salvageable code in every fence shape. A call name that is
-not a Python identifier is malformed in every tool-call dialect.
-Repairs are never silent: each repair or coercion appends a note to
-`explanation`. Fences tagged with languages other than `python` and
-other unrecognized shapes yield `no_block` (nothing to extract).
+not a Python identifier, or is a Python keyword, is malformed in
+every tool-call dialect; so are non-finite numbers (NaN/Infinity)
+inside the arguments. Repairs are never silent: each repair or
+coercion appends a note to `explanation`. Fences tagged with other
+languages and other unrecognized shapes yield `no_block` (nothing to
+extract).
 """
 
+import html
 import json
+import keyword
+import math
 import re
+import textwrap
 from dataclasses import dataclass
 from typing import Literal
 
 Status = Literal["ok", "no_block", "malformed"]
 
-_PY_OPEN = re.compile(r"```python[ \t]*\r?\n")
+_PY_OPEN = re.compile(
+    r"```[ \t]*(python3|python|py)[ \t]*\r?\n", re.IGNORECASE
+)
 _FENCE = re.compile(r"```")
 _PLAIN_OPEN = re.compile(r"[ \t]*\r?\n")
 _HERMES = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|\Z)", re.DOTALL)
 _XML_INVOKE = re.compile(
-    r"<invoke\s+name=\"([^\"]+)\"\s*>(.*?)</invoke>", re.DOTALL
+    r"<(?:antml:)?invoke\s+name=[\"']([^\"']+)[\"']\s*>"
+    r"(.*?)</(?:antml:)?invoke>",
+    re.DOTALL,
 )
 _XML_PARAM = re.compile(
-    r"<parameter\s+name=\"([^\"]+)\">(.*?)</parameter>", re.DOTALL
+    r"<(?:antml:)?parameter\s+name=[\"']([^\"']+)[\"']>"
+    r"(.*?)</(?:antml:)?parameter>",
+    re.DOTALL,
 )
 _REACT_ACTION = re.compile(r"^Action:[ \t]*(.+?)[ \t]*$", re.MULTILINE)
 _REACT_INPUT = re.compile(r"^Action Input:[ \t]*(.+?)[ \t]*$", re.MULTILINE)
-_TRAILING_COMMA = re.compile(r",\s*([}\]])")
 _INT_LITERAL = re.compile(r"-?\d+")
 _FLOAT_LITERAL = re.compile(r"-?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?")
 
@@ -107,7 +125,7 @@ def _py_fence(text: str) -> ExtractionResult | None:
     rest = text[opening.end() :]
     closing = _FENCE.search(rest)
     if closing is not None:
-        content = rest[: closing.start()].strip()
+        content = _clean_block(rest[: closing.start()])
         if not content:
             return ExtractionResult(
                 "malformed",
@@ -157,7 +175,7 @@ def _plain_fence(text: str) -> ExtractionResult | None:
         closing = text.find("```", content_start)
         if closing == -1:
             return None
-        content = text[content_start:closing].strip()
+        content = _clean_block(text[content_start:closing])
         if not content:
             return ExtractionResult(
                 "malformed",
@@ -177,7 +195,7 @@ def _hermes_json(text: str) -> ExtractionResult | None:
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError:
-        repaired = _TRAILING_COMMA.sub(r"\1", raw)
+        repaired = _repair_trailing_commas(raw)
         try:
             payload = json.loads(repaired)
         except json.JSONDecodeError as err:
@@ -196,8 +214,10 @@ def _hermes_json(text: str) -> ExtractionResult | None:
             'tool-call JSON must hold a string "name" and an object'
             ' "arguments"',
         )
-    if not name.isidentifier():
+    if not _usable_name(name):
         return _reject_name(name)
+    if _find_non_finite(arguments):
+        return _reject_non_finite()
     return ExtractionResult("ok", _normalize_call(name, arguments), note)
 
 
@@ -207,7 +227,7 @@ def _anthropic_xml(text: str) -> ExtractionResult | None:
     if match is None:
         return None
     name = match.group(1)
-    if not name.isidentifier():
+    if not _usable_name(name):
         return _reject_name(name)
     arguments: dict[str, object] = {}
     notes: list[str] = []
@@ -218,7 +238,7 @@ def _anthropic_xml(text: str) -> ExtractionResult | None:
                 f"duplicate parameter '{param_name}'; the last value wins"
             )
         seen.add(param_name)
-        value, kind = _coerce_number(raw.strip())
+        value, kind = _coerce_number(html.unescape(raw.strip()))
         arguments[param_name] = value
         if kind is not None:
             notes.append(
@@ -253,10 +273,12 @@ def _react(text: str) -> ExtractionResult:
             f"ReAct block is missing the {missing} line",
         )
     name = action.group(1).strip()
-    if not name.isidentifier():
+    if not _usable_name(name):
         return _reject_name(name)
     try:
-        payload = json.loads(action_input.group(1).strip())
+        payload, _end = json.JSONDecoder().raw_decode(
+            text, action_input.start(1)
+        )
     except json.JSONDecodeError as err:
         return ExtractionResult(
             "malformed",
@@ -270,10 +292,95 @@ def _react(text: str) -> ExtractionResult:
             "Action Input must be a JSON object of keyword arguments,"
             f" got {type(payload).__name__}",
         )
+    if _find_non_finite(payload):
+        return _reject_non_finite()
     return ExtractionResult(
         "ok",
         _normalize_call(name, payload),
         None,
+    )
+
+
+def _clean_block(raw: str) -> str:
+    """Dedent (common prefix only), then strip the outer whitespace.
+
+    dedent removes only the indentation every line shares, so a fence
+    nested in a list item extracts as clean top-level code while
+    relative structure is preserved. Whitespace-only lines are
+    ignored by dedent; an inconsistent tab/space mix falls back to a
+    plain strip.
+    """
+    try:
+        return textwrap.dedent(raw).strip()
+    except ValueError:
+        return raw.strip()
+
+
+def _repair_trailing_commas(raw: str) -> str:
+    """Drop `,` before `}`/`]`, but never inside string literals.
+
+    A small scanner tracks quote state (double or single, with
+    backslash-escape awareness); commas are only removed when both the
+    comma and the following non-whitespace character sit outside any
+    string, so string content survives byte-identically.
+    """
+    chars: list[str] = []
+    i = 0
+    n = len(raw)
+    quote: str | None = None
+    escaped = False
+    while i < n:
+        ch = raw[i]
+        if quote is not None:
+            chars.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            chars.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and raw[j] in " \t\r\n":
+                j += 1
+            if j < n and raw[j] in "}]":
+                i += 1  # trailing comma outside a string: drop it
+                continue
+        chars.append(ch)
+        i += 1
+    return "".join(chars)
+
+
+def _find_non_finite(value: object) -> bool:
+    """True when a float anywhere in `value` is NaN or ±Infinity."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return True
+    if isinstance(value, list):
+        return any(_find_non_finite(item) for item in value)
+    if isinstance(value, dict):
+        return any(_find_non_finite(item) for item in value.values())
+    return False
+
+
+def _usable_name(name: str) -> bool:
+    """A call name must be a Python identifier and not a keyword."""
+    return name.isidentifier() and not keyword.iskeyword(name)
+
+
+def _reject_non_finite() -> ExtractionResult:
+    """Malformed result for NaN/Infinity argument values."""
+    return ExtractionResult(
+        "malformed",
+        None,
+        "arguments contain a non-finite number (NaN/Infinity);"
+        " the normalized call line would raise NameError",
     )
 
 
@@ -286,11 +393,15 @@ def _short(value: str) -> str:
 
 
 def _reject_name(name: str) -> ExtractionResult:
-    """Malformed result for a call name that is not an identifier."""
+    """Malformed result for a name we cannot emit as executable code."""
+    if keyword.iskeyword(name):
+        reason = "not a usable identifier (keyword)"
+    else:
+        reason = "not a Python identifier"
     return ExtractionResult(
         "malformed",
         None,
-        f"invalid tool name {_short(name)}: not a Python identifier",
+        f"invalid tool name {_short(name)}: {reason}",
     )
 
 
