@@ -90,3 +90,27 @@ Repairs are always labeled.
   name attributes.
 - Non-finite numbers (NaN/Infinity) in arguments and keyword tool
   names are `malformed` in every tool-call dialect.
+
+## Amendment (2026-12-03, PR #5 partner review — pre-ratification)
+
+- A closing fence must be a fence LINE (a line starting with
+  optional whitespace then the marker); a marker in the middle of a
+  line of code — including inside a string literal — never closes a
+  block. For python-tagged and plain blocks alike, the closer is the
+  first fence line at which the content before it lexes as complete
+  Python (tokenize; an unterminated string or bracket, or an
+  indentation error, means not complete); if no fence line does, the
+  first fence line closes (the previous behavior); with no fence
+  line at all the python block stays malformed-with-partial.
+- An unclosed XML `<parameter>` tag is malformed naming the
+  parameter ("parameter 'x' is missing its closing tag") instead of
+  silently dropping the argument; a parameter body never spans
+  another parameter opening tag (tempered pattern). An unclosed
+  `<invoke>` block is malformed ("invoke block is missing its
+  closing tag") instead of falling through to `no_block`.
+- The usable-name check and the non-finite check are applied
+  uniformly through one shared builder that every tool-call dialect
+  (Hermes, Anthropic XML, ReAct) funnels through before
+  normalization, so a dialect cannot forget a check (an XML value of
+  `1e999` previously coerced to Infinity and was rendered as a bare
+  identifier, labeled ok).

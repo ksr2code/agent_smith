@@ -505,3 +505,142 @@ def test_short_truncation_keeps_repr_well_formed() -> None:
     quoted = shown[: shown.index("'", 1) + 1]  # repr token w/o ellipsis
     parsed = ast.literal_eval(quoted)
     assert name.startswith(parsed)
+
+
+def test_backticks_in_string_do_not_close_python_block() -> None:
+    reply = '```python\nprint("run ``` to see the marker")\n```\n'
+    result = extract_code(reply)
+    assert result.status == "ok"
+    assert result.code == 'print("run ``` to see the marker")'
+    assert result.explanation is None
+
+
+def test_docstring_with_fence_lines_keeps_full_python_block() -> None:
+    reply = (
+        "```python\n"
+        'example = """\n'
+        "Usage:\n"
+        "```\n"
+        "run the block\n"
+        "```\n"
+        'End of example."""\n'
+        "print(example)\n"
+        "```\n"
+    )
+    result = extract_code(reply)
+    assert result.status == "ok"
+    assert result.code == (
+        'example = """\nUsage:\n```\nrun the block\n```\n'
+        'End of example."""\nprint(example)'
+    )
+    assert result.explanation is None
+
+
+def test_backticks_in_string_do_not_close_plain_block() -> None:
+    reply = '```\nprint("see ``` above")\n```\n'
+    result = extract_code(reply)
+    assert result.status == "ok"
+    assert result.code == 'print("see ``` above")'
+    assert result.explanation is None
+
+
+def test_truncated_python_block_without_fence_line_is_malformed() -> None:
+    reply = (
+        "```python\n"
+        'note = "fence ``` mid-line is not a closer"\n'
+        "def unfinished(\n"
+    )
+    result = extract_code(reply)
+    assert result.status == "malformed"
+    assert result.code == (
+        'note = "fence ``` mid-line is not a closer"\ndef unfinished('
+    )
+    assert result.explanation is not None
+    assert "cut off" in result.explanation.lower()
+
+
+def test_inline_fence_in_prose_does_not_interfere() -> None:
+    reply = (
+        "A fence opens like ```python\n"
+        "at the start of a line.\n"
+        "\n"
+        "```python\n"
+        "print(1)\n"
+        "```\n"
+    )
+    result = extract_code(reply)
+    assert result.status == "ok"
+    assert result.code == "print(1)"
+
+    plain = "Use ``` markers like this:\n\n```\nprint(2)\n```\n"
+    result = extract_code(plain)
+    assert result.status == "ok"
+    assert result.code == "print(2)"
+
+
+def test_xml_overflowing_number_is_malformed() -> None:
+    reply = (
+        '<invoke name="run_tests">\n'
+        '<parameter name="delay">1e999</parameter>\n'
+        "</invoke>"
+    )
+    result = extract_code(reply)
+    assert result.status == "malformed"
+    assert result.code is None
+    assert result.explanation is not None
+    assert "non-finite" in result.explanation.lower()
+
+
+def test_xml_nan_and_inf_strings_stay_strings() -> None:
+    reply = (
+        '<invoke name="run_tests">\n'
+        '<parameter name="mode">nan</parameter>\n'
+        '<parameter name="limit">inf</parameter>\n'
+        "</invoke>"
+    )
+    result = extract_code(reply)
+    assert result.status == "ok"
+    assert result.code == (
+        "result = run_tests(**{'mode': 'nan', 'limit': 'inf'})"
+    )
+    assert result.explanation is None
+
+
+def test_xml_unclosed_parameter_is_malformed() -> None:
+    reply = (
+        '<invoke name="run_tests">\n<parameter name="code">print(1)\n</invoke>'
+    )
+    result = extract_code(reply)
+    assert result.status == "malformed"
+    assert result.code is None
+    assert result.explanation is not None
+    assert "parameter 'code' is missing its closing tag" in (
+        result.explanation
+    )
+
+
+def test_xml_unclosed_parameter_captures_nothing() -> None:
+    reply = (
+        '<invoke name="run_tests">\n'
+        '<parameter name="code">print(1)\n'
+        '<parameter name="timeout">10</parameter>\n'
+        "</invoke>"
+    )
+    result = extract_code(reply)
+    assert result.status == "malformed"
+    assert result.code is None
+    assert result.explanation is not None
+    assert "parameter 'code' is missing its closing tag" in (
+        result.explanation
+    )
+
+
+def test_xml_unclosed_invoke_is_malformed() -> None:
+    reply = (
+        '<invoke name="run_tests">\n<parameter name="timeout">10</parameter>\n'
+    )
+    result = extract_code(reply)
+    assert result.status == "malformed"
+    assert result.code is None
+    assert result.explanation is not None
+    assert "invoke block is missing its closing tag" in (result.explanation)
