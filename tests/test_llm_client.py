@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from llm import KeyRing, LLMClient, LLMError, sanity_check_usage
-from llm.client import LLMDeadlineExceeded
+from llm.client import LLMDeadlineExceeded, _parse_env_file
 
 _A_URL = "https://a.example/v1"
 _B_URL = "https://b.example/v1"
@@ -519,16 +519,19 @@ def test_root_models_json_schema_is_loadable(
     root_config = Path(__file__).resolve().parent.parent / "models.json"
     with pytest.warns(UserWarning):
         client = LLMClient(root_config, sleep=lambda _s: None)
-    assert set(client.rings) == {
-        "openrouter",
-        "groq",
-        "google",
-        "nvidia",
-    }
-    groq = next(p for p in client._providers if p.name == "groq")
-    assert groq.models["gpt-oss-120b"] == "openai/gpt-oss-120b"
-    with pytest.raises(LLMError, match="no API keys resolved"):
-        client.generate(_MESSAGES, "gpt-oss-120b")
+    try:
+        assert set(client.rings) == {
+            "openrouter",
+            "groq",
+            "google",
+            "nvidia",
+        }
+        groq = next(p for p in client._providers if p.name == "groq")
+        assert groq.models["gpt-oss-120b"] == "openai/gpt-oss-120b"
+        with pytest.raises(LLMError, match="no API keys resolved"):
+            client.generate(_MESSAGES, "gpt-oss-120b")
+    finally:
+        client.close()  # real httpx.Client — close deterministically
 
 
 def test_root_models_json_limits_are_subject_contract() -> None:
@@ -1359,3 +1362,195 @@ def test_sanity_check_usage_quiet_when_aligned(
     )
     resp = client.generate(_MESSAGES, "zephyr")
     assert sanity_check_usage(resp.text, resp) is None
+
+
+def test_duplicate_provider_name_rejected() -> None:
+    # Discriminates: a models.json typo reusing a provider name
+    # silently dropping that provider's keys (last-wins dict write).
+    models = {
+        "providers": [
+            {"name": "prov_a", "api_url": "https://a", "keys_env": []},
+            {"name": "prov_a", "api_url": "https://b", "keys_env": []},
+        ],
+        "models": [],
+    }
+    with pytest.raises(LLMError, match="duplicate provider 'prov_a'"):
+        LLMClient(models)
+
+
+def test_duplicate_canonical_model_rejected() -> None:
+    # Discriminates: two entries claiming the same canonical model
+    # silently keeping only the last alias mapping.
+    models = {
+        "providers": [
+            {"name": "prov_a", "api_url": "https://a", "keys_env": []},
+        ],
+        "models": [
+            {"canonical": "zephyr", "providers": {"prov_a": "a/z1"}},
+            {"canonical": "zephyr", "providers": {"prov_a": "a/z2"}},
+        ],
+    }
+    with pytest.raises(LLMError, match="duplicate canonical model 'zephyr'"):
+        LLMClient(models)
+
+
+def test_env_file_accepts_export_prefix(tmp_path: Path) -> None:
+    # Discriminates: the standard shell form "export KEY=VALUE" in a
+    # developer .env silently not resolving.
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "export T15_KEY_EXPORTED=sk-exported\n", encoding="utf-8"
+    )
+    parsed = _parse_env_file(env_file)
+    assert parsed == {"T15_KEY_EXPORTED": "sk-exported"}
+
+
+def test_decoding_error_retried_like_transport_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: httpx.DecodingError NOT being a TransportError
+    # subclass (verified: issubclass(...) is False in this httpx) —
+    # a truncated/undecodable body must still be retried like any
+    # transport failure instead of crashing the call.
+    scripted = _Scripted()
+    scripted.add_error(httpx.DecodingError("truncated body"))
+    scripted.add(200, _reply())
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.text == "hi"
+    assert scripted.auths == ["Bearer sk-a1"] * 2  # same key
+    assert scripted.sleeps == [1.0]  # transport-style backoff
+
+
+def test_transient_400_gate_is_substring_case_insensitive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: the exact-match gate disabling the retry on one
+    # wording change — a variant message ("Provider returned error:
+    # upstream timeout") must still be retried with the same backoff.
+    scripted = _Scripted()
+    scripted.add(
+        400,
+        {"error": {"message": "Provider returned error: upstream timeout"}},
+    )
+    scripted.add(200, _reply())
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.text == "hi"
+    assert resp.retries == 1
+    assert scripted.auths == ["Bearer sk-a1"] * 2  # same key
+    assert scripted.sleeps == [1.0]  # backoff, not pacing
+
+
+def test_provider_error_message_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: the JSON error branch rendering an unbounded
+    # provider message into the raised LLMError while the text
+    # fallback truncates at 200 — both must truncate alike.
+    scripted = _Scripted()
+    scripted.add(400, {"error": {"message": "x" * 300}})
+    client = _client(
+        scripted, _models_a(), monkeypatch, {"T15_KEY_A1": "sk-a1"}
+    )
+    with pytest.raises(LLMError) as excinfo:
+        client.generate(_MESSAGES, "zephyr")
+    assert str(excinfo.value).count("x") == 200
+
+
+def test_pre_request_deadline_raise_leaves_next_call_unpaced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: a deadline-exceeded raise from _attempt_timeout
+    # BEFORE any HTTP going out counting as a request — the phantom
+    # request must not force a pacing sleep on the next call.
+    scripted = _Scripted()
+    scripted.add(200, _reply())  # consumed by the second call only
+    readings = iter([1000.0, 2000.0])
+
+    def two_phase_clock() -> float:
+        return next(readings, 2000.0)
+
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+        clock=two_phase_clock,
+    )
+    with pytest.raises(LLMDeadlineExceeded):
+        client.generate(_MESSAGES, "zephyr", deadline=1500.0)
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.text == "hi"
+    assert scripted.sleeps == []  # no phantom 4 s pace
+    assert len(scripted.auths) == 1  # exactly one HTTP call
+
+
+def test_content_list_of_parts_joins_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: str() over a multimodal content list — a Python
+    # repr no extractor can parse. Only text parts are joined.
+    scripted = _Scripted()
+    body = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Step one: "},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "https://x/y.png"},
+                        },
+                        {"type": "text", "text": "print(1)"},
+                    ],
+                },
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+    }
+    scripted.add(200, body)
+    client = _client(
+        scripted, _models_a(), monkeypatch, {"T15_KEY_A1": "sk-a1"}
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.text == "Step one: print(1)"
+
+
+def test_content_list_without_text_parts_is_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: a list with no text parts yielding the list
+    # repr as the reply text — the text must be empty instead.
+    scripted = _Scripted()
+    body = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "u"}},
+                    ],
+                },
+                "finish_reason": "length",
+            }
+        ]
+    }
+    scripted.add(200, body)
+    client = _client(
+        scripted, _models_a(), monkeypatch, {"T15_KEY_A1": "sk-a1"}
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.text == ""

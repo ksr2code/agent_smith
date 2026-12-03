@@ -85,3 +85,23 @@ model, and always reports `model_name` as the canonical name.
 - Pacing is wall-clock-aware: the client records when each request
   completed and at call entry sleeps only the remainder of the
   interval — a call long after the previous one sleeps nothing.
+
+## Amendment (2026-11-24)
+
+Live verification of the shipped client (docs/log.md) and the T15/T16
+cross-review refine two points of the error ladder above; the
+architecture (rotation + fallback, canonical name, deadline model) is
+unchanged:
+
+- OpenRouter :free endpoints transiently return HTTP 400 "Provider
+  returned error" for upstream failures — empirically observed on
+  the :free pool, with identical payloads succeeding on retry. Such
+  a 400 (message matched as a case-insensitive substring, so one
+  wording change upstream cannot disable the retry) is retried with
+  the same exponential ladder and cap as ≥500; all other 400s still
+  fail fast as `LLMError` with the provider's message.
+- Exact attempt semantics: up to SIX attempts per key — the initial
+  request plus five backoff retries of 1, 2, 4, 8, 16 s (31 s total)
+  — before the key is yielded back to the ring. The ladder text
+  above says a five-attempt cap; the shipped (tested) code counts
+  the initial attempt separately.
