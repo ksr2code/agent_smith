@@ -644,3 +644,37 @@ def test_xml_unclosed_invoke_is_malformed() -> None:
     assert result.code is None
     assert result.explanation is not None
     assert "invoke block is missing its closing tag" in (result.explanation)
+
+
+def test_four_backtick_python_fence() -> None:
+    reply = "````python\ndef add(a, b):\n    return a + b\n````\n"
+    result = extract_code(reply)
+    assert result.status == "ok"
+    assert result.code == "def add(a, b):\n    return a + b"
+    assert result.explanation is None
+
+
+def test_four_backtick_plain_fence() -> None:
+    reply = '````\nprint("hello", 42)\n````\n'
+    result = extract_code(reply)
+    assert result.status == "ok"
+    assert result.code == 'print("hello", 42)'
+    assert result.explanation is None
+
+
+def test_four_backtick_fence_with_three_in_string() -> None:
+    reply = '````python\ns = """\n```\n"""\nprint(len(s))\n````\n'
+    result = extract_code(reply)
+    assert result.status == "ok"
+    assert result.code == 's = """\n```\n"""\nprint(len(s))'
+    assert result.explanation is None
+
+
+def test_four_backtick_fence_closes_at_shorter_bare_fence() -> None:
+    # Documented limit: a bare three-backtick line inside a block
+    # opened with four backticks still closes it.
+    reply = "````python\nx = 1\n```\ny = 2\n````\n"
+    result = extract_code(reply)
+    assert result.status == "ok"
+    assert result.code == "x = 1"
+    assert result.explanation is None

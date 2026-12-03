@@ -31,8 +31,9 @@ Ladder, first match wins, matches are found inside surrounding prose:
    lines (the first JSON value wins, trailing prose is ignored); a
    non-dict Action Input is malformed
 
-A fence line is a line that starts (after optional whitespace) with
-the fence marker; the rest of the line is its info string. Only a
+A fence is a run of three or more backticks; a fence line is a line
+that starts (after optional whitespace) with such a run, and the rest
+of the line is its info string. Only a
 fence line opens or closes a block — a marker in the middle of a
 line of code or prose never does. For python-tagged and plain blocks
 alike the closer is the first fence line at which the content before
@@ -40,7 +41,11 @@ it lexes as complete Python (tokenize: an unterminated string or
 bracket, or an indentation error, means "not complete"); if no fence
 line does, the first fence line closes the block as before, and a
 reply with no fence line after the opening leaves the block
-unclosed. Earlier plain or foreign-tagged blocks are skipped whole
+unclosed. The opener's run length is not required of the closing
+line: a shorter bare fence line (e.g. three backticks) inside a
+block opened with four backticks still closes it, so a bare fence
+line cannot appear as literal code outside a string. Earlier plain
+or foreign-tagged blocks are skipped whole
 (their next fence line is their closer), so they neither hide a
 later python-tagged opening nor anchor a plain-fence match.
 
@@ -72,10 +77,12 @@ from typing import Literal
 
 Status = Literal["ok", "no_block", "malformed"]
 
-# A fence line: optional leading whitespace, the marker, then the
-# info string (the rest of the line).
+# A fence line: optional leading whitespace, a run of three or more
+# backticks, then the info string (the rest of the line). The brace
+# quantifier keeps the whole run out of the info string, so a fence
+# written with four or more backticks is still recognized.
 FenceLine = tuple[int, int, str]  # (marker start, line end, info)
-_FENCE_LINE = re.compile(r"^[ \t]*```(.*)$", re.MULTILINE)
+_FENCE_LINE = re.compile(r"^[ \t]*`{3,}(.*)$", re.MULTILINE)
 _PY_TAG = re.compile(r"python3|python|py", re.IGNORECASE)
 _HERMES = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|\Z)", re.DOTALL)
 _XML_INVOKE = re.compile(

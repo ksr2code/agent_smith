@@ -96,7 +96,10 @@ Repairs are always labeled.
 - A closing fence must be a fence LINE (a line starting with
   optional whitespace then the marker); a marker in the middle of a
   line of code — including inside a string literal — never closes a
-  block. For python-tagged and plain blocks alike, the closer is the
+  block. A fence is a run of three or more backticks; a shorter bare
+  fence line (e.g. three backticks) inside a block opened with a
+  longer run still closes it. For python-tagged and plain blocks
+  alike, the closer is the
   first fence line at which the content before it lexes as complete
   Python (tokenize; an unterminated string or bracket, or an
   indentation error, means not complete); if no fence line does, the
