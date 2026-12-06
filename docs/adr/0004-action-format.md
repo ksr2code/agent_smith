@@ -1,5 +1,5 @@
 # ADR-0004: Action formats
-- Status: Proposed
+- Status: Accepted — ratified via PR #5 review comment (both members), 2026-12-06
 - Date: 2026-11-24
 - Deciders: A + B (pre-aligned in PROJECT_PLAN §2, committed 95c6169)
 
