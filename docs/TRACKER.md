@@ -43,8 +43,8 @@ under "Milestones and gates" — that section stays authoritative.)
 | T12 | MCP client manager + stubs | A | todo | needs T08 + one server |
 | T13 | Tool result formatting | A | todo | — |
 | T14 | Dynamic sandbox manual | A | todo | — |
-| T15 | LLM client, keys, usage | A | in-progress | free-only roster per subject V.6.1: 6 canonicals (gpt-oss-120b, nemotron-3.5-lightning, qwen3.8-27b, gemini-3.5-flash, gemini-3.5-flash-lite, gemma-4-31b-it) — all with a live-verified primary; particle-1 slot empty (429 x2, shared pool); real-call log docs/log.md |
-| T16 | Code extractor | A | todo | no dependencies |
+| T15 | LLM client, keys, usage | A | done | merged to main (PR #4, merge 1b70613); 72 tests, ruff/mypy clean; ADR-0006 Accepted; particle-1 slot open (shared-pool 429, follow-up) |
+| T16 | Code extractor | A | in-progress | branch feat/agt-extractor off main 1b70613; red-first tests then green: 132 passed incl. 50 extractor tests, ruff/format/mypy/flake8 clean; review rounds 1-5 applied (fence parity, empty blocks, string-safe repairs, entity decoding, dedent, tag/attr leniency, non-finite + keyword rejects, signed literals, escape-safe truncation, fence-line closing + tokenize-complete closer, unclosed XML parameter/invoke malformed, uniform call builder) + client review fixes on this branch (transient-400 substring gate, content list-of-parts, atomic solution.json write, duplicate-config rejects, export-prefix .env, DecodingError retry); ladder per ADR-0004: python fence (closed; unclosed = malformed with partial) -> plain fence -> Hermes `<tool_call>` JSON (trailing-comma repair) -> Anthropic `<invoke>`/`<parameter>` XML (numeric coercion) -> ReAct Action/Action Input (dict form, multi-line OK); normalizes `result = name(**args)`; repairs/coercions labeled |
 | T17 | System prompts | A | todo | after T14 |
 | T18 | Agent loop + budget | A | todo | critical path |
 | T19 | MBPP CLI | A | todo | critical path |

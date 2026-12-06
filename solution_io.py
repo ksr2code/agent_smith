@@ -6,6 +6,7 @@ totals formula and of the task-dump dispatch rules.
 """
 
 import json
+import os
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -52,11 +53,23 @@ def save_solution(sol: SolutionOutput, path: Path | str) -> None:
     """Write the solution as indent=2 JSON with a trailing newline.
 
     Creates missing parent directories; the trailing newline keeps
-    grader-side diffs and terminal reads clean.
+    grader-side diffs and terminal reads clean. The write lands on a
+    temporary sibling (final name + ``.tmp``) and is ``os.replace``d
+    into place — atomic on the same filesystem — so an interrupted
+    write can never leave a half-written, unparseable solution at the
+    final path (docs/grader-notes.md: a truncated file is a total
+    loss).
     """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(sol.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    payload = sol.model_dump_json(indent=2) + "\n"
+    temp = target.with_suffix(target.suffix + ".tmp")
+    try:
+        temp.write_text(payload, encoding="utf-8")
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+    os.replace(temp, target)
 
 
 def totals_from_steps(steps: Sequence[StepMetrics]) -> tuple[int, int, int]:

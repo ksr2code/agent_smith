@@ -95,7 +95,9 @@ def test_load_task_dispatches_swebench_by_instance_id(tmp_path: Path) -> None:
     data = {
         "instance_id": "sympy__sympy-14711",
         "problem_statement": "vector add 0 error\n```python\r\nimport sympy",
-        "docker_image": "swebench/sweb.eval.x86_64.sympy_1776_sympy-14711:latest",
+        "docker_image": (
+            "swebench/sweb.eval.x86_64.sympy_1776_sympy-14711:latest"
+        ),
         "eval_script": "#!/bin/bash\nset -uxo pipefail\n",
         "hints_text": "",
         "repo": "sympy/sympy",
@@ -163,3 +165,34 @@ def test_totals_from_empty_steps() -> None:
     # Discriminates: summing without a start value (sum([]) is 0, but
     # an implementation returning None or raising must fail here).
     assert totals_from_steps([]) == (0, 0, 0)
+
+
+def test_save_solution_atomic_on_write_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: a failed write destroying the previous solution
+    # (SIGKILL / full disk inside the truncate+write window is a
+    # total loss per docs/grader-notes.md) — save must go through a
+    # temp sibling + os.replace, leaving the pre-existing file byte-
+    # unchanged and no .tmp behind.
+    target = tmp_path / "solution.json"
+    target.write_text("ORIGINAL", encoding="utf-8")
+    original_write_text = Path.write_text
+
+    def partial_then_boom(
+        self: Path, data: str, *args: object, **kwargs: object
+    ) -> None:
+        # A crash mid-write: some bytes land, then the failure.
+        with open(self, "w", encoding="utf-8") as handle:
+            handle.write(data[:5])
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "write_text", partial_then_boom)
+    try:
+        with pytest.raises(OSError, match="disk full"):
+            save_solution(_two_step_solution(), target)
+    finally:
+        monkeypatch.setattr(Path, "write_text", original_write_text)
+    assert target.read_text(encoding="utf-8") == "ORIGINAL"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["solution.json"]
