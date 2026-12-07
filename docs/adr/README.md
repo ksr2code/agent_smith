@@ -7,6 +7,7 @@
 | 0004 | Action formats | Accepted |
 | 0006 | LLM access via one OpenAI-compatible client | Accepted |
 | 0007 | Async MCP SDK on a dedicated thread with a synchronous bridge | Accepted |
+| 0009 | SWE-bench tool environment | Proposed |
 | 0010 | Keep code packages at the repository root (no nested student/ directory) | Accepted |
 | 0013 | Role assignments and task-ownership moves | Accepted |
 | 0014 | Typed interface contracts and the task-deadline model | Accepted |

@@ -1,0 +1,70 @@
+# ADR-0009: SWE-bench tool environment
+- Status: Proposed
+- Date: 2026-12-07
+- Deciders: A + B (pre-aligned in PROJECT_PLAN §2, committed 95c6169)
+
+## Context
+
+The SWE-bench tools (`mcp_tools_swebench.py`, T10) edit, search, and
+run code inside a subject repository (the "testbed"). Two very
+different environments must be able to host that access: the local
+machine (the grader tests the tools standalone, before and without
+our Docker setup) and, later, a container (T23, Docker mode behind
+`AGENT_CONTAINER`). The tool outputs must not depend on which
+environment runs them, because the agent's prompts and the feedback
+loop (and our own tests) pin the exact output formats.
+
+## Options considered
+
+(a) Tool functions do their own file and process access: every tool
+    would embed open()/subprocess calls with environment-specific
+    flags; a Docker mode would mean touching every tool's logic, and
+    outputs would drift between modes.
+
+(b) Thin tools over one swappable I/O backend: matching, formatting,
+    and caps live host-side; all file and process access goes through
+    one small backend object with a fixed operation contract. Local
+    mode is the default backend; Docker mode is a second backend
+    selected by the `AGENT_CONTAINER` environment variable.
+
+## Decision
+
+Option (b) (PROJECT_PLAN §2 ADR row 0009: tools run locally on
+`TESTBED_PATH` by default; Docker via the `AGENT_CONTAINER` env).
+
+- The nine tools are thin. Matching, formatting, and output caps are
+  host-side and shared; ALL file and process access goes through one
+  small I/O backend object. Local mode (T10) is the default. T23 adds
+  a Docker backend selected by `AGENT_CONTAINER` without touching
+  tool logic, so outputs stay byte-identical across modes.
+- Local confinement: every path resolves under `TESTBED_PATH`, which
+  is read from the environment on EVERY call — never cached, never
+  hardcoded (`/testbed` is the grader's name for it, not ours).
+  Confinement is `resolve()` then requiring the resolved path to
+  equal the root or have the root among its parents; symlinks and
+  dot-dot escapes are denied with a tool error.
+- Pinned output formats (global constraints): `read_file` numbers
+  lines cat -n style (`<n>: <line>`); the three search tools print
+  `/abs/path.py:<line> <content>` — one match per line.
+- `get_patch` returns a complete patch or an explicit error, never a
+  truncated success value (protocol §5); a patch over `PATCH_CAP` is
+  an explicit error.
+- Child environments never receive variables whose name contains
+  `API_KEY` (protocol §5).
+
+## Consequences
+
+- Tool behavior is identical in local and Docker modes by
+  construction: the backend interface is the only place that knows
+  how files are read or processes are run, and T23 must reproduce
+  the same operation contract (same return shapes, byte-identical
+  outputs) rather than inventing new formats.
+- Confinement is a per-call property, not a startup property: if the
+  grader repoints `TESTBED_PATH` between calls, the very next call
+  resolves against the new root. Nothing about the old root survives.
+- A tool error (FastMCP `isError`) is the single failure shape for
+  escapes, missing files, undecodable files, and over-cap patches —
+  the agent sees one consistent failure channel.
+- The API_KEY filter applies to every child process the tools spawn
+  (test runs, command runs), defense in depth on top of the worker
+  rule that already keeps keys out of the sandbox.
