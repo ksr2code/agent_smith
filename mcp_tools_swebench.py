@@ -1,20 +1,32 @@
-"""SWE-bench MCP tools, local mode (T10).
+"""SWE-bench MCP tools (T10) — the FastMCP server "swebench-tools".
 
-The nine SWE-bench tools are thin: matching, formatting, and output
-caps live host-side in this module, while ALL file and process access
-goes through one I/O backend object (LocalBackend here; a Docker
-backend selected by AGENT_CONTAINER arrives with T23 and must
-reproduce the same operation contract, so outputs stay byte-identical
-across modes — ADR-0009).
+The nine tools are thin: matching, formatting, and output caps live
+host-side in this module, while ALL file and process access goes
+through one I/O backend object (LocalBackend here; a Docker backend
+selected by AGENT_CONTAINER arrives with T23 and must reproduce the
+same operation contract, so outputs stay byte-identical across modes
+— ADR-0009).
 
 Every path is confined under TESTBED_PATH, which is read from the
 environment on every tool call (never cached, never hardcoded) and
 resolved; a resolved path must equal the root or have the root among
 its parents, so symlinks and dot-dot escapes are denied with a tool
 error. Tool errors raise ToolError (FastMCP marks the call isError).
+Child commands never receive environment variables whose name
+contains API_KEY; a child-command timeout is a CommandTimeout
+carrying the partial output, and the tool layer shapes the returned
+observation.
 
-This leg implements the seam plus read_file and list_files; the
-remaining tools build on it in later commits.
+The tools: read_file (cat -n style), edit_file (replace + syntax and
+lint feedback), list_files, search_code, and
+search_function_or_class_definition_in_code, find_references (the
+search trio, /abs/path.py:N <line> per match), run_tests (the eval
+script), get_patch (complete testbed diff), run_command.
+
+Transports: stdio is the default — running this module serves it;
+the single argument "http" serves streamable HTTP instead. Both
+transports expose the same tool surface, and the functions stay
+plainly importable for direct testing.
 """
 
 import ast
@@ -24,9 +36,11 @@ import os
 import re
 import signal
 import subprocess
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
+from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
 OUTPUT_CAP = 10_000
@@ -44,6 +58,8 @@ COMMAND_TIMEOUT_S = 120.0
 TAIL_CHARS = 2000
 LIST_LIMIT = 500
 PATCH_ADD_CHUNK = 100  # git add -N argv chunk size (very many paths)
+
+mcp = FastMCP("swebench-tools")
 
 
 class CommandTimeout(Exception):
@@ -403,6 +419,7 @@ def _has_star_import(text: str) -> bool:
     return False
 
 
+@mcp.tool()
 def read_file(
     filepath: str, start_line: int = 1, end_line: int | None = None
 ) -> str:
@@ -435,6 +452,7 @@ def read_file(
     return _cap_output("\n".join(numbered))
 
 
+@mcp.tool()
 def list_files(directory: str = ".", pattern: str = "*") -> str:
     """List testbed files: root-relative paths, one per line, sorted.
 
@@ -474,6 +492,7 @@ def _line_at(text: str, lineno: int) -> str:
     return ""
 
 
+@mcp.tool()
 def search_code(pattern: str, file_pattern: str = "*") -> str:
     """Search .py files for a regex; /abs/path.py:N <line> per match.
 
@@ -501,6 +520,7 @@ def search_code(pattern: str, file_pattern: str = "*") -> str:
     return _cap_output("\n".join(out))
 
 
+@mcp.tool()
 def search_function_or_class_definition_in_code(name: str) -> str:
     """Find function/class definitions of a name; /abs/path.py:N form.
 
@@ -533,6 +553,7 @@ def search_function_or_class_definition_in_code(name: str) -> str:
     return _cap_output("\n".join(out))
 
 
+@mcp.tool()
 def find_references(name: str, filepath: str, line: int) -> str:
     """Find uses of a name; /abs/path.py:N <line> per reference.
 
@@ -563,6 +584,7 @@ def _tail(text: str) -> str:
     return text[-TAIL_CHARS:]
 
 
+@mcp.tool()
 def run_tests() -> str:
     """Run the testbed's eval script; report exit code and output tail.
 
@@ -587,6 +609,7 @@ def run_tests() -> str:
     return f"Exit code: {code}\n\n{_tail(out + err)}"
 
 
+@mcp.tool()
 def run_command(command: str, workdir: str = ".") -> str:
     """Run a shell command in the testbed; exit code, stdout, stderr.
 
@@ -618,6 +641,7 @@ def run_command(command: str, workdir: str = ".") -> str:
     return _cap_output(f"Exit code: {code}\n\n{_sections(out, err)}")
 
 
+@mcp.tool()
 def get_patch() -> str:
     """Return the complete testbed diff; untracked files included.
 
@@ -654,6 +678,7 @@ def get_patch() -> str:
     return diff
 
 
+@mcp.tool()
 def edit_file(filepath: str, old_str: str, new_str: str) -> str:
     """Replace every occurrence of old_str in a testbed file.
 
@@ -702,3 +727,15 @@ def edit_file(filepath: str, old_str: str, new_str: str) -> str:
             continue
         report.append(f"LINT VIOLATION: undefined name '{name}' (line {line})")
     return "\n".join(report)
+
+
+def main() -> None:
+    """Serve swebench-tools: stdio by default, "http" for streamable HTTP."""
+    if len(sys.argv) > 1 and sys.argv[1] == "http":
+        mcp.run(transport="streamable-http")
+    else:
+        mcp.run()
+
+
+if __name__ == "__main__":
+    main()

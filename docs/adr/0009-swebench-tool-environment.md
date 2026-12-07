@@ -67,6 +67,10 @@ Option (b) (PROJECT_PLAN §2 ADR row 0009: tools run locally on
 - `list_files` filters only the `.git` directory. PATCH_IGNORE keeps
   scoping the search scope (`iter_python_files`) and later the patch
   assembly, not the file listing.
+- Transports: stdio is the default — running the module serves it;
+  the single argument "http" serves streamable HTTP. Both run the
+  same FastMCP app, so the tool surface is identical either way; the
+  tool functions stay plainly importable for direct testing.
 
 ## Consequences
 
