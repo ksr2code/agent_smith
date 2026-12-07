@@ -88,3 +88,8 @@ Option (b) (PROJECT_PLAN §2 ADR row 0009: tools run locally on
 - The API_KEY filter applies to every child process the tools spawn
   (test runs, command runs), defense in depth on top of the worker
   rule that already keeps keys out of the sandbox.
+- In local mode, run_command and run_tests execute with the server
+  process's own privileges: path arguments are confined to the
+  testbed, but the shell itself is bounded only by the operating-
+  system user. The container is the isolation boundary in Docker
+  mode.

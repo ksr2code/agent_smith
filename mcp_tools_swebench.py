@@ -468,7 +468,7 @@ def list_files(directory: str = ".", pattern: str = "*") -> str:
     out = "\n".join(rel_paths[:LIST_LIMIT])
     if len(rel_paths) > LIST_LIMIT:
         out += f"\n[truncated {len(rel_paths) - LIST_LIMIT} files]"
-    return out
+    return _cap_output(out)
 
 
 def _relative_of(root: Path, display: str) -> str:
@@ -651,14 +651,19 @@ def get_patch() -> str:
     "git -c core.fileMode=false diff" returned VERBATIM — never
     truncated (protocol §5: complete patch or explicit error; over
     PATCH_CAP is a tool error naming the size and the cap). A clean
-    tree returns "No changes detected"; a git failure is a tool error
-    carrying the stderr tail.
+    tree returns "No changes detected"; a git failure or a hung git
+    command is a tool error (the latter carrying the timeout).
     """
     backend = get_backend()
     root = backend.root
 
     def _git(argv: list[str]) -> str:
-        code, out, err = backend.run(argv, root, None, COMMAND_TIMEOUT_S)
+        try:
+            code, out, err = backend.run(argv, root, None, COMMAND_TIMEOUT_S)
+        except CommandTimeout as exc:
+            raise ToolError(
+                f"git timed out after {COMMAND_TIMEOUT_S:g} s"
+            ) from exc
         if code != 0:
             raise ToolError(f"git failed: {_tail(err)}")
         return out
@@ -667,7 +672,10 @@ def get_patch() -> str:
     kept = [p for p in listed.split("\x00") if p and not _file_ignored(p)]
     for start in range(0, len(kept), PATCH_ADD_CHUNK):
         chunk = kept[start : start + PATCH_ADD_CHUNK]
-        _git(["git", "add", "-N", "--"] + chunk)
+        # --literal-pathspecs (global option, before the subcommand):
+        # names with glob metacharacters are taken literally, never
+        # read as a pathspec pattern.
+        _git(["git", "--literal-pathspecs", "add", "-N", "--"] + chunk)
     diff = _git(["git", "-c", "core.fileMode=false", "diff"])
     if not diff:
         return "No changes detected"
@@ -691,7 +699,7 @@ def edit_file(filepath: str, old_str: str, new_str: str) -> str:
     pre-edit text; all violations when the pre-edit text does not
     parse; the lint is skipped entirely when the file has a star
     import). Zero matches, an empty old_str, and missing files are
-    tool errors.
+    tool errors. The report goes through the output cap.
     """
     if not old_str:
         raise ToolError("old_str must not be empty")
@@ -705,7 +713,7 @@ def edit_file(filepath: str, old_str: str, new_str: str) -> str:
     backend.write_text(path, new_text)
     report = [f"Replaced {count} occurrence(s)"]
     if not path.name.endswith(".py"):
-        return "\n".join(report)
+        return _cap_output("\n".join(report))
     try:
         ast.parse(new_text)
     except SyntaxError as exc:
@@ -713,10 +721,10 @@ def edit_file(filepath: str, old_str: str, new_str: str) -> str:
         report.append(
             f"SYNTAX ERROR introduced: {exc.msg} (line {line}) — fix it"
         )
-        return "\n".join(report)
+        return _cap_output("\n".join(report))
     report.append("syntax OK")
     if _has_star_import(new_text):
-        return "\n".join(report)
+        return _cap_output("\n".join(report))
     pre_violations: dict[str, int] | None
     try:
         pre_violations = _undefined_names(pre_text)
@@ -726,7 +734,7 @@ def edit_file(filepath: str, old_str: str, new_str: str) -> str:
         if pre_violations is not None and name in pre_violations:
             continue
         report.append(f"LINT VIOLATION: undefined name '{name}' (line {line})")
-    return "\n".join(report)
+    return _cap_output("\n".join(report))
 
 
 def main() -> None:

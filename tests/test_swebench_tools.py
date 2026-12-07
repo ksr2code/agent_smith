@@ -5,6 +5,7 @@ The tools are called directly as plain functions; the FastMCP wiring
 is exercised separately (live stdio smoke, later task leg).
 """
 
+import os
 import subprocess
 import sys
 import time
@@ -814,3 +815,57 @@ def test_get_patch_not_a_repository(testbed: Path) -> None:
     # The plain fixture has a bare .git DIRECTORY, not a repository.
     with pytest.raises(ToolError):
         get_patch()
+
+
+# --- review nits (commit 8) ---------------------------------------------
+
+
+def test_get_patch_literal_pathspecs_for_glob_names(
+    git_testbed: Path,
+) -> None:
+    (git_testbed / "weird[1].py").write_text("w = 1\n", encoding="utf-8")
+    out = get_patch()
+    # A bracketed name must be taken literally by git add -N, not read
+    # as a pathspec glob (which matches nothing and fails the add).
+    assert "diff --git a/weird[1].py b/weird[1].py" in out
+    assert "+w = 1" in out
+
+
+def test_get_patch_git_timeout_is_tool_error(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_bin = testbed / "fakebin"
+    fake_bin.mkdir()
+    fake_git = fake_bin / "git"
+    fake_git.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+    fake_git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
+    monkeypatch.setattr(sweb, "COMMAND_TIMEOUT_S", 1.0)
+    with pytest.raises(ToolError, match=r"git timed out after 1 s"):
+        get_patch()
+
+
+def test_list_files_output_capped(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    long_dir = testbed / "long"
+    long_dir.mkdir()
+    for i in range(20):
+        name = f"{'n' * 40}_{i}.py"
+        (long_dir / name).write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(sweb, "OUTPUT_CAP", 200)
+    out = list_files()
+    assert out.splitlines()[-1].startswith("[truncated ")
+
+
+def test_edit_file_output_capped(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (testbed / "app.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(sweb, "OUTPUT_CAP", 120)
+    body = "x = 1\n" + "".join(f"v{i} = undefined_{i}\n" for i in range(30))
+    out = edit_file("app.py", "x = 1", body)
+    lines = out.splitlines()
+    assert lines[0] == "Replaced 1 occurrence(s)"
+    assert lines[1] == "syntax OK"
+    assert lines[-1].startswith("[truncated ")
