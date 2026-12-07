@@ -85,6 +85,7 @@ async def _call_stdio(
 
 
 def test_stdio_lists_all_nine_tools(sweb_testbed: Path) -> None:
+    # Catches: a missing or renamed tool registration over stdio.
     with open(os.devnull, "w", encoding="utf-8") as errlog:
         names = asyncio.run(
             _list_tools_stdio(errlog, _server_env(sweb_testbed))
@@ -93,6 +94,7 @@ def test_stdio_lists_all_nine_tools(sweb_testbed: Path) -> None:
 
 
 def test_stdio_list_files_call(sweb_testbed: Path) -> None:
+    # Catches: a broken tool dispatch or wrong result content over stdio.
     with open(os.devnull, "w", encoding="utf-8") as errlog:
         result = asyncio.run(
             _call_stdio(errlog, _server_env(sweb_testbed), "list_files", {})
@@ -105,6 +107,7 @@ def test_stdio_list_files_call(sweb_testbed: Path) -> None:
 
 
 def test_stdio_read_file_escape_is_error(sweb_testbed: Path) -> None:
+    # Catches: escapes leaking through the MCP boundary as successful results.
     with open(os.devnull, "w", encoding="utf-8") as errlog:
         result = asyncio.run(
             _call_stdio(
@@ -163,6 +166,7 @@ async def _use_http(url: str) -> tuple[set[str], str]:
 def test_streamable_http_lists_and_calls(
     sweb_testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: a broken HTTP transport or an HTTP-only dispatch failure.
     # The app runs in THIS process: get_backend() reads the env here.
     monkeypatch.setenv("TESTBED_PATH", str(sweb_testbed))
     url, server = _serve_sweb_http()

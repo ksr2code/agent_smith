@@ -84,23 +84,27 @@ def git_testbed(testbed: Path) -> Path:
 def test_unset_testbed_path_denied(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Catches: starting without TESTBED_PATH or caching a root.
     monkeypatch.delenv("TESTBED_PATH", raising=False)
     with pytest.raises(ToolError, match="TESTBED_PATH"):
         read_file("pkg/core.py")
 
 
 def test_read_inside_root_relative_and_absolute(testbed: Path) -> None:
+    # Catches: rejecting relative paths or absolutizing wrongly.
     expected = "1: def run():\n2:     return 1"
     assert read_file("pkg/core.py") == expected
     assert read_file(str(testbed / "pkg" / "core.py")) == expected
 
 
 def test_benign_dotdot_normalized(testbed: Path) -> None:
+    # Catches: rejecting any '..' instead of normalizing it.
     expected = "1: def run():\n2:     return 1"
     assert read_file("pkg/../pkg/core.py") == expected
 
 
 def test_dotdot_escape_denied(testbed: Path) -> None:
+    # Catches: confinement without the resolve-then-parents check.
     outside = testbed.parent / "outside_dotdot.py"
     outside.write_text("secret = 1\n", encoding="utf-8")
     with pytest.raises(ToolError, match="escapes"):
@@ -108,6 +112,7 @@ def test_dotdot_escape_denied(testbed: Path) -> None:
 
 
 def test_absolute_outside_denied(testbed: Path) -> None:
+    # Catches: confinement that only guards relative paths.
     outside = testbed.parent / "outside_abs.py"
     outside.write_text("secret = 1\n", encoding="utf-8")
     with pytest.raises(ToolError, match="escapes"):
@@ -115,6 +120,7 @@ def test_absolute_outside_denied(testbed: Path) -> None:
 
 
 def test_symlink_escape_denied(testbed: Path) -> None:
+    # Catches: checking the raw path, not the resolved target.
     outside_dir = testbed.parent / "sweb_outside"
     outside_dir.mkdir(exist_ok=True)
     secret = outside_dir / "secret.py"
@@ -128,6 +134,7 @@ def test_symlink_escape_denied(testbed: Path) -> None:
 def test_testbed_path_not_cached(
     testbed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: a root read once at startup and cached across calls.
     assert read_file("pkg/core.py").startswith("1: def run():")
     other = tmp_path / "other_root"
     other.mkdir()
@@ -145,10 +152,12 @@ def test_testbed_path_not_cached(
 
 
 def test_read_file_numbers_lines_cat_n_style(testbed: Path) -> None:
+    # Catches: off-by-one numbering or a wrong 'n: line' separator.
     assert read_file("pkg/core.py") == "1: def run():\n2:     return 1"
 
 
 def test_read_file_line_ranges(testbed: Path) -> None:
+    # Catches: exclusive or zero-based range slicing.
     _ten_lines(testbed)
     assert read_file("ten.py", 2, 4) == "2: line2\n3: line3\n4: line4"
     assert read_file("ten.py", 9) == "9: line9\n10: line10"
@@ -157,11 +166,13 @@ def test_read_file_line_ranges(testbed: Path) -> None:
 
 
 def test_read_file_missing_file_raises(testbed: Path) -> None:
+    # Catches: missing files returning empty output instead of a tool error.
     with pytest.raises(ToolError):
         read_file("nope.py")
 
 
 def test_read_file_non_utf8_raises(testbed: Path) -> None:
+    # Catches: silent byte-loss decoding of non-UTF-8 files.
     (testbed / "bin.dat").write_bytes(b"\xff\xfe\x00binary")
     with pytest.raises(ToolError):
         read_file("bin.dat")
@@ -170,6 +181,7 @@ def test_read_file_non_utf8_raises(testbed: Path) -> None:
 def test_output_cap_marker(
     testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: an unbounded read_file or a wrong dropped-count marker.
     monkeypatch.setattr(sweb, "OUTPUT_CAP", 5)
     full = "1: def run():\n2:     return 1"
     expected = full[:5] + f"\n[truncated {len(full) - 5} chars]"
@@ -180,6 +192,7 @@ def test_output_cap_marker(
 
 
 def test_list_files_relative_sorted_git_filtered(testbed: Path) -> None:
+    # Catches: absolute or unordered listings, or .git leaking into them.
     assert list_files().splitlines() == [
         "README.md",
         "pkg/__init__.py",
@@ -189,6 +202,7 @@ def test_list_files_relative_sorted_git_filtered(testbed: Path) -> None:
 
 
 def test_list_files_nested_git_and_pattern(testbed: Path) -> None:
+    # Catches: matching bare names, not root-relative paths.
     nested_git = testbed / "pkg" / ".git"
     nested_git.mkdir()
     (nested_git / "config").write_text("x\n", encoding="utf-8")
@@ -218,6 +232,7 @@ def test_list_files_nested_git_and_pattern(testbed: Path) -> None:
 def test_list_files_limit_and_marker(
     testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: a missing LIST_LIMIT cut or a wrong files marker.
     monkeypatch.setattr(sweb, "LIST_LIMIT", 3)
     out = list_files()
     lines = out.splitlines()
@@ -226,11 +241,13 @@ def test_list_files_limit_and_marker(
 
 
 def test_list_files_directory_outside_root_denied(testbed: Path) -> None:
+    # Catches: the directory argument bypassing confinement.
     with pytest.raises(ToolError, match="escapes"):
         list_files(directory=str(testbed.parent))
 
 
 def test_list_files_missing_directory_raises(testbed: Path) -> None:
+    # Catches: missing directories returning an empty listing.
     with pytest.raises(ToolError):
         list_files(directory="missing_dir")
 
@@ -239,12 +256,14 @@ def test_list_files_missing_directory_raises(testbed: Path) -> None:
 
 
 def test_get_backend_is_local(testbed: Path) -> None:
+    # Catches: the wrong backend, or skipped root validation.
     backend = sweb.get_backend()
     assert isinstance(backend, sweb.LocalBackend)
     assert backend.root == testbed.resolve()
 
 
 def test_backend_write_read_roundtrip(testbed: Path) -> None:
+    # Catches: write/read asymmetry (lost text or encoding drift).
     backend = sweb.get_backend()
     target = (testbed / "new.txt").as_posix()
     backend.write_text(target, "a\nb\n")
@@ -252,6 +271,7 @@ def test_backend_write_read_roundtrip(testbed: Path) -> None:
 
 
 def test_backend_run_no_shell_stdin_exit(testbed: Path) -> None:
+    # Catches: shell-joined argv, lost stdin, or a mangled exit code.
     backend = sweb.get_backend()
     workdir = str(testbed)
     result = backend.run(
@@ -288,6 +308,7 @@ def test_backend_run_no_shell_stdin_exit(testbed: Path) -> None:
 def test_backend_run_timeout_raises_command_timeout(
     testbed: Path,
 ) -> None:
+    # Catches: a timeout raised as ToolError or losing the partial output.
     backend = sweb.get_backend()
     with pytest.raises(sweb.CommandTimeout) as excinfo:
         backend.run(
@@ -310,6 +331,7 @@ def test_backend_run_timeout_raises_command_timeout(
 
 
 def test_backend_run_shell_timeout_carries_partial(testbed: Path) -> None:
+    # Catches: the shell path missing the bounded drain.
     backend = sweb.get_backend()
     with pytest.raises(sweb.CommandTimeout) as excinfo:
         backend.run_shell("printf 'to stdout'; sleep 5", str(testbed), 1.0)
@@ -317,6 +339,7 @@ def test_backend_run_shell_timeout_carries_partial(testbed: Path) -> None:
 
 
 def test_backend_run_timeout_kills_descendants(testbed: Path) -> None:
+    # Catches: killing only the leader (orphans stall the drain).
     backend = sweb.get_backend()
     script = testbed / "slow.sh"
     script.write_text("echo before; sleep 30\n", encoding="utf-8")
@@ -331,12 +354,14 @@ def test_backend_run_timeout_kills_descendants(testbed: Path) -> None:
 
 
 def test_backend_run_shell(testbed: Path) -> None:
+    # Catches: run_shell quoting its command into argv form.
     backend = sweb.get_backend()
     result = backend.run_shell("printf 'a\\nb'", str(testbed), 10.0)
     assert (result.exit_code, result.stdout, result.stderr) == (0, "a\nb", "")
 
 
 def test_iter_python_files_skips_git_and_artifacts(testbed: Path) -> None:
+    # Catches: .git, artifacts, or bad bytes in the search scope.
     (testbed / "build").mkdir()
     (testbed / "build" / "gen.py").write_text("z = 1\n", encoding="utf-8")
     (testbed / "__pycache__").mkdir()
@@ -355,6 +380,7 @@ def test_iter_python_files_skips_git_and_artifacts(testbed: Path) -> None:
 def test_child_env_drops_api_key_vars(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Catches: forwarding *API_KEY* variables to child processes.
     monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
     monkeypatch.setenv("MY_API_KEY_2", "x")
     env = sweb._child_env()
@@ -367,6 +393,7 @@ def test_child_env_drops_api_key_vars(
 
 
 def test_edit_file_replaces_all_and_syntax_ok(testbed: Path) -> None:
+    # Catches: replace-first-only, a wrong count, or an unedited file on disk.
     (testbed / "app.py").write_text("a = OLD\nb = OLD\n", encoding="utf-8")
     out = edit_file("app.py", "OLD", "NEW")
     lines = out.splitlines()
@@ -380,6 +407,7 @@ def test_edit_file_replaces_all_and_syntax_ok(testbed: Path) -> None:
 def test_edit_file_zero_matches_raises_quoting_old_str(
     testbed: Path,
 ) -> None:
+    # Catches: silent no-op edits or an unbounded old_str quote.
     (testbed / "app.py").write_text("x = 1\n", encoding="utf-8")
     with pytest.raises(ToolError) as excinfo:
         edit_file("app.py", "X" * 200 + "ABSENT_MARKER", "y")
@@ -391,6 +419,7 @@ def test_edit_file_zero_matches_raises_quoting_old_str(
 
 
 def test_edit_file_missing_file_raises(testbed: Path) -> None:
+    # Catches: creating new files through edit_file.
     with pytest.raises(ToolError):
         edit_file("missing.py", "a", "b")
 
@@ -398,6 +427,7 @@ def test_edit_file_missing_file_raises(testbed: Path) -> None:
 def test_edit_file_syntax_error_reports_line_and_writes(
     testbed: Path,
 ) -> None:
+    # Catches: checks run before the write, or a missing syntax-error line.
     (testbed / "app.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
     out = edit_file("app.py", "y = 2", "y = (")
     lines = out.splitlines()
@@ -412,6 +442,7 @@ def test_edit_file_syntax_error_reports_line_and_writes(
 
 
 def test_edit_file_reports_new_undefined_name(testbed: Path) -> None:
+    # Catches: a lint walker missing undefined names.
     (testbed / "app.py").write_text("x = 1\n", encoding="utf-8")
     out = edit_file("app.py", "x = 1", "x = 1\ny = undefined_thing")
     lines = out.splitlines()
@@ -424,6 +455,7 @@ def test_edit_file_reports_new_undefined_name(testbed: Path) -> None:
 def test_edit_file_preexisting_undefined_not_reported(
     testbed: Path,
 ) -> None:
+    # Catches: re-reporting violations the edit did not introduce.
     (testbed / "app.py").write_text("x = ghost\n", encoding="utf-8")
     out = edit_file("app.py", "x = ghost", "x = ghost\nz = other_ghost")
     violations = [
@@ -435,6 +467,7 @@ def test_edit_file_preexisting_undefined_not_reported(
 
 
 def test_edit_file_preedit_unparseable_reports_all(testbed: Path) -> None:
+    # Catches: crashing on a pre-broken file.
     (testbed / "app.py").write_text("x = (\n", encoding="utf-8")
     out = edit_file("app.py", "x = (", "x = 1\ny = phantom")
     assert "syntax OK" in out
@@ -444,6 +477,8 @@ def test_edit_file_preedit_unparseable_reports_all(testbed: Path) -> None:
 def test_lint_walker_bindings_prevent_false_positives(
     testbed: Path,
 ) -> None:
+    # Catches: a walker missing a binding form (unpacking, walrus,
+    # nonlocal, match, comprehension or except targets).
     (testbed / "app.py").write_text("x = 1\n", encoding="utf-8")
     body = (
         "import os\n"
@@ -487,6 +522,7 @@ def test_lint_walker_bindings_prevent_false_positives(
 
 
 def test_edit_preserves_crlf_line_endings(testbed: Path) -> None:
+    # Catches: newline translation rewriting every line of a CRLF file.
     target = testbed / "win.py"
     target.write_bytes(b"a = 1\r\nb = 2\r\n")
     out = edit_file("win.py", "a = 1", "a = ONE")
@@ -496,6 +532,7 @@ def test_edit_preserves_crlf_line_endings(testbed: Path) -> None:
 
 
 def test_list_files_keeps_patch_ignore_dirs(testbed: Path) -> None:
+    # Catches: PATCH_IGNORE over-filtering the file listing.
     (testbed / "build").mkdir()
     (testbed / "build" / "out.py").write_text("o = 1\n", encoding="utf-8")
     out = list_files()
@@ -505,18 +542,21 @@ def test_list_files_keeps_patch_ignore_dirs(testbed: Path) -> None:
 
 
 def test_edit_file_empty_old_str_raises(testbed: Path) -> None:
+    # Catches: an empty old_str splicing new_str between every character.
     (testbed / "app.py").write_text("x = 1\n", encoding="utf-8")
     with pytest.raises(ToolError):
         edit_file("app.py", "", "y = 2")
 
 
 def test_edit_file_checks_only_python_files(testbed: Path) -> None:
+    # Catches: python-only checks applied to non-.py files.
     (testbed / "notes.md").write_text("todo: fix\n", encoding="utf-8")
     out = edit_file("notes.md", "fix", "def broken(:\nundefined_thing(")
     assert out == "Replaced 1 occurrence(s)"
 
 
 def test_edit_file_star_import_skips_lint(testbed: Path) -> None:
+    # Catches: lint false positives on star-import files.
     (testbed / "app.py").write_text("from os import *\n", encoding="utf-8")
     out = edit_file(
         "app.py",
@@ -528,6 +568,7 @@ def test_edit_file_star_import_skips_lint(testbed: Path) -> None:
 
 
 def test_edit_file_module_dunders_known(testbed: Path) -> None:
+    # Catches: __file__ and friends reported as undefined.
     (testbed / "app.py").write_text("x = 1\n", encoding="utf-8")
     out = edit_file("app.py", "x = 1", "x = 1\nhere = __file__")
     assert "syntax OK" in out
@@ -535,6 +576,7 @@ def test_edit_file_module_dunders_known(testbed: Path) -> None:
 
 
 def test_edit_file_match_bindings_are_bound(testbed: Path) -> None:
+    # Catches: match captures reported as undefined.
     (testbed / "app.py").write_text("value = 1\n", encoding="utf-8")
     body = (
         "value = 1\n"
@@ -552,12 +594,14 @@ def test_edit_file_match_bindings_are_bound(testbed: Path) -> None:
 
 
 def test_read_file_end_before_start_raises(testbed: Path) -> None:
+    # Catches: inverted ranges returning empty output.
     _ten_lines(testbed)
     with pytest.raises(ToolError):
         read_file("ten.py", 5, 3)
 
 
 def test_read_file_start_beyond_last_line_raises(testbed: Path) -> None:
+    # Catches: past-EOF starts returning empty output.
     _ten_lines(testbed)
     with pytest.raises(ToolError) as excinfo:
         read_file("ten.py", 11)
@@ -570,28 +614,33 @@ def test_read_file_start_beyond_last_line_raises(testbed: Path) -> None:
 
 
 def test_search_code_matches_pinned_format(testbed: Path) -> None:
+    # Catches: a wrong path:number separator or lost line text.
     display = (testbed / "pkg" / "core.py").as_posix()
     assert search_code("return") == f"{display}:2     return 1"
 
 
 def test_search_code_file_pattern(testbed: Path) -> None:
+    # Catches: file_pattern matched against absolute paths.
     out = search_code("1", file_pattern="scripts/*")
     display = (testbed / "scripts" / "tool.py").as_posix()
     assert out == f"{display}:1 x = 1"
 
 
 def test_search_code_invalid_regex_raises(testbed: Path) -> None:
+    # Catches: a raw re.error escaping as an internal crash.
     with pytest.raises(ToolError, match="unterminated subpattern"):
         search_code("(")
 
 
 def test_search_code_no_matches(testbed: Path) -> None:
+    # Catches: empty output instead of 'No matches found'.
     assert search_code("zzz_no_such_token") == "No matches found"
 
 
 def test_search_code_cap_marker(
     testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: an uncapped search result.
     (testbed / "big.py").write_text("a = 1\n" * 100, encoding="utf-8")
     monkeypatch.setattr(sweb, "OUTPUT_CAP", 15)
     out = search_code("1")
@@ -601,6 +650,7 @@ def test_search_code_cap_marker(
 
 
 def test_search_definitions_finds_nested_class_async(testbed: Path) -> None:
+    # Catches: a definition search missing nested defs, classes, or async defs.
     (testbed / "code.py").write_text(
         "def outer():\n"
         "    def helper():\n"
@@ -641,6 +691,7 @@ def test_search_definitions_finds_nested_class_async(testbed: Path) -> None:
 def test_search_definitions_empty_name_and_unparseable(
     testbed: Path,
 ) -> None:
+    # Catches: empty-name queries, or crashes on unparseable files.
     with pytest.raises(ToolError):
         search_function_or_class_definition_in_code("")
     (testbed / "broken.py").write_text("def def def(:\n", encoding="utf-8")
@@ -651,6 +702,7 @@ def test_search_definitions_empty_name_and_unparseable(
 
 
 def test_find_references_excludes_def_site(testbed: Path) -> None:
+    # Catches: the definition site reported as its own reference.
     (testbed / "defs.py").write_text(
         "def worker():\n    return 1\n\nworker()\n", encoding="utf-8"
     )
@@ -667,6 +719,7 @@ def test_find_references_excludes_def_site(testbed: Path) -> None:
 
 
 def test_find_references_word_boundaries(testbed: Path) -> None:
+    # Catches: substring matches like 'fetch' inside 'fetcher'.
     (testbed / "w.py").write_text(
         "fetch = 1\nfetch()\nfetcher = 2\n", encoding="utf-8"
     )
@@ -677,6 +730,7 @@ def test_find_references_word_boundaries(testbed: Path) -> None:
 
 
 def test_find_references_empty_name_and_escape(testbed: Path) -> None:
+    # Catches: empty names or escaping def-site paths.
     with pytest.raises(ToolError):
         find_references("", "defs.py", 1)
     with pytest.raises(ToolError, match="escapes"):
@@ -689,6 +743,7 @@ def test_find_references_empty_name_and_escape(testbed: Path) -> None:
 def test_run_tests_exit_code_and_exact_tail(
     testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: a lost exit code or a mis-ordered output tail.
     script = testbed / "eval.sh"
     script.write_text(
         "echo hello; echo to-err >&2; exit 3\n", encoding="utf-8"
@@ -701,6 +756,7 @@ def test_run_tests_exit_code_and_exact_tail(
 def test_run_tests_missing_env_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Catches: a default eval script instead of naming the missing variable.
     monkeypatch.delenv("EVAL_SCRIPT_PATH", raising=False)
     with pytest.raises(ToolError, match="EVAL_SCRIPT_PATH"):
         run_tests()
@@ -709,6 +765,7 @@ def test_run_tests_missing_env_raises(
 def test_run_tests_timeout_is_observation(
     testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: a timeout surfacing as a tool error.
     script = testbed / "slow.sh"
     script.write_text("echo before; sleep 30\n", encoding="utf-8")
     monkeypatch.setenv("EVAL_SCRIPT_PATH", str(script))
@@ -721,6 +778,7 @@ def test_run_tests_timeout_is_observation(
 def test_run_tests_tail_bounded(
     testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: an unbounded output tail.
     script = testbed / "noisy.sh"
     script.write_text("yes A | head -1500\n", encoding="utf-8")
     monkeypatch.setenv("EVAL_SCRIPT_PATH", str(script))
@@ -734,6 +792,7 @@ def test_run_tests_tail_bounded(
 def test_run_tests_no_api_key_forwarded(
     testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: the eval script seeing provider keys.
     script = testbed / "envprobe.sh"
     script.write_text(
         "printenv SENSITIVE_API_KEY || echo absent\n", encoding="utf-8"
@@ -745,11 +804,13 @@ def test_run_tests_no_api_key_forwarded(
 
 
 def test_run_command_layout(testbed: Path) -> None:
+    # Catches: a broken STDOUT/STDERR section layout.
     out = run_command("echo out-line; echo err-line >&2", ".")
     assert out == "Exit code: 0\n\nSTDOUT:\nout-line\n\nSTDERR:\nerr-line"
 
 
 def test_run_command_nonzero_exit(testbed: Path) -> None:
+    # Catches: nonzero exits reported as exit 0.
     out = run_command("exit 7", ".")
     assert out.startswith("Exit code: 7\n\nSTDOUT:\n\n\nSTDERR:\n")
 
@@ -757,6 +818,7 @@ def test_run_command_nonzero_exit(testbed: Path) -> None:
 def test_run_command_timeout_observation(
     testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: a command timeout surfacing as a tool error.
     monkeypatch.setattr(sweb, "COMMAND_TIMEOUT_S", 1.0)
     out = run_command("echo pre; sleep 30", ".")
     assert out.startswith("Timed out after 1 s\n\n")
@@ -764,6 +826,7 @@ def test_run_command_timeout_observation(
 
 
 def test_run_command_empty_and_escape(testbed: Path) -> None:
+    # Catches: empty commands or escaping workdirs.
     with pytest.raises(ToolError):
         run_command("", ".")
     with pytest.raises(ToolError, match="escapes"):
@@ -773,6 +836,7 @@ def test_run_command_empty_and_escape(testbed: Path) -> None:
 def test_run_command_cap_marker(
     testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: an uncapped command report.
     monkeypatch.setattr(sweb, "OUTPUT_CAP", 10)
     out = run_command("echo aaaaaaaaaaaaaaaaaaaa", ".")
     assert out.splitlines()[-1].startswith("[truncated ")
@@ -781,16 +845,19 @@ def test_run_command_cap_marker(
 def test_run_command_no_api_key_forwarded(
     testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: API_KEY variables reaching the child environment.
     monkeypatch.setenv("SECRET_API_KEY", "x")
     out = run_command("printenv SECRET_API_KEY || echo absent", ".")
     assert out == "Exit code: 0\n\nSTDOUT:\nabsent\n\nSTDERR:\n"
 
 
 def test_get_patch_clean_tree(git_testbed: Path) -> None:
+    # Catches: a spurious patch for an unchanged tree.
     assert get_patch() == "No changes detected"
 
 
 def test_get_patch_modified_tracked_file(git_testbed: Path) -> None:
+    # Catches: tracked-file changes missing from the patch.
     (git_testbed / "README.md").write_text("changed\n", encoding="utf-8")
     out = get_patch()
     assert "diff --git a/README.md b/README.md" in out
@@ -798,6 +865,7 @@ def test_get_patch_modified_tracked_file(git_testbed: Path) -> None:
 
 
 def test_get_patch_includes_new_untracked_file(git_testbed: Path) -> None:
+    # Catches: a missing intent-to-add step.
     (git_testbed / "brand_new.py").write_text("n = 1\n", encoding="utf-8")
     out = get_patch()
     assert "diff --git a/brand_new.py b/brand_new.py" in out
@@ -807,6 +875,7 @@ def test_get_patch_includes_new_untracked_file(git_testbed: Path) -> None:
 def test_get_patch_excludes_artifacts_from_run_command(
     git_testbed: Path,
 ) -> None:
+    # Catches: build artifacts polluting the patch.
     out = run_command("mkdir -p build && echo x > build/gen.txt", ".")
     assert out.startswith("Exit code: 0")
     # Nothing else changed, and the artifact is PATCH_IGNOREd: the
@@ -817,6 +886,7 @@ def test_get_patch_excludes_artifacts_from_run_command(
 def test_get_patch_over_cap_raises(
     git_testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: a truncated success instead of an over-cap error.
     (git_testbed / "big_new.py").write_text("x = 1\n" * 100, encoding="utf-8")
     monkeypatch.setattr(sweb, "PATCH_CAP", 50)
     with pytest.raises(ToolError) as excinfo:
@@ -826,6 +896,7 @@ def test_get_patch_over_cap_raises(
 
 
 def test_get_patch_not_a_repository(testbed: Path) -> None:
+    # Catches: raw git failures escaping as internal errors.
     # The plain fixture has a bare .git DIRECTORY, not a repository.
     with pytest.raises(ToolError):
         get_patch()
@@ -837,6 +908,7 @@ def test_get_patch_not_a_repository(testbed: Path) -> None:
 def test_get_patch_literal_pathspecs_for_glob_names(
     git_testbed: Path,
 ) -> None:
+    # Catches: glob metacharacters read as pathspec patterns.
     (git_testbed / "weird[1].py").write_text("w = 1\n", encoding="utf-8")
     out = get_patch()
     # A bracketed name must be taken literally by git add -N, not read
@@ -848,6 +920,7 @@ def test_get_patch_literal_pathspecs_for_glob_names(
 def test_get_patch_git_timeout_is_tool_error(
     testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: a hung git escaping as CommandTimeout.
     fake_bin = testbed / "fakebin"
     fake_bin.mkdir()
     fake_git = fake_bin / "git"
@@ -862,6 +935,7 @@ def test_get_patch_git_timeout_is_tool_error(
 def test_list_files_output_capped(
     testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: an uncapped listing.
     long_dir = testbed / "long"
     long_dir.mkdir()
     for i in range(20):
@@ -875,6 +949,7 @@ def test_list_files_output_capped(
 def test_edit_file_output_capped(
     testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: an uncapped edit report.
     (testbed / "app.py").write_text("x = 1\n", encoding="utf-8")
     monkeypatch.setattr(sweb, "OUTPUT_CAP", 120)
     body = "x = 1\n" + "".join(f"v{i} = undefined_{i}\n" for i in range(30))
@@ -982,6 +1057,7 @@ class FakeBackend:
 def test_all_nine_tools_run_on_fake_backend_without_host_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: tool bodies touching the host filesystem.
     # The discriminating test for the typed seam: TESTBED_PATH points
     # at a directory that does NOT exist on the host, the selection
     # function is patched to return the fake, and every tool still
@@ -1019,6 +1095,7 @@ def test_all_nine_tools_run_on_fake_backend_without_host_paths(
 def test_search_output_is_order_independent(
     testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: output depending on the backend's enumeration order.
     (testbed / "a.py").write_text("z = 1\n", encoding="utf-8")
     (testbed / "b.py").write_text("y = 1\n", encoding="utf-8")
     normal = search_code("1")
@@ -1036,6 +1113,7 @@ def test_search_output_is_order_independent(
 
 
 def test_base_commit_first_commit_stable(git_testbed: Path) -> None:
+    # Catches: recapturing the base (agent commits hiding earlier work).
     first = sweb.get_backend().base_commit()
     assert first is not None
     (git_testbed / "README.md").write_text("more\n", encoding="utf-8")
@@ -1052,12 +1130,14 @@ def test_base_commit_first_commit_stable(git_testbed: Path) -> None:
 
 
 def test_base_commit_non_repository_is_none(testbed: Path) -> None:
+    # Catches: base capture crashing outside a repository.
     assert sweb.get_backend().base_commit() is None
 
 
 def test_base_commit_captured_per_root(
     git_testbed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: one shared base for different roots.
     first = sweb.get_backend().base_commit()
     assert first is not None
     other = tmp_path / "second_root"
@@ -1086,6 +1166,7 @@ def test_base_commit_captured_per_root(
 
 
 def test_backend_run_replaces_invalid_utf8(testbed: Path) -> None:
+    # Catches: a raw UnicodeDecodeError on non-UTF-8 output.
     backend = sweb.get_backend()
     result = backend.run(
         [
@@ -1102,12 +1183,14 @@ def test_backend_run_replaces_invalid_utf8(testbed: Path) -> None:
 
 
 def test_run_command_replaces_invalid_utf8(testbed: Path) -> None:
+    # Catches: a decode crash in the tool observation.
     out = run_command("printf 'a\\377b'", ".")
     assert out.startswith("Exit code: 0\n\nSTDOUT:\na\ufffdb")
     assert "Traceback" not in out and "UnicodeDecodeError" not in out
 
 
 def test_backend_run_keeps_crlf_bytes(testbed: Path) -> None:
+    # Catches: newline translation corrupting captured output.
     backend = sweb.get_backend()
     result = backend.run(
         [sys.executable, "-c", "print('a\\r\\nb', end='')"],
@@ -1122,6 +1205,7 @@ def test_backend_run_keeps_crlf_bytes(testbed: Path) -> None:
 def test_backend_run_strict_flag(
     testbed: Path,
 ) -> None:
+    # Catches: strict mode accepting invalid bytes or rejecting valid ones.
     backend = sweb.get_backend()
     with pytest.raises(ToolError, match="not valid UTF-8"):
         backend.run(
@@ -1148,6 +1232,7 @@ def test_backend_run_strict_flag(
 def test_backend_run_stream_cap_and_dropped_bytes(
     testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: unbounded buffering or a wrong dropped count.
     monkeypatch.setattr(sweb, "STREAM_CAP_BYTES", 10)
     backend = sweb.get_backend()
     result = backend.run(
@@ -1163,6 +1248,7 @@ def test_backend_run_stream_cap_and_dropped_bytes(
 def test_run_command_dropped_bytes_marker(
     testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: silent loss of over-cap command output.
     monkeypatch.setattr(sweb, "STREAM_CAP_BYTES", 10)
     out = run_command("printf 'xxxxxxxxxxxxxxxxxxxx'", ".")
     # 20 bytes emitted, 10 kept: the marker names the dropped count and
@@ -1173,6 +1259,7 @@ def test_run_command_dropped_bytes_marker(
 def test_run_tests_dropped_bytes_marker(
     testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: silent loss of over-cap eval output.
     script = testbed / "noisy.sh"
     script.write_text("printf 'xxxxxxxxxxxxxxxxxxxx'\n", encoding="utf-8")
     monkeypatch.setenv("EVAL_SCRIPT_PATH", str(script))
@@ -1184,6 +1271,7 @@ def test_run_tests_dropped_bytes_marker(
 def test_backend_run_timeout_descendant_setsid_does_not_hang(
     testbed: Path,
 ) -> None:
+    # Catches: an unbounded drain when a setsid descendant holds the pipes.
     backend = sweb.get_backend()
     script = testbed / "detach.sh"
     # The group leader (bash + sleep 30) is killed at expiry; the
@@ -1220,6 +1308,7 @@ def test_backend_run_timeout_descendant_setsid_does_not_hang(
 
 
 def test_search_skips_symlinked_python_escaping_root(testbed: Path) -> None:
+    # Catches: file symlinks extending the search scope.
     outside_dir = testbed.parent / "sweb_outside_b"
     outside_dir.mkdir(exist_ok=True)
     secret = outside_dir / "secret.py"
@@ -1238,6 +1327,7 @@ def test_search_skips_symlinked_python_escaping_root(testbed: Path) -> None:
 
 
 def test_edit_bom_file_reports_syntax_ok(testbed: Path) -> None:
+    # Catches: BOM'd files failing checks or losing the BOM.
     (testbed / "bom.py").write_bytes("\ufeffx = 1\n".encode("utf-8"))
     out = edit_file("bom.py", "x = 1", "x = 2")
     lines = out.splitlines()
@@ -1258,6 +1348,7 @@ def test_edit_bom_file_reports_syntax_ok(testbed: Path) -> None:
 
 
 def test_line_numbers_ignore_form_feed(testbed: Path) -> None:
+    # Catches: splitlines-style form-feed splitting shifting line numbers.
     (testbed / "ff.py").write_text("a = 1\n\x0cb = 2\n", encoding="utf-8")
     # Python counts lines by newline only: the form feed stays INSIDE
     # line 2 (a \x0c-starting line would shift every later number).
@@ -1267,6 +1358,7 @@ def test_line_numbers_ignore_form_feed(testbed: Path) -> None:
 
 
 def test_edit_file_extra_module_dunders_known(testbed: Path) -> None:
+    # Catches: the newer module dunder globals reported as undefined.
     (testbed / "app.py").write_text("x = 1\n", encoding="utf-8")
     body = (
         "x = 1\n"
@@ -1282,6 +1374,7 @@ def test_edit_file_extra_module_dunders_known(testbed: Path) -> None:
 
 
 def test_edit_file_nul_reports_syntax_error(testbed: Path) -> None:
+    # Catches: a NUL byte crashing the checks as an internal ValueError.
     (testbed / "app.py").write_text("x = 1\n", encoding="utf-8")
     out = edit_file("app.py", "x = 1", "x = 1\x00")
     lines = out.splitlines()
@@ -1293,6 +1386,7 @@ def test_edit_file_nul_reports_syntax_error(testbed: Path) -> None:
 
 
 def test_read_file_empty_file(testbed: Path) -> None:
+    # Catches: empty files erroring on the default start_line.
     (testbed / "empty.py").write_text("", encoding="utf-8")
     assert read_file("empty.py") == ""
     with pytest.raises(ToolError):
@@ -1300,6 +1394,7 @@ def test_read_file_empty_file(testbed: Path) -> None:
 
 
 def test_edit_crlf_file_with_lf_old_str(testbed: Path) -> None:
+    # Catches: LF-normalized old_str failing on CRLF files.
     target = testbed / "win2.py"
     target.write_bytes(b"a = 1\r\nb = 2\r\nc = 3\r\n")
     # old_str exactly as read_file would hand it over (LF-normalized).
@@ -1313,6 +1408,7 @@ def test_edit_crlf_file_with_lf_old_str(testbed: Path) -> None:
 def test_child_env_drops_lowercase_api_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Catches: a case-sensitive API_KEY filter.
     monkeypatch.setenv("openai_api_key", "x")
     env = sweb._child_env()
     assert "openai_api_key" not in env
@@ -1321,6 +1417,7 @@ def test_child_env_drops_lowercase_api_key(
 def test_list_files_char_cap_then_files_marker(
     testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: the files marker cut off by the character cap.
     long_dir = testbed / "cappedir"
     long_dir.mkdir()
     for i in (1, 2, 3):
@@ -1337,6 +1434,7 @@ def test_list_files_char_cap_then_files_marker(
 
 
 def test_search_tools_never_return_non_python(testbed: Path) -> None:
+    # Catches: non-.py files entering search results.
     (testbed / "notes.md").write_text(
         "return\nzzz_marker = 1\n", encoding="utf-8"
     )
@@ -1346,17 +1444,20 @@ def test_search_tools_never_return_non_python(testbed: Path) -> None:
 
 
 def test_read_file_directory_raises(testbed: Path) -> None:
+    # Catches: directories read as empty files.
     with pytest.raises(ToolError):
         read_file("pkg")
 
 
 def test_run_command_nested_workdir(testbed: Path) -> None:
+    # Catches: workdir ignored (commands always run at the root).
     out = run_command("test -f core.py && echo present", "pkg")
     assert out.startswith("Exit code: 0")
     assert "present" in out
 
 
 def test_intermediate_symlinked_dir_denied(testbed: Path) -> None:
+    # Catches: symlinked intermediate directories escaping confinement.
     outside = testbed.parent / "sweb_outside_c"
     outside.mkdir(exist_ok=True)
     (outside / "file.txt").write_text("s = 1\n", encoding="utf-8")
@@ -1372,6 +1473,7 @@ def test_intermediate_symlinked_dir_denied(testbed: Path) -> None:
 
 
 def test_get_patch_includes_staged_changes(git_testbed: Path) -> None:
+    # Catches: index-relative diffs losing staged work.
     (git_testbed / "README.md").write_text("staged work\n", encoding="utf-8")
     assert run_command("git add -A", ".").startswith("Exit code: 0")
     # A staged change is part of the work: it must still be in the
@@ -1380,6 +1482,7 @@ def test_get_patch_includes_staged_changes(git_testbed: Path) -> None:
 
 
 def test_get_patch_includes_committed_changes(git_testbed: Path) -> None:
+    # Catches: diffs losing committed agent work.
     (git_testbed / "README.md").write_text(
         "committed work\n", encoding="utf-8"
     )
@@ -1393,6 +1496,7 @@ def test_get_patch_includes_committed_changes(git_testbed: Path) -> None:
 def test_get_patch_base_captured_at_first_construction(
     git_testbed: Path,
 ) -> None:
+    # Catches: lazy base capture (misses pre-capture commits).
     assert list_files()  # first tool call: the base is captured NOW
     (git_testbed / "README.md").write_text("later work\n", encoding="utf-8")
     assert run_command("git add -A && git commit -qm later", ".").startswith(
@@ -1404,6 +1508,7 @@ def test_get_patch_base_captured_at_first_construction(
 def test_get_patch_repo_without_commits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Catches: a crash when no base commit exists.
     repo = tmp_path / "no_commits"
     repo.mkdir()
     (repo / "new.py").write_text("n = 1\n", encoding="utf-8")
@@ -1421,12 +1526,14 @@ def test_get_patch_repo_without_commits(
 
 
 def test_get_patch_non_utf8_diff_is_tool_error(git_testbed: Path) -> None:
+    # Catches: non-UTF-8 patches decoded silently.
     (git_testbed / "README.md").write_bytes(b"ok\n\xff bad\n")
     with pytest.raises(ToolError, match="not valid UTF-8"):
         get_patch()
 
 
 def test_get_patch_git_config_independent(git_testbed: Path) -> None:
+    # Catches: repo git config corrupting the patch.
     (git_testbed / "README.md").write_text("cfg work\n", encoding="utf-8")
     setup = run_command(
         "git config diff.noprefix true"
@@ -1449,6 +1556,7 @@ def test_get_patch_git_config_independent(git_testbed: Path) -> None:
 def test_get_patch_missing_base_commit_is_tool_error(
     git_testbed: Path,
 ) -> None:
+    # Catches: a missing base object producing a silently wrong patch.
     assert list_files()  # first construction captures the base
     base = sweb.get_backend().base_commit()
     assert base is not None
