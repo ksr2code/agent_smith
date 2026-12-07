@@ -159,9 +159,10 @@ class Backend(Protocol):
       the only shell case (sh -c style), for run_tests and
       run_command.
     - base_commit() -> str | None: the commit HEAD pointed to when
-      first captured for this root in this process (lazily, once per
-      resolved root), or None when there is no HEAD or the capture
-      fails. Never raises.
+      this backend's root was FIRST constructed in this process (the
+      local backend captures eagerly at construction, once per
+      resolved root, with this accessor as the lazy fallback), or
+      None when there is no HEAD or the capture fails. Never raises.
     """
 
     def base_commit(self) -> str | None: ...
@@ -213,6 +214,11 @@ class LocalBackend:
 
     def __init__(self, root: Path) -> None:
         self.root = root
+        # Eager base capture: the FIRST construction for a root fixes
+        # the starting commit (before the agent can commit anything),
+        # so get_patch stays complete. A failing capture yields None
+        # and never breaks a tool.
+        self.base_commit()
 
     def confine(self, raw: str) -> str:
         """Normalize then confine under the root; return the display."""
@@ -905,20 +911,33 @@ def run_command(command: str, workdir: str = ".") -> str:
 def get_patch() -> str:
     """Return the complete testbed diff; untracked files included.
 
-    Runs git in the testbed root with NO shell: untracked files are
-    listed (-z, exclude-standard), PATCH_IGNORE entries dropped, the
-    rest intent-to-add (git add -N, chunked), then
-    "git -c core.fileMode=false diff" returned VERBATIM — never
-    truncated (protocol §5: complete patch or explicit error; over
-    PATCH_CAP is a tool error naming the size and the cap). A clean
-    tree returns "No changes detected"; a git failure or a hung git
-    command is a tool error (the latter carrying the timeout).
+    The patch is the diff from the commit HEAD pointed to when the
+    backend was FIRST created for this root in this process — so
+    staged or committed agent work is never lost. Runs git in the
+    testbed root with NO shell and strict UTF-8 decode: untracked
+    files are listed (-z, exclude-standard), PATCH_IGNORE entries
+    dropped, the rest intent-to-add (git add -N, --literal-pathspecs,
+    chunked), then a pinned diff command (-c core.fileMode=false, -c
+    diff.noprefix=false, -c diff.mnemonicPrefix=false, diff
+    --no-color --no-ext-diff --no-textconv) against the base commit —
+    or without it when the repository has no commits yet — returned
+    VERBATIM, never truncated (protocol §5: complete patch or
+    explicit error; over PATCH_CAP is a tool error naming the size
+    and the cap). A clean tree returns "No changes detected"; a git
+    failure, a hung git command, or a non-UTF-8 patch is a tool
+    error. Limits: binary files are not representable in the text
+    diff, and the intent-to-add step leaves entries in the index (a
+    later call is unaffected; truly concurrent calls can collide on
+    the index lock).
     """
     backend = get_backend()
+    base = backend.base_commit()
 
     def _git(argv: list[str]) -> str:
         try:
-            result = backend.run(argv, ".", None, COMMAND_TIMEOUT_S)
+            result = backend.run(
+                argv, ".", None, COMMAND_TIMEOUT_S, strict=True
+            )
         except CommandTimeout as exc:
             raise ToolError(
                 f"git timed out after {COMMAND_TIMEOUT_S:g} s"
@@ -935,7 +954,22 @@ def get_patch() -> str:
         # names with glob metacharacters are taken literally, never
         # read as a pathspec pattern.
         _git(["git", "--literal-pathspecs", "add", "-N", "--"] + chunk)
-    diff = _git(["git", "-c", "core.fileMode=false", "diff"])
+    diff_argv = [
+        "git",
+        "-c",
+        "core.fileMode=false",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+    ]
+    if base is not None:
+        diff_argv.append(base)
+    diff = _git(diff_argv)
     if not diff:
         return "No changes detected"
     if len(diff) > PATCH_CAP:

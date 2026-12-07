@@ -119,6 +119,24 @@ Option (b) (PROJECT_PLAN §2 ADR row 0009: tools run locally on
   one leading byte-order mark — for parsing only, the file on disk
   is never altered.
 
+## Amendment (2026-12-08, T10 review round 3 — the patch is complete)
+
+- get_patch diffs from the commit HEAD pointed to when the backend
+  was FIRST created for the root in this process: the capture is
+  eager (at first construction, before the agent can commit), with
+  the lazy accessor kept as fallback. Staged or committed agent work
+  therefore never vanishes from the submitted patch, and a
+  repository with no commits yet diffs without a base argument.
+- The diff command pins the git settings that would otherwise change
+  or break the patch: -c core.fileMode=false, -c diff.noprefix=false,
+  -c diff.mnemonicPrefix=false, and --no-color --no-ext-diff
+  --no-textconv. Every git call decodes strictly: a non-UTF-8 patch
+  is an explicit tool error, never a silently corrupted one.
+- Documented limits: binary files are not representable in the text
+  diff, and the intent-to-add step leaves entries in the index (a
+  later call is unaffected; truly concurrent calls can collide on
+  the index lock).
+
 ## Consequences
 
 - Tool behavior is identical in local and Docker modes by
@@ -140,3 +158,9 @@ Option (b) (PROJECT_PLAN §2 ADR row 0009: tools run locally on
   testbed, but the shell itself is bounded only by the operating-
   system user. The container is the isolation boundary in Docker
   mode.
+- In the installed SDK, synchronous tool functions run on the
+  server's event-loop thread, so a tool call occupies the loop until
+  it returns; every wait in this module is bounded, and the agent
+  loop calls tools sequentially, so this is acceptable. A client
+  that needs concurrent calls over streamable HTTP must account for
+  it.

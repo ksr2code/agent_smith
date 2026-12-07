@@ -1366,3 +1366,101 @@ def test_intermediate_symlinked_dir_denied(testbed: Path) -> None:
         read_file("evil/file.txt")
     with pytest.raises(ToolError, match="escapes"):
         list_files(directory="evil")
+
+
+# --- get_patch against the starting commit (round 3, commit A) ----------
+
+
+def test_get_patch_includes_staged_changes(git_testbed: Path) -> None:
+    (git_testbed / "README.md").write_text("staged work\n", encoding="utf-8")
+    assert run_command("git add -A", ".").startswith("Exit code: 0")
+    # A staged change is part of the work: it must still be in the
+    # submitted patch (working-tree-vs-index would lose it).
+    assert "+staged work" in get_patch()
+
+
+def test_get_patch_includes_committed_changes(git_testbed: Path) -> None:
+    (git_testbed / "README.md").write_text(
+        "committed work\n", encoding="utf-8"
+    )
+    assert run_command("git add -A && git commit -qm wip", ".").startswith(
+        "Exit code: 0"
+    )
+    # A committed change is also part of the work.
+    assert "+committed work" in get_patch()
+
+
+def test_get_patch_base_captured_at_first_construction(
+    git_testbed: Path,
+) -> None:
+    assert list_files()  # first tool call: the base is captured NOW
+    (git_testbed / "README.md").write_text("later work\n", encoding="utf-8")
+    assert run_command("git add -A && git commit -qm later", ".").startswith(
+        "Exit code: 0"
+    )
+    assert "+later work" in get_patch()
+
+
+def test_get_patch_repo_without_commits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "no_commits"
+    repo.mkdir()
+    (repo / "new.py").write_text("n = 1\n", encoding="utf-8")
+    for argv in (
+        ["git", "init"],
+        ["git", "config", "user.name", "T"],
+        ["git", "config", "user.email", "t@t"],
+    ):
+        proc = subprocess.run(argv, cwd=repo, capture_output=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+    monkeypatch.setenv("TESTBED_PATH", str(repo))
+    patch = get_patch()  # no HEAD yet: must not error
+    assert "diff --git a/new.py b/new.py" in patch
+    assert "+n = 1" in patch
+
+
+def test_get_patch_non_utf8_diff_is_tool_error(git_testbed: Path) -> None:
+    (git_testbed / "README.md").write_bytes(b"ok\n\xff bad\n")
+    with pytest.raises(ToolError, match="not valid UTF-8"):
+        get_patch()
+
+
+def test_get_patch_git_config_independent(git_testbed: Path) -> None:
+    (git_testbed / "README.md").write_text("cfg work\n", encoding="utf-8")
+    setup = run_command(
+        "git config diff.noprefix true"
+        " && git config color.ui always"
+        " && printf '#!/bin/sh\\nexit 0\\n' > extdiff.sh"
+        " && chmod +x extdiff.sh"
+        " && git config diff.external ./extdiff.sh",
+        ".",
+    )
+    assert setup.startswith("Exit code: 0")
+    patch = get_patch()
+    # The pinned options beat the repo's own git config: standard
+    # a/ b/ prefixes, no color escapes, and the real (not external)
+    # diff driver's output.
+    assert "diff --git a/README.md b/README.md" in patch
+    assert "+cfg work" in patch
+    assert "\x1b[" not in patch
+
+
+def test_get_patch_missing_base_commit_is_tool_error(
+    git_testbed: Path,
+) -> None:
+    assert list_files()  # first construction captures the base
+    base = sweb.get_backend().base_commit()
+    assert base is not None
+    for command in (
+        "git checkout --orphan fresh2",
+        "git add -A && git commit -qm fresh2",
+        "git branch -D main || true; git branch -D master || true; true",
+        "git reflog expire --expire=now --all && git gc --prune=now --quiet",
+    ):
+        assert run_command(command, ".").startswith("Exit code: 0"), command
+    # The captured base object no longer exists: an explicit tool
+    # error carrying git's message, not a silently wrong patch.
+    with pytest.raises(ToolError, match="bad object") as excinfo:
+        get_patch()
+    assert base[:8] in str(excinfo.value)
