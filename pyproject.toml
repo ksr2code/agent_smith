@@ -18,13 +18,14 @@ dependencies = [
 sandbox = "sandbox.cli:main"
 
 [tool.hatch.build.targets.wheel]
-# models.py (T02, verbatim grader contract) and solution_io.py (T03)
-# are installed via py-modules; both land at the repo root (ADR-0010).
-# mcp_tools_swebench.py (T10) is a root module too: tests resolve it
-# through the editable .pth (which adds the repo root), but the wheel
-# needs the explicit py-modules entry to ship it.
+# The four packages ship as packages; the root modules (models.py
+# T02 verbatim grader contract, solution_io.py T03,
+# mcp_tools_swebench.py T10 — ADR-0010) ship via force-include,
+# which hatchling honors. NOTE: a `py-modules` key (setuptools
+# spelling) is SILENTLY IGNORED by hatchling — it was declared here
+# since T03 while the wheel shipped none of the modules.
 packages = ["sandbox", "agent", "llm", "mcp_client"]
-py-modules = ["models", "solution_io", "mcp_tools_swebench"]
+force-include = { "models.py" = "models.py", "solution_io.py" = "solution_io.py", "mcp_tools_swebench.py" = "mcp_tools_swebench.py" }
 
 [tool.ruff]
 line-length = 79
