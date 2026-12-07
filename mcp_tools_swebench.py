@@ -2,20 +2,25 @@
 
 The nine tools are thin: matching, formatting, and output caps live
 host-side in this module, while ALL file and process access goes
-through one I/O backend object (LocalBackend here; a Docker backend
-selected by AGENT_CONTAINER arrives with T23 and must reproduce the
-same operation contract, so outputs stay byte-identical across modes
-— ADR-0009).
+through one typed I/O seam, the Backend Protocol. Tool bodies handle
+only strings and Backend operations — no Path, no resolve or is-dir
+checks, no subprocess — so any backend that satisfies the Protocol
+plugs in without touching tool logic (LocalBackend here; the Docker
+backend selected by AGENT_CONTAINER arrives with T23 and must
+reproduce the same operation contract, so outputs stay byte-identical
+across modes — ADR-0009).
 
-Every path is confined under TESTBED_PATH, which is read from the
-environment on every tool call (never cached, never hardcoded) and
-resolved; a resolved path must equal the root or have the root among
-its parents, so symlinks and dot-dot escapes are denied with a tool
-error. Tool errors raise ToolError (FastMCP marks the call isError).
-Child commands never receive environment variables whose name
-contains API_KEY; a child-command timeout is a CommandTimeout
-carrying the partial output, and the tool layer shapes the returned
-observation.
+Every path argument is a DISPLAY PATH confined under TESTBED_PATH,
+which the backend factory reads from the environment on every call
+(never cached, never hardcoded). In local mode confinement is
+resolve()-then-parents, so symlinks and dot-dot escapes are denied
+with a tool error. Tool errors raise ToolError (FastMCP marks the
+call isError). Child commands never receive environment variables
+whose name contains API_KEY; a child-command timeout is a
+CommandTimeout carrying the partial output, and the tool layer shapes
+the returned observation. The search tools sort their matches by
+display path and line, so output never depends on the backend's
+enumeration order.
 
 The tools: read_file (cat -n style), edit_file (replace + syntax and
 lint feedback), list_files, search_code, and
@@ -37,8 +42,10 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Protocol
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -78,69 +85,131 @@ class CommandTimeout(Exception):
         self.stderr = stderr
 
 
-class LocalBackend:
-    """File/process access to the testbed (local mode).
+_BASE_COMMITS: dict[str, str | None] = {}
+_BASE_COMMIT_LOCK = threading.Lock()
 
-    Operation contract — the Docker backend (T23) must reproduce it
+
+class Backend(Protocol):
+    """The typed I/O seam every tool depends on.
+
+    All path arguments are DISPLAY PATHS: absolute forward-slash
+    strings under the testbed root, exactly as tool outputs print
+    them. The Docker backend (T23) must reproduce this contract
     exactly so tool outputs stay byte-identical across modes:
 
-    - read_text(path) -> str: file content decoded as UTF-8, with
-      line endings preserved byte-for-byte (opened with newline="",
-      so CRLF files survive edits unchanged). A decode failure or
-      OS-level read failure is a ToolError.
-    - write_text(path, text) -> None: writes text as UTF-8, no line
-      ending translation (newline=""). An OS-level failure is a
-      ToolError.
-    - list_files(directory, pattern) -> list[str]: every file under
-      directory as a root-relative display path (forward slashes),
-      sorted, with anything under a .git directory filtered out and
-      fnmatch applied to the root-relative path (PATCH_IGNORE does
-      NOT scope the listing; it scopes searches and patches).
+    - confine(raw) -> display path: normalize then confine under the
+      root; symlink and dot-dot escapes raise ToolError. Local mode
+      resolves against the host root; Docker mode confines lexically
+      inside the container.
+    - is_dir(display) -> bool: existence is checked against the
+      backend's own filesystem (inside the container in Docker mode).
+    - read_text(display) -> str: UTF-8 text with line endings
+      preserved byte-for-byte; decode or read failures are ToolError.
+    - write_text(display, text) -> None: UTF-8, no newline
+      translation; OS failures are ToolError.
+    - list_files(directory) -> list[str]: every file under directory
+      as a root-relative path, sorted, with the .git directory
+      filtered out and nothing else — matching, ordering across
+      files, and capping happen in the tool layer.
+    - relative_of(display) -> str: the root-relative form of a
+      display path.
     - iter_python_files() -> Iterator[tuple[str, str]]: pairs of
-      (absolute display path, text) for every .py file under the root,
+      (display path, text) for every .py file under the root,
       skipping the .git directory, PATCH_IGNORE entries, and files
-      that do not decode as UTF-8 (search must stay robust; read_file
-      still errors explicitly when asked for a bad file directly).
+      that do not decode as UTF-8. The enumeration ORDER is not part
+      of this contract — the tools sort their matches.
     - run(argv, workdir, stdin, timeout) -> (exit code, stdout,
-      stderr): runs argv with NO shell, stdin as text (None = closed
-      at once), the filtered child environment (no *API_KEY*
-      variables), bounded by timeout. The child starts its own process
-      group, so a timeout kills the WHOLE tree: the child is killed,
-      the pipes are drained, and CommandTimeout is raised carrying the
-      partial output — a timeout is an observation for the tool layer
-      to shape, NOT a tool error. OS-level spawn failures (cannot run)
-      are ToolError.
+      stderr): argv run with NO shell; workdir "." names the testbed
+      root, anything else is a display path; stdin is text (None =
+      closed at once); the child environment is filtered (no
+      *API_KEY* variables); the child runs in its own process group,
+      and on expiry the whole tree is killed, the pipes drained, and
+      CommandTimeout raised with the partial output — never ToolError.
+      OS-level spawn failures are ToolError.
     - run_shell(command, workdir, timeout) -> same return shape and
       timeout semantics: the only shell case (sh -c style), for
       run_tests and run_command.
+    - base_commit() -> str | None: the commit HEAD pointed to when
+      first captured for this root in this process (lazily, once per
+      resolved root), or None when there is no HEAD or the capture
+      fails. Never raises.
+    """
 
-    Paths are absolute testbed paths; the root is fixed at
-    construction time (the selection function re-reads TESTBED_PATH on
-    every call, so nothing survives across calls).
+    def base_commit(self) -> str | None: ...
+
+    def confine(self, raw: str) -> str: ...
+
+    def is_dir(self, display: str) -> bool: ...
+
+    def read_text(self, display: str) -> str: ...
+
+    def write_text(self, display: str, text: str) -> None: ...
+
+    def list_files(self, directory: str) -> list[str]: ...
+
+    def relative_of(self, display: str) -> str: ...
+
+    def iter_python_files(self) -> Iterator[tuple[str, str]]: ...
+
+    def run(
+        self,
+        argv: list[str],
+        workdir: str,
+        stdin: str | None,
+        timeout: float,
+    ) -> tuple[int, str, str]: ...
+
+    def run_shell(
+        self, command: str, workdir: str, timeout: float
+    ) -> tuple[int, str, str]: ...
+
+
+class LocalBackend:
+    """Local backend: direct host-filesystem and subprocess access.
+
+    The root is a resolved host Path fixed at construction (the
+    factory re-reads TESTBED_PATH per call, so nothing survives
+    across calls). Confinement is resolve()-then-parents; existence
+    checks and file I/O run against the host; base_commit captures
+    once per resolved root into a process-level map guarded by a
+    lock, implemented with git run through this backend (no shell).
     """
 
     def __init__(self, root: Path) -> None:
         self.root = root
 
-    def read_text(self, path: Path) -> str:
+    def confine(self, raw: str) -> str:
+        """Normalize then confine under the root; return the display."""
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = self.root / candidate
+        resolved = candidate.resolve()
+        if resolved != self.root and self.root not in resolved.parents:
+            raise ToolError(f"path escapes the testbed root: {raw}")
+        return resolved.as_posix()
+
+    def is_dir(self, display: str) -> bool:
+        return Path(display).is_dir()
+
+    def read_text(self, display: str) -> str:
         try:
-            with open(path, "r", encoding="utf-8", newline="") as fh:
+            with open(display, "r", encoding="utf-8", newline="") as fh:
                 return fh.read()
         except UnicodeDecodeError as exc:
             raise ToolError(
-                f"cannot decode {path.as_posix()} as UTF-8: {exc}"
+                f"cannot decode {display} as UTF-8: {exc}"
             ) from exc
         except OSError as exc:
-            raise ToolError(f"cannot read {path.as_posix()}: {exc}") from exc
+            raise ToolError(f"cannot read {display}: {exc}") from exc
 
-    def write_text(self, path: Path, text: str) -> None:
+    def write_text(self, display: str, text: str) -> None:
         try:
-            with open(path, "w", encoding="utf-8", newline="") as fh:
+            with open(display, "w", encoding="utf-8", newline="") as fh:
                 fh.write(text)
         except OSError as exc:
-            raise ToolError(f"cannot write {path.as_posix()}: {exc}") from exc
+            raise ToolError(f"cannot write {display}: {exc}") from exc
 
-    def list_files(self, directory: Path, pattern: str) -> list[str]:
+    def list_files(self, directory: str) -> list[str]:
         matches: list[str] = []
         for dirpath, dirnames, filenames in os.walk(
             directory, followlinks=False
@@ -148,11 +217,19 @@ class LocalBackend:
             dirnames[:] = sorted(d for d in dirnames if d != ".git")
             for name in sorted(filenames):
                 rel = (Path(dirpath) / name).relative_to(self.root).as_posix()
-                if fnmatch.fnmatch(rel, pattern):
-                    matches.append(rel)
+                matches.append(rel)
         return sorted(matches)
 
+    def relative_of(self, display: str) -> str:
+        prefix = self.root.as_posix().rstrip("/") + "/"
+        if display.startswith(prefix):
+            return display[len(prefix) :]
+        return display
+
     def iter_python_files(self) -> Iterator[tuple[str, str]]:
+        # Enumeration order: sorted directory names depth-first, files
+        # sorted within each directory (os.walk top-down). NOT part of
+        # the contract — the tools sort their matches.
         for dirpath, dirnames, filenames in os.walk(
             self.root, followlinks=False
         ):
@@ -171,17 +248,41 @@ class LocalBackend:
                     continue
                 yield full.as_posix(), text
 
+    def base_commit(self) -> str | None:
+        key = self.root.as_posix()
+        with _BASE_COMMIT_LOCK:
+            if key in _BASE_COMMITS:
+                return _BASE_COMMITS[key]
+        commit = self._capture_head_commit()
+        with _BASE_COMMIT_LOCK:
+            _BASE_COMMITS[key] = commit
+        return commit
+
+    def _capture_head_commit(self) -> str | None:
+        try:
+            code, out, _err = self.run(
+                ["git", "rev-parse", "--verify", "HEAD"],
+                ".",
+                None,
+                COMMAND_TIMEOUT_S,
+            )
+        except (ToolError, CommandTimeout):
+            return None
+        if code != 0:
+            return None
+        return out.strip() or None
+
     def run(
         self,
         argv: list[str],
-        workdir: Path,
+        workdir: str,
         stdin: str | None,
         timeout: float,
     ) -> tuple[int, str, str]:
         try:
             proc = subprocess.Popen(
                 argv,
-                cwd=workdir,
+                cwd=self.root if workdir == "." else Path(workdir),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -197,13 +298,13 @@ class LocalBackend:
     def run_shell(
         self,
         command: str,
-        workdir: Path,
+        workdir: str,
         timeout: float,
     ) -> tuple[int, str, str]:
         try:
             proc = subprocess.Popen(
                 command,
-                cwd=workdir,
+                cwd=self.root if workdir == "." else Path(workdir),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -247,12 +348,14 @@ def _finish(
     return proc.returncode, out, err
 
 
-def get_backend() -> LocalBackend:
-    """Return the I/O backend for this tool call.
+def get_backend() -> Backend:
+    """Select the backend for this tool call — the single hook point.
 
-    The testbed root is re-read from TESTBED_PATH on every call (never
-    cached). T23 hooks here: AGENT_CONTAINER will select the Docker
-    backend instead.
+    The factory re-reads TESTBED_PATH on every call (root validation
+    happens there: a missing or non-directory TESTBED_PATH is a tool
+    error) and constructs a fresh LocalBackend, so nothing survives
+    across calls. T23 hooks HERE: AGENT_CONTAINER will select the
+    Docker backend.
     """
     return LocalBackend(_testbed_root())
 
@@ -266,23 +369,6 @@ def _testbed_root() -> Path:
     if not root.is_dir():
         raise ToolError(f"TESTBED_PATH is not an existing directory: {raw}")
     return root.resolve()
-
-
-def _confine(root: Path, raw: str) -> tuple[Path, str]:
-    """Normalize then confine a path under the testbed root.
-
-    Returns (resolved absolute path, display path). The resolved path
-    must equal the root or have the root among its parents, so
-    symlinks and dot-dot escapes are denied with a tool error.
-    """
-    resolved_root = root.resolve()
-    candidate = Path(raw)
-    if not candidate.is_absolute():
-        candidate = resolved_root / candidate
-    resolved = candidate.resolve()
-    if resolved != resolved_root and resolved_root not in resolved.parents:
-        raise ToolError(f"path escapes the testbed root: {raw}")
-    return resolved, resolved.as_posix()
 
 
 def _dir_pruned(name: str) -> bool:
@@ -437,13 +523,13 @@ def read_file(
             f"end_line ({end_line}) is smaller than start_line ({start_line})"
         )
     backend = get_backend()
-    path, _ = _confine(backend.root, filepath)
-    text = backend.read_text(path)
+    display = backend.confine(filepath)
+    text = backend.read_text(display)
     lines = text.splitlines()
     if start_line > len(lines):
         raise ToolError(
             f"start_line {start_line} is beyond the last line: "
-            f"{path.as_posix()} has {len(lines)} lines"
+            f"{display} has {len(lines)} lines"
         )
     selected = lines[start_line - 1 : end_line]
     numbered = [
@@ -461,27 +547,21 @@ def list_files(directory: str = ".", pattern: str = "*") -> str:
     a [truncated N files] marker when more exist.
     """
     backend = get_backend()
-    dir_path, _ = _confine(backend.root, directory)
-    if not dir_path.is_dir():
-        raise ToolError(f"not a directory: {dir_path.as_posix()}")
-    rel_paths = backend.list_files(dir_path, pattern)
+    dir_display = backend.confine(directory)
+    if not backend.is_dir(dir_display):
+        raise ToolError(f"not a directory: {dir_display}")
+    # Matching happens HERE, not in the backend: it gets every file,
+    # we apply the fnmatch, the LIST_LIMIT cut, and both markers.
+    rel_paths = [
+        rel
+        for rel in backend.list_files(dir_display)
+        if fnmatch.fnmatch(rel, pattern)
+    ]
+    rel_paths.sort()
     out = "\n".join(rel_paths[:LIST_LIMIT])
     if len(rel_paths) > LIST_LIMIT:
         out += f"\n[truncated {len(rel_paths) - LIST_LIMIT} files]"
     return _cap_output(out)
-
-
-def _relative_of(root: Path, display: str) -> str:
-    """Root-relative form of a display path.
-
-    Host-side helper: a Docker backend's tool layer reuses it to
-    derive the relative path from whatever display path its candidates
-    carry, so file_pattern matching stays byte-identical across modes.
-    """
-    prefix = root.as_posix().rstrip("/") + "/"
-    if display.startswith(prefix):
-        return display[len(prefix) :]
-    return display
 
 
 def _line_at(text: str, lineno: int) -> str:
@@ -506,18 +586,19 @@ def search_code(pattern: str, file_pattern: str = "*") -> str:
     except re.error as exc:
         raise ToolError(f"invalid pattern: {exc}") from exc
     backend = get_backend()
-    out: list[str] = []
+    matches: list[tuple[str, int, str]] = []
     for display, text in backend.iter_python_files():
-        if not fnmatch.fnmatch(
-            _relative_of(backend.root, display), file_pattern
-        ):
+        if not fnmatch.fnmatch(backend.relative_of(display), file_pattern):
             continue
         for lineno, line in enumerate(text.splitlines(), start=1):
             if regex.search(line):
-                out.append(f"{display}:{lineno} {line}")
-    if not out:
+                matches.append((display, lineno, line))
+    if not matches:
         return "No matches found"
-    return _cap_output("\n".join(out))
+    # Enumeration order is backend-specific: sort by display path,
+    # then line, so output never depends on it.
+    matches.sort(key=lambda m: (m[0], m[1]))
+    return _cap_output("\n".join(f"{d}:{n} {line}" for d, n, line in matches))
 
 
 @mcp.tool()
@@ -531,7 +612,7 @@ def search_function_or_class_definition_in_code(name: str) -> str:
     if not name:
         raise ToolError("name must not be empty")
     backend = get_backend()
-    out: list[str] = []
+    matches: list[tuple[str, int, str]] = []
     for display, text in backend.iter_python_files():
         try:
             tree = ast.parse(text)
@@ -545,12 +626,13 @@ def search_function_or_class_definition_in_code(name: str) -> str:
                 )
                 and node.name == name
             ):
-                out.append(
-                    f"{display}:{node.lineno} {_line_at(text, node.lineno)}"
+                matches.append(
+                    (display, node.lineno, _line_at(text, node.lineno))
                 )
-    if not out:
+    if not matches:
         return "No matches found"
-    return _cap_output("\n".join(out))
+    matches.sort(key=lambda m: (m[0], m[1]))
+    return _cap_output("\n".join(f"{d}:{n} {line}" for d, n, line in matches))
 
 
 @mcp.tool()
@@ -565,18 +647,19 @@ def find_references(name: str, filepath: str, line: int) -> str:
     if not name:
         raise ToolError("name must not be empty")
     backend = get_backend()
-    _, display = _confine(backend.root, filepath)
+    def_display = backend.confine(filepath)
     regex = re.compile(rf"\b{re.escape(name)}\b")
-    out: list[str] = []
+    matches: list[tuple[str, int, str]] = []
     for cand_display, text in backend.iter_python_files():
         for lineno, line_text in enumerate(text.splitlines(), start=1):
-            if cand_display == display and lineno == line:
+            if cand_display == def_display and lineno == line:
                 continue
             if regex.search(line_text):
-                out.append(f"{cand_display}:{lineno} {line_text}")
-    if not out:
+                matches.append((cand_display, lineno, line_text))
+    if not matches:
         return "No matches found"
-    return _cap_output("\n".join(out))
+    matches.sort(key=lambda m: (m[0], m[1]))
+    return _cap_output("\n".join(f"{d}:{n} {line}" for d, n, line in matches))
 
 
 def _tail(text: str) -> str:
@@ -600,9 +683,7 @@ def run_tests() -> str:
         raise ToolError("EVAL_SCRIPT_PATH is not set")
     backend = get_backend()
     try:
-        code, out, err = backend.run(
-            ["bash", raw], backend.root, None, TEST_TIMEOUT_S
-        )
+        code, out, err = backend.run(["bash", raw], ".", None, TEST_TIMEOUT_S)
     except CommandTimeout as exc:
         head = f"Timed out after {TEST_TIMEOUT_S:g} s"
         return _cap_output(f"{head}\n\n{_tail(exc.stdout + exc.stderr)}")
@@ -622,9 +703,9 @@ def run_command(command: str, workdir: str = ".") -> str:
     if not command:
         raise ToolError("command must not be empty")
     backend = get_backend()
-    dir_path, _ = _confine(backend.root, workdir)
-    if not dir_path.is_dir():
-        raise ToolError(f"not a directory: {dir_path.as_posix()}")
+    dir_display = backend.confine(workdir)
+    if not backend.is_dir(dir_display):
+        raise ToolError(f"not a directory: {dir_display}")
 
     def _sections(out: str, err: str) -> str:
         return (
@@ -633,7 +714,7 @@ def run_command(command: str, workdir: str = ".") -> str:
 
     try:
         code, out, err = backend.run_shell(
-            command, dir_path, COMMAND_TIMEOUT_S
+            command, dir_display, COMMAND_TIMEOUT_S
         )
     except CommandTimeout as exc:
         head = f"Timed out after {COMMAND_TIMEOUT_S:g} s"
@@ -655,11 +736,10 @@ def get_patch() -> str:
     command is a tool error (the latter carrying the timeout).
     """
     backend = get_backend()
-    root = backend.root
 
     def _git(argv: list[str]) -> str:
         try:
-            code, out, err = backend.run(argv, root, None, COMMAND_TIMEOUT_S)
+            code, out, err = backend.run(argv, ".", None, COMMAND_TIMEOUT_S)
         except CommandTimeout as exc:
             raise ToolError(
                 f"git timed out after {COMMAND_TIMEOUT_S:g} s"
@@ -704,15 +784,15 @@ def edit_file(filepath: str, old_str: str, new_str: str) -> str:
     if not old_str:
         raise ToolError("old_str must not be empty")
     backend = get_backend()
-    path, _ = _confine(backend.root, filepath)
-    pre_text = backend.read_text(path)
+    display = backend.confine(filepath)
+    pre_text = backend.read_text(display)
     count = pre_text.count(old_str)
     if count == 0:
         raise ToolError(f"old_str not found: {old_str[:200]!r}")
     new_text = pre_text.replace(old_str, new_str)
-    backend.write_text(path, new_text)
+    backend.write_text(display, new_text)
     report = [f"Replaced {count} occurrence(s)"]
-    if not path.name.endswith(".py"):
+    if not display.endswith(".py"):
         return _cap_output("\n".join(report))
     try:
         ast.parse(new_text)

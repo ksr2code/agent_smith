@@ -72,6 +72,27 @@ Option (b) (PROJECT_PLAN §2 ADR row 0009: tools run locally on
   same FastMCP app, so the tool surface is identical either way; the
   tool functions stay plainly importable for direct testing.
 
+## Amendment (2026-12-08, T10 review — the seam is typed)
+
+- The seam is a typed Protocol (`Backend`): `get_backend()` is
+  annotated to return the Protocol (not the concrete class), still
+  constructs `LocalBackend` and re-reads TESTBED_PATH through the
+  factory on every call. It remains the single place a Docker
+  backend hooks in.
+- Tool bodies handle only strings and Backend operations — no
+  `Path`, no resolve or is-dir checks, no subprocess. Root
+  validation, confinement (returning display-path strings),
+  existence checks, root-relative derivation, and process execution
+  all live behind the backend.
+- Enumeration order of `iter_python_files` is NOT part of the
+  contract: the search tools collect their matches and sort them by
+  display path and line number, so output is identical regardless of
+  the backend's traversal order.
+- The backend exposes `base_commit()`: lazily captured once per
+  resolved root per process, via git run through the backend itself;
+  None when there is no HEAD or the capture fails. (Reserved for the
+  patch round; get_patch does not use it yet.)
+
 ## Consequences
 
 - Tool behavior is identical in local and Docker modes by

@@ -6,9 +6,11 @@ is exercised separately (live stdio smoke, later task leg).
 """
 
 import os
+import posixpath
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -237,15 +239,16 @@ def test_get_backend_is_local(testbed: Path) -> None:
 
 def test_backend_write_read_roundtrip(testbed: Path) -> None:
     backend = sweb.get_backend()
-    target = testbed / "new.txt"
+    target = (testbed / "new.txt").as_posix()
     backend.write_text(target, "a\nb\n")
     assert backend.read_text(target) == "a\nb\n"
 
 
 def test_backend_run_no_shell_stdin_exit(testbed: Path) -> None:
     backend = sweb.get_backend()
+    workdir = str(testbed)
     code, out, err = backend.run(
-        [sys.executable, "-c", "print('hi')"], testbed, None, 10.0
+        [sys.executable, "-c", "print('hi')"], workdir, None, 10.0
     )
     assert (code, out.strip(), err) == (0, "hi", "")
     code, out, err = backend.run(
@@ -254,21 +257,21 @@ def test_backend_run_no_shell_stdin_exit(testbed: Path) -> None:
             "-c",
             "import sys; sys.stderr.write('bad'); sys.exit(3)",
         ],
-        testbed,
+        workdir,
         None,
         10.0,
     )
     assert (code, out, err) == (3, "", "bad")
     code, out, err = backend.run(
         [sys.executable, "-c", "import sys; print(sys.stdin.read())"],
-        testbed,
+        workdir,
         "ping",
         10.0,
     )
     assert (code, out.strip()) == (0, "ping")
     # "echo hi" as ONE argv entry must fail: no shell joins it.
     with pytest.raises(ToolError):
-        backend.run(["echo hi"], testbed, None, 10.0)
+        backend.run(["echo hi"], workdir, None, 10.0)
 
 
 def test_backend_run_timeout_raises_command_timeout(
@@ -298,7 +301,7 @@ def test_backend_run_timeout_raises_command_timeout(
 def test_backend_run_shell_timeout_carries_partial(testbed: Path) -> None:
     backend = sweb.get_backend()
     with pytest.raises(sweb.CommandTimeout) as excinfo:
-        backend.run_shell("printf 'to stdout'; sleep 5", testbed, 1.0)
+        backend.run_shell("printf 'to stdout'; sleep 5", str(testbed), 1.0)
     assert "to stdout" in excinfo.value.stdout
 
 
@@ -311,14 +314,14 @@ def test_backend_run_timeout_kills_descendants(testbed: Path) -> None:
         # A script file makes bash fork for sleep 30 (no -c exec
         # optimization): the child inherits the pipes, so without a
         # process-group kill the drain waits for the orphan.
-        backend.run(["bash", str(script)], testbed, None, 1.0)
+        backend.run(["bash", str(script)], str(testbed), None, 1.0)
     elapsed = time.monotonic() - started
     assert elapsed < 15, f"timeout drain took {elapsed:.1f} s"
 
 
 def test_backend_run_shell(testbed: Path) -> None:
     backend = sweb.get_backend()
-    code, out, err = backend.run_shell("printf 'a\\nb'", testbed, 10.0)
+    code, out, err = backend.run_shell("printf 'a\\nb'", str(testbed), 10.0)
     assert (code, out, err) == (0, "a\nb", "")
 
 
@@ -869,3 +872,189 @@ def test_edit_file_output_capped(
     assert lines[0] == "Replaced 1 occurrence(s)"
     assert lines[1] == "syntax OK"
     assert lines[-1].startswith("[truncated ")
+
+
+# --- typed seam: fake backend, order independence, base_commit ----------
+
+
+class FakeBackend:
+    """A tiny in-memory Backend: records calls, never touches disk.
+
+    Display paths map to an in-memory dictionary; confinement is
+    lexical (the Docker-mode shape). Implements the Backend Protocol.
+    """
+
+    def __init__(self, root: str = "/mem/testbed") -> None:
+        self.root = root
+        self.calls: list[tuple[str, str]] = []
+        self.files: dict[str, str] = {
+            f"{root}/one.py": "def go():\n    return 1\n",
+            f"{root}/pkg/two.py": "t = go()\n",
+        }
+
+    def confine(self, raw: str) -> str:
+        self.calls.append(("confine", raw))
+        display = posixpath.normpath(
+            raw if raw.startswith("/") else posixpath.join(self.root, raw)
+        )
+        if display != self.root and not display.startswith(self.root + "/"):
+            raise ToolError(f"path escapes the testbed root: {raw}")
+        return display
+
+    def is_dir(self, display: str) -> bool:
+        return display in (self.root, f"{self.root}/pkg")
+
+    def read_text(self, display: str) -> str:
+        self.calls.append(("read_text", display))
+        return self.files[display]
+
+    def write_text(self, display: str, text: str) -> None:
+        self.calls.append(("write_text", display))
+        self.files[display] = text
+
+    def list_files(self, directory: str) -> list[str]:
+        self.calls.append(("list_files", directory))
+        prefix = (
+            ""
+            if directory == self.root
+            else directory[len(self.root) + 1 :] + "/"
+        )
+        rels = [
+            abs_path[len(self.root) + 1 :]
+            for abs_path in self.files
+            if directory == self.root
+            or abs_path[len(self.root) + 1 :].startswith(prefix)
+        ]
+        return sorted(rels)
+
+    def relative_of(self, display: str) -> str:
+        return display[len(self.root) + 1 :]
+
+    def iter_python_files(self) -> Iterator[tuple[str, str]]:
+        self.calls.append(("iter_python_files", ""))
+        for abs_path in sorted(self.files):
+            if abs_path.endswith(".py"):
+                yield abs_path, self.files[abs_path]
+
+    def run(
+        self,
+        argv: list[str],
+        workdir: str,
+        stdin: str | None,
+        timeout: float,
+    ) -> tuple[int, str, str]:
+        self.calls.append(("run", " ".join(argv)))
+        return 0, "", ""
+
+    def run_shell(
+        self, command: str, workdir: str, timeout: float
+    ) -> tuple[int, str, str]:
+        self.calls.append(("run_shell", command))
+        return 0, "fake-stdout", ""
+
+    def base_commit(self) -> str | None:
+        self.calls.append(("base_commit", ""))
+        return "f" * 40
+
+
+def test_all_nine_tools_run_on_fake_backend_without_host_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The discriminating test for the typed seam: TESTBED_PATH points
+    # at a directory that does NOT exist on the host, the selection
+    # function is patched to return the fake, and every tool still
+    # works — proving tool bodies touch no host filesystem.
+    missing = tmp_path / "does_not_exist"
+    monkeypatch.setenv("TESTBED_PATH", str(missing))
+    fake: sweb.Backend = FakeBackend()
+    monkeypatch.setattr(sweb, "get_backend", lambda: fake)
+
+    assert read_file("one.py") == "1: def go():\n2:     return 1"
+    assert ("read_text", "/mem/testbed/one.py") in fake.calls
+    listing = list_files(pattern="*.py")
+    assert listing.splitlines() == ["one.py", "pkg/two.py"]
+    assert ("list_files", "/mem/testbed") in fake.calls
+    assert search_code("return") == "/mem/testbed/one.py:2     return 1"
+    assert (
+        search_function_or_class_definition_in_code("go")
+        == "/mem/testbed/one.py:1 def go():"
+    )
+    refs = find_references("go", "one.py", 1)
+    assert refs == "/mem/testbed/pkg/two.py:1 t = go()"
+    report = edit_file("pkg/two.py", "t = go()", "u = go()")
+    assert report == "Replaced 1 occurrence(s)\nsyntax OK"
+    assert fake.files["/mem/testbed/pkg/two.py"] == "u = go()\n"
+    assert ("write_text", "/mem/testbed/pkg/two.py") in fake.calls
+    out = run_command("echo hi", ".")
+    assert out == "Exit code: 0\n\nSTDOUT:\nfake-stdout\n\nSTDERR:\n"
+    monkeypatch.setenv("EVAL_SCRIPT_PATH", "/mem/eval.sh")
+    assert run_tests() == "Exit code: 0\n\n"
+    assert get_patch() == "No changes detected"
+    # Nothing was ever created on the host filesystem.
+    assert not missing.exists()
+
+
+def test_search_output_is_order_independent(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (testbed / "a.py").write_text("z = 1\n", encoding="utf-8")
+    (testbed / "b.py").write_text("y = 1\n", encoding="utf-8")
+    normal = search_code("1")
+    original = sweb.LocalBackend.iter_python_files
+
+    def reversed_walker(
+        backend: sweb.LocalBackend,
+    ) -> Iterator[tuple[str, str]]:
+        yield from reversed(list(original(backend)))
+
+    monkeypatch.setattr(
+        sweb.LocalBackend, "iter_python_files", reversed_walker
+    )
+    assert search_code("1") == normal
+
+
+def test_base_commit_first_commit_stable(git_testbed: Path) -> None:
+    first = sweb.get_backend().base_commit()
+    assert first is not None
+    (git_testbed / "README.md").write_text("more\n", encoding="utf-8")
+    proc = subprocess.run(
+        ["git", "commit", "-aqm", "second"],
+        cwd=git_testbed,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    # A FRESH backend for the same root still returns the captured
+    # first commit: one capture per root per process.
+    assert sweb.get_backend().base_commit() == first
+
+
+def test_base_commit_non_repository_is_none(testbed: Path) -> None:
+    assert sweb.get_backend().base_commit() is None
+
+
+def test_base_commit_captured_per_root(
+    git_testbed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = sweb.get_backend().base_commit()
+    assert first is not None
+    other = tmp_path / "second_root"
+    other.mkdir()
+    (other / "f.txt").write_text("x\n", encoding="utf-8")
+    for argv in (
+        ["git", "init"],
+        ["git", "config", "user.name", "Test"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "add", "-A"],
+        ["git", "commit", "--quiet", "-m", "root2"],
+    ):
+        proc = subprocess.run(
+            argv, cwd=other, capture_output=True, check=False
+        )
+        assert proc.returncode == 0, proc.stderr
+    monkeypatch.setenv("TESTBED_PATH", str(other))
+    second = sweb.get_backend().base_commit()
+    assert second is not None
+    assert second != first
+    monkeypatch.setenv("TESTBED_PATH", str(git_testbed))
+    assert sweb.get_backend().base_commit() == first
