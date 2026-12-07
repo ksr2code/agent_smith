@@ -5,7 +5,9 @@ The tools are called directly as plain functions; the FastMCP wiring
 is exercised separately (live stdio smoke, later task leg).
 """
 
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -15,8 +17,11 @@ import mcp_tools_swebench as sweb
 from mcp_tools_swebench import (
     edit_file,
     find_references,
+    get_patch,
     list_files,
     read_file,
+    run_command,
+    run_tests,
     search_code,
     search_function_or_class_definition_in_code,
 )
@@ -44,6 +49,23 @@ def testbed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
     monkeypatch.setenv("TESTBED_PATH", str(tmp_path))
     return tmp_path
+
+
+@pytest.fixture()
+def git_testbed(testbed: Path) -> Path:
+    """The testbed as a REAL git repository: init, config, one commit."""
+    for argv in (
+        ["git", "init"],
+        ["git", "config", "user.name", "Test"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "add", "-A"],
+        ["git", "commit", "--quiet", "-m", "init"],
+    ):
+        proc = subprocess.run(
+            argv, cwd=testbed, capture_output=True, check=False
+        )
+        assert proc.returncode == 0, proc.stderr
+    return testbed
 
 
 # --- confinement -------------------------------------------------------
@@ -277,6 +299,20 @@ def test_backend_run_shell_timeout_carries_partial(testbed: Path) -> None:
     with pytest.raises(sweb.CommandTimeout) as excinfo:
         backend.run_shell("printf 'to stdout'; sleep 5", testbed, 1.0)
     assert "to stdout" in excinfo.value.stdout
+
+
+def test_backend_run_timeout_kills_descendants(testbed: Path) -> None:
+    backend = sweb.get_backend()
+    script = testbed / "slow.sh"
+    script.write_text("echo before; sleep 30\n", encoding="utf-8")
+    started = time.monotonic()
+    with pytest.raises(sweb.CommandTimeout):
+        # A script file makes bash fork for sleep 30 (no -c exec
+        # optimization): the child inherits the pipes, so without a
+        # process-group kill the drain waits for the orphan.
+        backend.run(["bash", str(script)], testbed, None, 1.0)
+    elapsed = time.monotonic() - started
+    assert elapsed < 15, f"timeout drain took {elapsed:.1f} s"
 
 
 def test_backend_run_shell(testbed: Path) -> None:
@@ -630,3 +666,151 @@ def test_find_references_empty_name_and_escape(testbed: Path) -> None:
         find_references("", "defs.py", 1)
     with pytest.raises(ToolError, match="escapes"):
         find_references("x", "../outside.py", 1)
+
+
+# --- run_tests / run_command / get_patch --------------------------------
+
+
+def test_run_tests_exit_code_and_exact_tail(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = testbed / "eval.sh"
+    script.write_text(
+        "echo hello; echo to-err >&2; exit 3\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("EVAL_SCRIPT_PATH", str(script))
+    out = run_tests()
+    assert out == "Exit code: 3\n\nhello\nto-err\n"
+
+
+def test_run_tests_missing_env_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("EVAL_SCRIPT_PATH", raising=False)
+    with pytest.raises(ToolError, match="EVAL_SCRIPT_PATH"):
+        run_tests()
+
+
+def test_run_tests_timeout_is_observation(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = testbed / "slow.sh"
+    script.write_text("echo before; sleep 30\n", encoding="utf-8")
+    monkeypatch.setenv("EVAL_SCRIPT_PATH", str(script))
+    monkeypatch.setattr(sweb, "TEST_TIMEOUT_S", 1.0)
+    out = run_tests()
+    assert out.startswith("Timed out after 1 s\n\n")
+    assert "before" in out
+
+
+def test_run_tests_tail_bounded(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = testbed / "noisy.sh"
+    script.write_text("yes A | head -1500\n", encoding="utf-8")
+    monkeypatch.setenv("EVAL_SCRIPT_PATH", str(script))
+    out = run_tests()
+    assert out.startswith("Exit code: 0\n\n")
+    body = out.split("\n\n", 1)[1]
+    assert len(body) <= sweb.TAIL_CHARS
+    assert body.endswith("A\n")
+
+
+def test_run_tests_no_api_key_forwarded(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = testbed / "envprobe.sh"
+    script.write_text(
+        "printenv SENSITIVE_API_KEY || echo absent\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("EVAL_SCRIPT_PATH", str(script))
+    monkeypatch.setenv("SENSITIVE_API_KEY", "x")
+    out = run_tests()
+    assert out == "Exit code: 0\n\nabsent\n"
+
+
+def test_run_command_layout(testbed: Path) -> None:
+    out = run_command("echo out-line; echo err-line >&2", ".")
+    assert out == "Exit code: 0\n\nSTDOUT:\nout-line\n\nSTDERR:\nerr-line"
+
+
+def test_run_command_nonzero_exit(testbed: Path) -> None:
+    out = run_command("exit 7", ".")
+    assert out.startswith("Exit code: 7\n\nSTDOUT:\n\n\nSTDERR:\n")
+
+
+def test_run_command_timeout_observation(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sweb, "COMMAND_TIMEOUT_S", 1.0)
+    out = run_command("echo pre; sleep 30", ".")
+    assert out.startswith("Timed out after 1 s\n\n")
+    assert "STDOUT:\npre\n" in out
+
+
+def test_run_command_empty_and_escape(testbed: Path) -> None:
+    with pytest.raises(ToolError):
+        run_command("", ".")
+    with pytest.raises(ToolError, match="escapes"):
+        run_command("echo hi", "../somewhere")
+
+
+def test_run_command_cap_marker(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sweb, "OUTPUT_CAP", 10)
+    out = run_command("echo aaaaaaaaaaaaaaaaaaaa", ".")
+    assert out.splitlines()[-1].startswith("[truncated ")
+
+
+def test_run_command_no_api_key_forwarded(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SECRET_API_KEY", "x")
+    out = run_command("printenv SECRET_API_KEY || echo absent", ".")
+    assert out == "Exit code: 0\n\nSTDOUT:\nabsent\n\nSTDERR:\n"
+
+
+def test_get_patch_clean_tree(git_testbed: Path) -> None:
+    assert get_patch() == "No changes detected"
+
+
+def test_get_patch_modified_tracked_file(git_testbed: Path) -> None:
+    (git_testbed / "README.md").write_text("changed\n", encoding="utf-8")
+    out = get_patch()
+    assert "diff --git a/README.md b/README.md" in out
+    assert "+changed" in out
+
+
+def test_get_patch_includes_new_untracked_file(git_testbed: Path) -> None:
+    (git_testbed / "brand_new.py").write_text("n = 1\n", encoding="utf-8")
+    out = get_patch()
+    assert "diff --git a/brand_new.py b/brand_new.py" in out
+    assert "+n = 1" in out
+
+
+def test_get_patch_excludes_artifacts_from_run_command(
+    git_testbed: Path,
+) -> None:
+    out = run_command("mkdir -p build && echo x > build/gen.txt", ".")
+    assert out.startswith("Exit code: 0")
+    # Nothing else changed, and the artifact is PATCH_IGNOREd: the
+    # patch is the clean-tree value, NOT a polluted one.
+    assert get_patch() == "No changes detected"
+
+
+def test_get_patch_over_cap_raises(
+    git_testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (git_testbed / "big_new.py").write_text("x = 1\n" * 100, encoding="utf-8")
+    monkeypatch.setattr(sweb, "PATCH_CAP", 50)
+    with pytest.raises(ToolError) as excinfo:
+        get_patch()
+    message = str(excinfo.value)
+    assert "50" in message  # names the cap (and the size, which is larger)
+
+
+def test_get_patch_not_a_repository(testbed: Path) -> None:
+    # The plain fixture has a bare .git DIRECTORY, not a repository.
+    with pytest.raises(ToolError):
+        get_patch()

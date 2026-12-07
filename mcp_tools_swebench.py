@@ -22,6 +22,7 @@ import builtins
 import fnmatch
 import os
 import re
+import signal
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -42,6 +43,7 @@ TEST_TIMEOUT_S = 600.0
 COMMAND_TIMEOUT_S = 120.0
 TAIL_CHARS = 2000
 LIST_LIMIT = 500
+PATCH_ADD_CHUNK = 100  # git add -N argv chunk size (very many paths)
 
 
 class CommandTimeout(Exception):
@@ -86,11 +88,12 @@ class LocalBackend:
     - run(argv, workdir, stdin, timeout) -> (exit code, stdout,
       stderr): runs argv with NO shell, stdin as text (None = closed
       at once), the filtered child environment (no *API_KEY*
-      variables), bounded by timeout. On expiry the child is killed,
-      the pipes are drained, and CommandTimeout is raised carrying
-      the partial output — a timeout is an observation for the tool
-      layer to shape, NOT a tool error. OS-level spawn failures
-      (cannot run) are ToolError.
+      variables), bounded by timeout. The child starts its own process
+      group, so a timeout kills the WHOLE tree: the child is killed,
+      the pipes are drained, and CommandTimeout is raised carrying the
+      partial output — a timeout is an observation for the tool layer
+      to shape, NOT a tool error. OS-level spawn failures (cannot run)
+      are ToolError.
     - run_shell(command, workdir, timeout) -> same return shape and
       timeout semantics: the only shell case (sh -c style), for
       run_tests and run_command.
@@ -168,6 +171,7 @@ class LocalBackend:
                 stderr=subprocess.PIPE,
                 text=True,
                 shell=False,
+                start_new_session=True,
                 env=_child_env(),
             )
         except OSError as exc:
@@ -189,11 +193,25 @@ class LocalBackend:
                 stderr=subprocess.PIPE,
                 text=True,
                 shell=True,
+                start_new_session=True,
                 env=_child_env(),
             )
         except OSError as exc:
             raise ToolError(f"cannot run command: {exc}") from exc
         return _finish(proc, None, timeout)
+
+
+def _kill_tree(proc: subprocess.Popen[str]) -> None:
+    """Kill the child and its process group (descendants included).
+
+    The child was started with start_new_session=True, so its pid is
+    the group id; a plain proc.kill() would orphan grandchildren that
+    inherit the pipes and stall the drain until they exit on their own.
+    """
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
 
 
 def _finish(
@@ -207,7 +225,7 @@ def _finish(
     try:
         out, err = proc.communicate(input=stdin, timeout=timeout)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        _kill_tree(proc)
         out, err = proc.communicate()
         raise CommandTimeout(out or "", err or "") from None
     return proc.returncode, out, err
@@ -538,6 +556,102 @@ def find_references(name: str, filepath: str, line: int) -> str:
     if not out:
         return "No matches found"
     return _cap_output("\n".join(out))
+
+
+def _tail(text: str) -> str:
+    """The last TAIL_CHARS characters of an output stream."""
+    return text[-TAIL_CHARS:]
+
+
+def run_tests() -> str:
+    """Run the testbed's eval script; report exit code and output tail.
+
+    Runs "bash $EVAL_SCRIPT_PATH" in the testbed root (the path read
+    from the environment on every call), no shell, TEST_TIMEOUT_S
+    bound. Returns "Exit code: N", a blank line, then the last
+    TAIL_CHARS characters of stdout followed by stderr. A timeout is
+    a normal observation ("Timed out after N s" plus the partial
+    output), not a tool error.
+    """
+    raw = os.environ.get("EVAL_SCRIPT_PATH")
+    if not raw:
+        raise ToolError("EVAL_SCRIPT_PATH is not set")
+    backend = get_backend()
+    try:
+        code, out, err = backend.run(
+            ["bash", raw], backend.root, None, TEST_TIMEOUT_S
+        )
+    except CommandTimeout as exc:
+        head = f"Timed out after {TEST_TIMEOUT_S:g} s"
+        return _cap_output(f"{head}\n\n{_tail(exc.stdout + exc.stderr)}")
+    return f"Exit code: {code}\n\n{_tail(out + err)}"
+
+
+def run_command(command: str, workdir: str = ".") -> str:
+    """Run a shell command in the testbed; exit code, stdout, stderr.
+
+    workdir is confined to the testbed (relative to it). Returns
+    "Exit code: N", a blank line, then STDOUT: and STDERR: sections;
+    the whole report goes through the output cap. A timeout is a
+    normal observation ("Timed out after N s" plus the partial
+    sections), not a tool error.
+    """
+    if not command:
+        raise ToolError("command must not be empty")
+    backend = get_backend()
+    dir_path, _ = _confine(backend.root, workdir)
+    if not dir_path.is_dir():
+        raise ToolError(f"not a directory: {dir_path.as_posix()}")
+
+    def _sections(out: str, err: str) -> str:
+        return (
+            f"STDOUT:\n{out.rstrip(chr(10))}\n\nSTDERR:\n{err.rstrip(chr(10))}"
+        )
+
+    try:
+        code, out, err = backend.run_shell(
+            command, dir_path, COMMAND_TIMEOUT_S
+        )
+    except CommandTimeout as exc:
+        head = f"Timed out after {COMMAND_TIMEOUT_S:g} s"
+        return _cap_output(f"{head}\n\n{_sections(exc.stdout, exc.stderr)}")
+    return _cap_output(f"Exit code: {code}\n\n{_sections(out, err)}")
+
+
+def get_patch() -> str:
+    """Return the complete testbed diff; untracked files included.
+
+    Runs git in the testbed root with NO shell: untracked files are
+    listed (-z, exclude-standard), PATCH_IGNORE entries dropped, the
+    rest intent-to-add (git add -N, chunked), then
+    "git -c core.fileMode=false diff" returned VERBATIM — never
+    truncated (protocol §5: complete patch or explicit error; over
+    PATCH_CAP is a tool error naming the size and the cap). A clean
+    tree returns "No changes detected"; a git failure is a tool error
+    carrying the stderr tail.
+    """
+    backend = get_backend()
+    root = backend.root
+
+    def _git(argv: list[str]) -> str:
+        code, out, err = backend.run(argv, root, None, COMMAND_TIMEOUT_S)
+        if code != 0:
+            raise ToolError(f"git failed: {_tail(err)}")
+        return out
+
+    listed = _git(["git", "ls-files", "--others", "--exclude-standard", "-z"])
+    kept = [p for p in listed.split("\x00") if p and not _file_ignored(p)]
+    for start in range(0, len(kept), PATCH_ADD_CHUNK):
+        chunk = kept[start : start + PATCH_ADD_CHUNK]
+        _git(["git", "add", "-N", "--"] + chunk)
+    diff = _git(["git", "-c", "core.fileMode=false", "diff"])
+    if not diff:
+        return "No changes detected"
+    if len(diff) > PATCH_CAP:
+        raise ToolError(
+            f"patch is {len(diff)} characters, over the cap of {PATCH_CAP}"
+        )
+    return diff
 
 
 def edit_file(filepath: str, old_str: str, new_str: str) -> str:
