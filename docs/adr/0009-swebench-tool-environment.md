@@ -93,6 +93,32 @@ Option (b) (PROJECT_PLAN §2 ADR row 0009: tools run locally on
   None when there is no HEAD or the capture fails. (Reserved for the
   patch round; get_patch does not use it yet.)
 
+## Amendment (2026-12-08, T10 review round 2 — capture and edge cases)
+
+- Child-process capture is bounded with a pinned decode policy: two
+  daemon reader threads drain the pipes to EOF, keep at most
+  STREAM_CAP_BYTES per stream (the remainder is counted and reported
+  as dropped_bytes), stdin is written and closed before waiting, a
+  timeout kills the process group and bounds the drain to
+  DRAIN_GRACE_S, and stdout/stderr decode as UTF-8 with errors
+  replaced and NO newline translation (a CRLF diff keeps its line
+  endings). A strict flag makes non-UTF-8 output a tool error.
+- read_file on an EMPTY file with the default start_line returns the
+  empty string; any other start_line beyond the last line stays an
+  error naming the line count.
+- edit_file retries with CRLF forms of old_str/new_str when the
+  literal LF form does not match a CRLF file, so read_file-normalized
+  text can edit files that keep Windows line endings; the written
+  lines keep CRLF everywhere.
+- Search scope confinement: a .py file whose RESOLVED path escapes
+  the testbed root (a file symlink pointing outside) is skipped by
+  the search tools.
+- Line splitting splits on the newline character only (one trailing
+  carriage return stripped), matching Python's own line numbering;
+  form feeds and vertical tabs no longer start lines. Parsing strips
+  one leading byte-order mark — for parsing only, the file on disk
+  is never altered.
+
 ## Consequences
 
 - Tool behavior is identical in local and Docker modes by

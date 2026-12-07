@@ -1,8 +1,14 @@
-"""Tests for mcp_tools_swebench (T10, local mode): I/O backend seam,
-TESTBED_PATH confinement, read_file, and list_files.
+"""Tests for mcp_tools_swebench (T10): the I/O backend seam,
+TESTBED_PATH confinement, and all nine tools — read_file (cat -n
+style lines), edit_file (replace + syntax/lint feedback), list_files,
+the search trio (search_code,
+search_function_or_class_definition_in_code, find_references), the
+process pair (run_tests on EVAL_SCRIPT_PATH, run_command), and
+get_patch (complete testbed diff).
 
 The tools are called directly as plain functions; the FastMCP wiring
-is exercised separately (live stdio smoke, later task leg).
+is exercised separately (tests/test_swebench_server.py, stdio and
+streamable HTTP smoke).
 """
 
 import os
@@ -216,7 +222,7 @@ def test_list_files_limit_and_marker(
     out = list_files()
     lines = out.splitlines()
     assert lines[:3] == ["README.md", "pkg/__init__.py", "pkg/core.py"]
-    assert lines[3] == "[truncated 1 files]"
+    assert lines[3] == "[truncated 1 file]"
 
 
 def test_list_files_directory_outside_root_denied(testbed: Path) -> None:
@@ -1208,3 +1214,155 @@ def test_backend_run_timeout_descendant_setsid_does_not_hang(
     # A descendant that left the process group must not stall the
     # bounded drain (observed: ~6 s unbounded before this fix).
     assert time.monotonic() - started < 5
+
+
+# --- tool edge cases from review (commit B) -----------------------------
+
+
+def test_search_skips_symlinked_python_escaping_root(testbed: Path) -> None:
+    outside_dir = testbed.parent / "sweb_outside_b"
+    outside_dir.mkdir(exist_ok=True)
+    secret = outside_dir / "secret.py"
+    secret.write_text("zzz_marker_token = 1\n", encoding="utf-8")
+    link = testbed / "link.py"
+    link.symlink_to(secret)
+    assert search_code("zzz_marker_token") == "No matches found"
+    assert (
+        search_function_or_class_definition_in_code("zzz_marker_token")
+        == "No matches found"
+    )
+    assert (
+        find_references("zzz_marker_token", "pkg/core.py", 1)
+        == "No matches found"
+    )
+
+
+def test_edit_bom_file_reports_syntax_ok(testbed: Path) -> None:
+    (testbed / "bom.py").write_bytes("\ufeffx = 1\n".encode("utf-8"))
+    out = edit_file("bom.py", "x = 1", "x = 2")
+    lines = out.splitlines()
+    assert lines[0] == "Replaced 1 occurrence(s)"
+    assert lines[1] == "syntax OK"
+    # The BOM on disk is never altered.
+    assert (testbed / "bom.py").read_bytes() == "\ufeffx = 2\n".encode("utf-8")
+    (testbed / "bomdef.py").write_bytes(
+        "\ufeffdef bommed():\n    pass\n".encode("utf-8")
+    )
+    display = (testbed / "bomdef.py").as_posix()
+    # The BOM is stripped for PARSING only: the reported line keeps
+    # the file's own first-character BOM.
+    assert (
+        search_function_or_class_definition_in_code("bommed")
+        == f"{display}:1 \ufeffdef bommed():"
+    )
+
+
+def test_line_numbers_ignore_form_feed(testbed: Path) -> None:
+    (testbed / "ff.py").write_text("a = 1\n\x0cb = 2\n", encoding="utf-8")
+    # Python counts lines by newline only: the form feed stays INSIDE
+    # line 2 (a \x0c-starting line would shift every later number).
+    assert read_file("ff.py") == "1: a = 1\n2: \x0cb = 2"
+    display = (testbed / "ff.py").as_posix()
+    assert search_code("b = 2") == f"{display}:2 \x0cb = 2"
+
+
+def test_edit_file_extra_module_dunders_known(testbed: Path) -> None:
+    (testbed / "app.py").write_text("x = 1\n", encoding="utf-8")
+    body = (
+        "x = 1\n"
+        "a = __annotations__\n"
+        "b = __dict__\n"
+        "c = __module__\n"
+        "d = __qualname__\n"
+        "e = __class__\n"
+    )
+    out = edit_file("app.py", "x = 1", body)
+    assert "syntax OK" in out
+    assert "LINT VIOLATION" not in out
+
+
+def test_edit_file_nul_reports_syntax_error(testbed: Path) -> None:
+    (testbed / "app.py").write_text("x = 1\n", encoding="utf-8")
+    out = edit_file("app.py", "x = 1", "x = 1\x00")
+    lines = out.splitlines()
+    assert lines[0] == "Replaced 1 occurrence(s)"
+    assert lines[1].startswith("SYNTAX ERROR introduced: ")
+    # A ValueError carries no line number.
+    assert "(line " not in lines[1]
+    assert lines[1].endswith("— fix it")
+
+
+def test_read_file_empty_file(testbed: Path) -> None:
+    (testbed / "empty.py").write_text("", encoding="utf-8")
+    assert read_file("empty.py") == ""
+    with pytest.raises(ToolError):
+        read_file("empty.py", 2)
+
+
+def test_edit_crlf_file_with_lf_old_str(testbed: Path) -> None:
+    target = testbed / "win2.py"
+    target.write_bytes(b"a = 1\r\nb = 2\r\nc = 3\r\n")
+    # old_str exactly as read_file would hand it over (LF-normalized).
+    out = edit_file("win2.py", "b = 2\nc = 3", "b = 9\nc = 8")
+    lines = out.splitlines()
+    assert lines[0] == "Replaced 1 occurrence(s)"
+    assert lines[1] == "syntax OK"
+    assert target.read_bytes() == b"a = 1\r\nb = 9\r\nc = 8\r\n"
+
+
+def test_child_env_drops_lowercase_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("openai_api_key", "x")
+    env = sweb._child_env()
+    assert "openai_api_key" not in env
+
+
+def test_list_files_char_cap_then_files_marker(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    long_dir = testbed / "cappedir"
+    long_dir.mkdir()
+    for i in (1, 2, 3):
+        name = f"file_{i}_long_name_here.py"
+        (long_dir / name).write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(sweb, "LIST_LIMIT", 2)
+    monkeypatch.setattr(sweb, "OUTPUT_CAP", 15)
+    out = list_files(directory="cappedir")
+    lines = out.splitlines()
+    # The character cap cuts the entries block; the files marker is
+    # appended LAST so it always survives.
+    assert lines[-1] == "[truncated 1 file]"
+    assert any(line.startswith("[truncated ") for line in lines[:-1])
+
+
+def test_search_tools_never_return_non_python(testbed: Path) -> None:
+    (testbed / "notes.md").write_text(
+        "return\nzzz_marker = 1\n", encoding="utf-8"
+    )
+    for line in search_code("return").splitlines():
+        assert line.split(":")[0].endswith(".py")
+    assert find_references("zzz_marker", "notes.md", 2) == "No matches found"
+
+
+def test_read_file_directory_raises(testbed: Path) -> None:
+    with pytest.raises(ToolError):
+        read_file("pkg")
+
+
+def test_run_command_nested_workdir(testbed: Path) -> None:
+    out = run_command("test -f core.py && echo present", "pkg")
+    assert out.startswith("Exit code: 0")
+    assert "present" in out
+
+
+def test_intermediate_symlinked_dir_denied(testbed: Path) -> None:
+    outside = testbed.parent / "sweb_outside_c"
+    outside.mkdir(exist_ok=True)
+    (outside / "file.txt").write_text("s = 1\n", encoding="utf-8")
+    evil = testbed / "evil"
+    evil.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ToolError, match="escapes"):
+        read_file("evil/file.txt")
+    with pytest.raises(ToolError, match="escapes"):
+        list_files(directory="evil")

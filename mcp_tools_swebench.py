@@ -276,6 +276,11 @@ class LocalBackend:
                 if not name.endswith(".py"):
                     continue
                 full = Path(dirpath) / name
+                # A file symlink pointing outside the root takes the
+                # search scope with it: skip the escape.
+                resolved = full.resolve()
+                if resolved != self.root and self.root not in resolved.parents:
+                    continue
                 if _file_ignored(full.relative_to(self.root).as_posix()):
                     continue
                 try:
@@ -523,7 +528,9 @@ def _cap_output(text: str) -> str:
 def _child_env() -> dict[str, str]:
     """Child environment with every *API_KEY* variable dropped."""
     return {
-        key: value for key, value in os.environ.items() if "API_KEY" not in key
+        key: value
+        for key, value in os.environ.items()
+        if "API_KEY" not in key.upper()
     }
 
 
@@ -537,6 +544,11 @@ _MODULE_DUNDERS = frozenset(
         "__loader__",
         "__spec__",
         "__builtins__",
+        "__annotations__",
+        "__dict__",
+        "__module__",
+        "__qualname__",
+        "__class__",
     }
 )
 _KNOWN_NAMES = _BUILTIN_NAMES | _MODULE_DUNDERS
@@ -599,7 +611,7 @@ def _undefined_names(text: str) -> dict[str, int]:
     """
     bound: set[str] = set()
     loaded: dict[str, int] = {}
-    tree = ast.parse(text)
+    tree = _parse(text)
     for node in ast.walk(tree):
         _collect_bound(node, bound)
         _collect_load(node, loaded)
@@ -612,7 +624,7 @@ def _undefined_names(text: str) -> dict[str, int]:
 
 def _has_star_import(text: str) -> bool:
     """True when the (already parsed) text has a `from x import *`."""
-    for node in ast.walk(ast.parse(text)):
+    for node in ast.walk(_parse(text)):
         if isinstance(node, ast.ImportFrom) and any(
             alias.name == "*" for alias in node.names
         ):
@@ -640,8 +652,10 @@ def read_file(
     backend = get_backend()
     display = backend.confine(filepath)
     text = backend.read_text(display)
-    lines = text.splitlines()
-    if start_line > len(lines):
+    lines = _split_lines(text)
+    if start_line > len(lines) and not (start_line == 1 and not lines):
+        # An EMPTY file with the default start_line 1 reads as empty;
+        # anything else beyond the last line is an error naming the count.
         raise ToolError(
             f"start_line {start_line} is beyond the last line: "
             f"{display} has {len(lines)} lines"
@@ -673,15 +687,46 @@ def list_files(directory: str = ".", pattern: str = "*") -> str:
         if fnmatch.fnmatch(rel, pattern)
     ]
     rel_paths.sort()
-    out = "\n".join(rel_paths[:LIST_LIMIT])
+    # The character cap cuts the entries block; the files marker is
+    # appended LAST so it always survives.
+    out = _cap_output("\n".join(rel_paths[:LIST_LIMIT]))
     if len(rel_paths) > LIST_LIMIT:
-        out += f"\n[truncated {len(rel_paths) - LIST_LIMIT} files]"
-    return _cap_output(out)
+        out += _files_marker(len(rel_paths) - LIST_LIMIT)
+    return out
+
+
+def _split_lines(text: str) -> list[str]:
+    """Split on the newline character only; strip one trailing CR.
+
+    str.splitlines would also break on form feeds and vertical tabs,
+    which would shift line numbers away from Python's own numbering;
+    a lone trailing newline does not start a new line.
+    """
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line.removesuffix("\r") for line in lines]
+
+
+def _strip_bom(text: str) -> str:
+    """Strip one leading U+FEFF — for PARSING only, never for writes."""
+    return text.removeprefix("\ufeff")
+
+
+def _parse(text: str) -> ast.Module:
+    """ast.parse with one leading BOM stripped (parsing only)."""
+    return ast.parse(_strip_bom(text))
+
+
+def _files_marker(count: int) -> str:
+    """The list_files truncation marker ('1 file', 'N files')."""
+    plural = "" if count == 1 else "s"
+    return f"\n[truncated {count} file{plural}]"
 
 
 def _line_at(text: str, lineno: int) -> str:
     """The 1-based line's text with its terminator stripped."""
-    lines = text.splitlines()
+    lines = _split_lines(text)
     if 1 <= lineno <= len(lines):
         return lines[lineno - 1]
     return ""
@@ -705,7 +750,7 @@ def search_code(pattern: str, file_pattern: str = "*") -> str:
     for display, text in backend.iter_python_files():
         if not fnmatch.fnmatch(backend.relative_of(display), file_pattern):
             continue
-        for lineno, line in enumerate(text.splitlines(), start=1):
+        for lineno, line in enumerate(_split_lines(text), start=1):
             if regex.search(line):
                 matches.append((display, lineno, line))
     if not matches:
@@ -730,8 +775,8 @@ def search_function_or_class_definition_in_code(name: str) -> str:
     matches: list[tuple[str, int, str]] = []
     for display, text in backend.iter_python_files():
         try:
-            tree = ast.parse(text)
-        except SyntaxError:
+            tree = _parse(text)
+        except (SyntaxError, ValueError):
             continue
         for node in ast.walk(tree):
             if (
@@ -766,7 +811,7 @@ def find_references(name: str, filepath: str, line: int) -> str:
     regex = re.compile(rf"\b{re.escape(name)}\b")
     matches: list[tuple[str, int, str]] = []
     for cand_display, text in backend.iter_python_files():
-        for lineno, line_text in enumerate(text.splitlines(), start=1):
+        for lineno, line_text in enumerate(_split_lines(text), start=1):
             if cand_display == def_display and lineno == line:
                 continue
             if regex.search(line_text):
@@ -921,6 +966,15 @@ def edit_file(filepath: str, old_str: str, new_str: str) -> str:
     display = backend.confine(filepath)
     pre_text = backend.read_text(display)
     count = pre_text.count(old_str)
+    if count == 0 and "\r\n" in pre_text and "\r" not in old_str:
+        # old_str read from read_file output is LF-normalized; retry
+        # against a CRLF file with CRLF forms so the edit can match
+        # and the written lines keep the file's line endings.
+        crlf_old = old_str.replace("\n", "\r\n")
+        crlf_new = new_str.replace("\n", "\r\n")
+        crlf_count = pre_text.count(crlf_old)
+        if crlf_count:
+            count, old_str, new_str = crlf_count, crlf_old, crlf_new
     if count == 0:
         raise ToolError(f"old_str not found: {old_str[:200]!r}")
     new_text = pre_text.replace(old_str, new_str)
@@ -929,12 +983,16 @@ def edit_file(filepath: str, old_str: str, new_str: str) -> str:
     if not display.endswith(".py"):
         return _cap_output("\n".join(report))
     try:
-        ast.parse(new_text)
+        _parse(new_text)
     except SyntaxError as exc:
         line = exc.lineno or 0
         report.append(
             f"SYNTAX ERROR introduced: {exc.msg} (line {line}) — fix it"
         )
+        return _cap_output("\n".join(report))
+    except ValueError as exc:
+        # e.g. a NUL byte: ast.parse raises ValueError, with no line.
+        report.append(f"SYNTAX ERROR introduced: {exc} — fix it")
         return _cap_output("\n".join(report))
     report.append("syntax OK")
     if _has_star_import(new_text):
@@ -942,7 +1000,7 @@ def edit_file(filepath: str, old_str: str, new_str: str) -> str:
     pre_violations: dict[str, int] | None
     try:
         pre_violations = _undefined_names(pre_text)
-    except SyntaxError:
+    except (SyntaxError, ValueError):
         pre_violations = None
     for name, line in _undefined_names(new_text).items():
         if pre_violations is not None and name in pre_violations:

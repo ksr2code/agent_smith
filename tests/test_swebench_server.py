@@ -142,24 +142,34 @@ def _serve_sweb_http() -> tuple[str, object]:
     return f"http://127.0.0.1:{port}{path}", server
 
 
-async def _list_tools_http(url: str) -> set[str]:
+async def _use_http(url: str) -> tuple[set[str], str]:
+    """Connect over streamable HTTP: list tools, then call one."""
     async with (
         streamable_http_client(url) as (read, write, _session_id),
         ClientSession(read, write, read_timeout_seconds=TIMEOUT) as session,
     ):
         await asyncio.wait_for(session.initialize(), timeout=SECONDS)
         tools = await asyncio.wait_for(session.list_tools(), timeout=SECONDS)
-        return {tool.name for tool in tools.tools}
+        result = await asyncio.wait_for(
+            session.call_tool("list_files", {}), timeout=SECONDS
+        )
+        assert not result.isError
+        return (
+            {tool.name for tool in tools.tools},
+            str(result.content[0].text),
+        )
 
 
-def test_streamable_http_lists_all_nine_tools(
+def test_streamable_http_lists_and_calls(
     sweb_testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The app runs in THIS process: get_backend() reads the env here.
     monkeypatch.setenv("TESTBED_PATH", str(sweb_testbed))
     url, server = _serve_sweb_http()
     try:
-        names = asyncio.run(_list_tools_http(url))
+        names, listing = asyncio.run(_use_http(url))
     finally:
         server.should_exit = True
     assert names == TOOL_NAMES
+    # A real tool call over HTTP, not only list_tools.
+    assert listing == "README.md\npkg/core.py"
