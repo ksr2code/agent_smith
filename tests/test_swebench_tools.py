@@ -15,6 +15,12 @@ import mcp_tools_swebench as sweb
 from mcp_tools_swebench import edit_file, list_files, read_file
 
 
+def _ten_lines(testbed: Path) -> None:
+    (testbed / "ten.py").write_text(
+        "\n".join(f"line{i}" for i in range(1, 11)) + "\n", encoding="utf-8"
+    )
+
+
 @pytest.fixture()
 def testbed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A small testbed: nested .py files, a .git dir, TESTBED_PATH set."""
@@ -104,13 +110,11 @@ def test_read_file_numbers_lines_cat_n_style(testbed: Path) -> None:
 
 
 def test_read_file_line_ranges(testbed: Path) -> None:
-    (testbed / "ten.py").write_text(
-        "\n".join(f"line{i}" for i in range(1, 11)) + "\n", encoding="utf-8"
-    )
+    _ten_lines(testbed)
     assert read_file("ten.py", 2, 4) == "2: line2\n3: line3\n4: line4"
     assert read_file("ten.py", 9) == "9: line9\n10: line10"
     assert read_file("ten.py", 1, 1) == "1: line1"
-    assert read_file("ten.py", 5, 3) == ""
+    assert read_file("ten.py", 10) == "10: line10"
 
 
 def test_read_file_missing_file_raises(testbed: Path) -> None:
@@ -237,15 +241,35 @@ def test_backend_run_no_shell_stdin_exit(testbed: Path) -> None:
         backend.run(["echo hi"], testbed, None, 10.0)
 
 
-def test_backend_run_timeout_raises(testbed: Path) -> None:
+def test_backend_run_timeout_raises_command_timeout(
+    testbed: Path,
+) -> None:
     backend = sweb.get_backend()
-    with pytest.raises(ToolError, match="timed out"):
+    with pytest.raises(sweb.CommandTimeout) as excinfo:
         backend.run(
-            [sys.executable, "-c", "import time; time.sleep(5)"],
+            [
+                sys.executable,
+                "-c",
+                # Block-buffered to a pipe: without flush=True the
+                # line would sit in the child's buffer at kill time.
+                "print('partial', flush=True); import time; time.sleep(5)",
+            ],
             testbed,
             None,
             1.0,
         )
+    # A timeout is NOT a tool error: it carries the partial output and
+    # the tool layer decides the observation shape.
+    assert excinfo.value.stdout == "partial\n"
+    assert excinfo.value.stderr == ""
+    assert not isinstance(excinfo.value, ToolError)
+
+
+def test_backend_run_shell_timeout_carries_partial(testbed: Path) -> None:
+    backend = sweb.get_backend()
+    with pytest.raises(sweb.CommandTimeout) as excinfo:
+        backend.run_shell("printf 'to stdout'; sleep 5", testbed, 1.0)
+    assert "to stdout" in excinfo.value.stdout
 
 
 def test_backend_run_shell(testbed: Path) -> None:
@@ -399,3 +423,86 @@ def test_lint_walker_bindings_prevent_false_positives(
     out = edit_file("app.py", "x = 1", body)
     assert "syntax OK" in out
     assert "LINT VIOLATION" not in out
+
+
+# --- seam review rulings (commit 4) ------------------------------------
+
+
+def test_edit_preserves_crlf_line_endings(testbed: Path) -> None:
+    target = testbed / "win.py"
+    target.write_bytes(b"a = 1\r\nb = 2\r\n")
+    out = edit_file("win.py", "a = 1", "a = ONE")
+    assert "Replaced 1 occurrence(s)" in out
+    # One edit must not rewrite the line endings of every line.
+    assert target.read_bytes() == b"a = ONE\r\nb = 2\r\n"
+
+
+def test_list_files_keeps_patch_ignore_dirs(testbed: Path) -> None:
+    (testbed / "build").mkdir()
+    (testbed / "build" / "out.py").write_text("o = 1\n", encoding="utf-8")
+    out = list_files()
+    # list_files filters ONLY .git; PATCH_IGNORE scopes searches and
+    # patches, not the file listing.
+    assert "build/out.py" in out.splitlines()
+
+
+def test_edit_file_empty_old_str_raises(testbed: Path) -> None:
+    (testbed / "app.py").write_text("x = 1\n", encoding="utf-8")
+    with pytest.raises(ToolError):
+        edit_file("app.py", "", "y = 2")
+
+
+def test_edit_file_checks_only_python_files(testbed: Path) -> None:
+    (testbed / "notes.md").write_text("todo: fix\n", encoding="utf-8")
+    out = edit_file("notes.md", "fix", "def broken(:\nundefined_thing(")
+    assert out == "Replaced 1 occurrence(s)"
+
+
+def test_edit_file_star_import_skips_lint(testbed: Path) -> None:
+    (testbed / "app.py").write_text("from os import *\n", encoding="utf-8")
+    out = edit_file(
+        "app.py",
+        "from os import *",
+        "from os import *\nx = never_defined",
+    )
+    assert "syntax OK" in out
+    assert "LINT VIOLATION" not in out
+
+
+def test_edit_file_module_dunders_known(testbed: Path) -> None:
+    (testbed / "app.py").write_text("x = 1\n", encoding="utf-8")
+    out = edit_file("app.py", "x = 1", "x = 1\nhere = __file__")
+    assert "syntax OK" in out
+    assert "LINT VIOLATION" not in out
+
+
+def test_edit_file_match_bindings_are_bound(testbed: Path) -> None:
+    (testbed / "app.py").write_text("value = 1\n", encoding="utf-8")
+    body = (
+        "value = 1\n"
+        "match value:\n"
+        "    case [head, *tail]:\n"
+        "        print(head, tail)\n"
+        "    case {'k': kept, **others}:\n"
+        "        print(kept, others)\n"
+        "    case _:\n"
+        "        print('none')\n"
+    )
+    out = edit_file("app.py", "value = 1", body)
+    assert "syntax OK" in out
+    assert "LINT VIOLATION" not in out
+
+
+def test_read_file_end_before_start_raises(testbed: Path) -> None:
+    _ten_lines(testbed)
+    with pytest.raises(ToolError):
+        read_file("ten.py", 5, 3)
+
+
+def test_read_file_start_beyond_last_line_raises(testbed: Path) -> None:
+    _ten_lines(testbed)
+    with pytest.raises(ToolError) as excinfo:
+        read_file("ten.py", 11)
+    message = str(excinfo.value)
+    assert "11" in message
+    assert "10" in message

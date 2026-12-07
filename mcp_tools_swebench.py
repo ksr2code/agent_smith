@@ -43,31 +43,56 @@ TAIL_CHARS = 2000
 LIST_LIMIT = 500
 
 
+class CommandTimeout(Exception):
+    """A child command exceeded its timeout — NOT a tool error.
+
+    Carries the stdout and stderr drained from the child's pipes after
+    it was killed (strings, possibly empty). Raised by the backend;
+    the TOOL layer decides the shape of the returned observation
+    (protocol §5: only service or configuration failures are tool
+    errors).
+    """
+
+    def __init__(self, stdout: str, stderr: str) -> None:
+        super().__init__("command timed out")
+        self.stdout = stdout
+        self.stderr = stderr
+
+
 class LocalBackend:
     """File/process access to the testbed (local mode).
 
     Operation contract — the Docker backend (T23) must reproduce it
     exactly so tool outputs stay byte-identical across modes:
 
-    - read_text(path) -> str: file content decoded as UTF-8. A decode
-      failure or OS-level read failure is a ToolError.
-    - write_text(path, text) -> None: writes text as UTF-8. An OS-level
-      failure is a ToolError.
+    - read_text(path) -> str: file content decoded as UTF-8, with
+      line endings preserved byte-for-byte (opened with newline="",
+      so CRLF files survive edits unchanged). A decode failure or
+      OS-level read failure is a ToolError.
+    - write_text(path, text) -> None: writes text as UTF-8, no line
+      ending translation (newline=""). An OS-level failure is a
+      ToolError.
     - list_files(directory, pattern) -> list[str]: every file under
       directory as a root-relative display path (forward slashes),
       sorted, with anything under a .git directory filtered out and
-      fnmatch applied to the root-relative path.
+      fnmatch applied to the root-relative path (PATCH_IGNORE does
+      NOT scope the listing; it scopes searches and patches).
     - iter_python_files() -> Iterator[tuple[str, str]]: pairs of
       (absolute display path, text) for every .py file under the root,
       skipping the .git directory, PATCH_IGNORE entries, and files
       that do not decode as UTF-8 (search must stay robust; read_file
       still errors explicitly when asked for a bad file directly).
     - run(argv, workdir, stdin, timeout) -> (exit code, stdout,
-      stderr): runs argv with NO shell, stdin as text (None = closed),
-      the filtered child environment (no *API_KEY* variables), bounded
-      by timeout; a timeout is a ToolError.
-    - run_shell(command, workdir, timeout) -> same return shape: the
-      only shell case (sh -c style), for run_tests and run_command.
+      stderr): runs argv with NO shell, stdin as text (None = closed
+      at once), the filtered child environment (no *API_KEY*
+      variables), bounded by timeout. On expiry the child is killed,
+      the pipes are drained, and CommandTimeout is raised carrying
+      the partial output — a timeout is an observation for the tool
+      layer to shape, NOT a tool error. OS-level spawn failures
+      (cannot run) are ToolError.
+    - run_shell(command, workdir, timeout) -> same return shape and
+      timeout semantics: the only shell case (sh -c style), for
+      run_tests and run_command.
 
     Paths are absolute testbed paths; the root is fixed at
     construction time (the selection function re-reads TESTBED_PATH on
@@ -79,7 +104,8 @@ class LocalBackend:
 
     def read_text(self, path: Path) -> str:
         try:
-            return path.read_text(encoding="utf-8")
+            with open(path, "r", encoding="utf-8", newline="") as fh:
+                return fh.read()
         except UnicodeDecodeError as exc:
             raise ToolError(
                 f"cannot decode {path.as_posix()} as UTF-8: {exc}"
@@ -89,7 +115,8 @@ class LocalBackend:
 
     def write_text(self, path: Path, text: str) -> None:
         try:
-            path.write_text(text, encoding="utf-8")
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(text)
         except OSError as exc:
             raise ToolError(f"cannot write {path.as_posix()}: {exc}") from exc
 
@@ -98,9 +125,7 @@ class LocalBackend:
         for dirpath, dirnames, filenames in os.walk(
             directory, followlinks=False
         ):
-            dirnames[:] = sorted(
-                d for d in dirnames if d != ".git" and not _dir_pruned(d)
-            )
+            dirnames[:] = sorted(d for d in dirnames if d != ".git")
             for name in sorted(filenames):
                 rel = (Path(dirpath) / name).relative_to(self.root).as_posix()
                 if fnmatch.fnmatch(rel, pattern):
@@ -134,24 +159,19 @@ class LocalBackend:
         timeout: float,
     ) -> tuple[int, str, str]:
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 argv,
                 cwd=workdir,
-                input=stdin,
-                capture_output=True,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout,
-                check=False,
                 shell=False,
                 env=_child_env(),
             )
-        except subprocess.TimeoutExpired as exc:
-            raise ToolError(
-                f"command timed out after {timeout:g} s: {argv[0]}"
-            ) from exc
         except OSError as exc:
             raise ToolError(f"cannot run {argv[0]}: {exc}") from exc
-        return proc.returncode, proc.stdout, proc.stderr
+        return _finish(proc, stdin, timeout)
 
     def run_shell(
         self,
@@ -160,23 +180,36 @@ class LocalBackend:
         timeout: float,
     ) -> tuple[int, str, str]:
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 command,
                 cwd=workdir,
-                shell=True,
-                capture_output=True,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout,
-                check=False,
+                shell=True,
                 env=_child_env(),
             )
-        except subprocess.TimeoutExpired as exc:
-            raise ToolError(
-                f"command timed out after {timeout:g} s: {command}"
-            ) from exc
         except OSError as exc:
             raise ToolError(f"cannot run command: {exc}") from exc
-        return proc.returncode, proc.stdout, proc.stderr
+        return _finish(proc, None, timeout)
+
+
+def _finish(
+    proc: subprocess.Popen[str], stdin: str | None, timeout: float
+) -> tuple[int, str, str]:
+    """Wait for the child; on expiry kill it, drain, raise CommandTimeout.
+
+    The drained output after the kill includes anything the child
+    produced before expiry, so partial output is captured reliably.
+    """
+    try:
+        out, err = proc.communicate(input=stdin, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+        raise CommandTimeout(out or "", err or "") from None
+    return proc.returncode, out, err
 
 
 def get_backend() -> LocalBackend:
@@ -259,6 +292,18 @@ def _child_env() -> dict[str, str]:
 
 
 _BUILTIN_NAMES = frozenset(dir(builtins))
+_MODULE_DUNDERS = frozenset(
+    {
+        "__name__",
+        "__file__",
+        "__doc__",
+        "__package__",
+        "__loader__",
+        "__spec__",
+        "__builtins__",
+    }
+)
+_KNOWN_NAMES = _BUILTIN_NAMES | _MODULE_DUNDERS
 
 
 def _collect_bound(node: ast.AST, bound: set[str]) -> None:
@@ -267,8 +312,8 @@ def _collect_bound(node: ast.AST, bound: set[str]) -> None:
     Name nodes with Store (or Del) context cover assignments (plain,
     annotated, augmented), unpacking targets, for/with/comprehension
     targets, and walrus; the remaining binding forms need their own
-    node types. Match-statement patterns bind without Name nodes and
-    are out of scope for this walker (may miss a match binding).
+    node types. Match-statement patterns bind via the name attributes
+    of MatchAs and MatchStar and the rest attribute of MatchMapping.
     """
     if isinstance(node, ast.Import):
         for alias in node.names:
@@ -285,9 +330,12 @@ def _collect_bound(node: ast.AST, bound: set[str]) -> None:
         bound.add(node.arg)
     elif isinstance(node, (ast.Global, ast.Nonlocal)):
         bound.update(node.names)
-    elif isinstance(node, ast.ExceptHandler):
+    elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
         if node.name:
             bound.add(node.name)
+    elif isinstance(node, ast.MatchMapping):
+        if node.rest:
+            bound.add(node.rest)
     elif isinstance(node, ast.Name) and isinstance(
         node.ctx, (ast.Store, ast.Del)
     ):
@@ -322,8 +370,18 @@ def _undefined_names(text: str) -> dict[str, int]:
     return {
         name: line
         for name, line in sorted(loaded.items(), key=lambda kv: kv[1])
-        if name not in bound and name not in _BUILTIN_NAMES
+        if name not in bound and name not in _KNOWN_NAMES
     }
+
+
+def _has_star_import(text: str) -> bool:
+    """True when the (already parsed) text has a `from x import *`."""
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.ImportFrom) and any(
+            alias.name == "*" for alias in node.names
+        ):
+            return True
+    return False
 
 
 def read_file(
@@ -332,14 +390,25 @@ def read_file(
     """Read a testbed file, lines numbered cat -n style ("n: line").
 
     start_line and end_line are 1-based and inclusive; end_line None
-    means to the end. Missing or non-UTF-8 files are tool errors.
+    means to the end. Missing or non-UTF-8 files are tool errors; so
+    is end_line smaller than start_line, and start_line beyond the
+    file's last line (the error names the line count).
     """
     if start_line < 1:
         raise ToolError("start_line must be 1 or greater")
+    if end_line is not None and end_line < start_line:
+        raise ToolError(
+            f"end_line ({end_line}) is smaller than start_line ({start_line})"
+        )
     backend = get_backend()
     path, _ = _confine(backend.root, filepath)
     text = backend.read_text(path)
     lines = text.splitlines()
+    if start_line > len(lines):
+        raise ToolError(
+            f"start_line {start_line} is beyond the last line: "
+            f"{path.as_posix()} has {len(lines)} lines"
+        )
     selected = lines[start_line - 1 : end_line]
     numbered = [
         f"{n}: {line}" for n, line in enumerate(selected, start=start_line)
@@ -370,13 +439,17 @@ def edit_file(filepath: str, old_str: str, new_str: str) -> str:
 
     The edit is written to disk BEFORE the checks, so the feedback
     describes what the edit introduced: first a "Replaced N
-    occurrence(s)" line, then "syntax OK" or a "SYNTAX ERROR
-    introduced: <message> (line L) — fix it" line, then one
-    "LINT VIOLATION: undefined name 'x' (line L)" line per NEWLY
+    occurrence(s)" line, then — for .py files only — "syntax OK" or a
+    "SYNTAX ERROR introduced: <message> (line L) — fix it" line, then
+    one "LINT VIOLATION: undefined name 'x' (line L)" line per NEWLY
     undefined name (undefined in the edited text but not in the
     pre-edit text; all violations when the pre-edit text does not
-    parse). Zero matches and missing files are tool errors.
+    parse; the lint is skipped entirely when the file has a star
+    import). Zero matches, an empty old_str, and missing files are
+    tool errors.
     """
+    if not old_str:
+        raise ToolError("old_str must not be empty")
     backend = get_backend()
     path, _ = _confine(backend.root, filepath)
     pre_text = backend.read_text(path)
@@ -386,6 +459,8 @@ def edit_file(filepath: str, old_str: str, new_str: str) -> str:
     new_text = pre_text.replace(old_str, new_str)
     backend.write_text(path, new_text)
     report = [f"Replaced {count} occurrence(s)"]
+    if not path.name.endswith(".py"):
+        return "\n".join(report)
     try:
         ast.parse(new_text)
     except SyntaxError as exc:
@@ -395,6 +470,8 @@ def edit_file(filepath: str, old_str: str, new_str: str) -> str:
         )
         return "\n".join(report)
     report.append("syntax OK")
+    if _has_star_import(new_text):
+        return "\n".join(report)
     pre_violations: dict[str, int] | None
     try:
         pre_violations = _undefined_names(pre_text)

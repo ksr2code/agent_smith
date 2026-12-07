@@ -52,6 +52,22 @@ Option (b) (PROJECT_PLAN §2 ADR row 0009: tools run locally on
 - Child environments never receive variables whose name contains
   `API_KEY` (protocol §5).
 
+## Rulings (2026-12-08, T10 seam review)
+
+- A child-command timeout is an observation returned by the tool
+  layer, not a tool error (protocol §5: only service or configuration
+  failures are tool errors). The backend kills the child, drains the
+  pipes, and raises an internal CommandTimeout carrying the partial
+  stdout and stderr; each tool decides the shape of what it returns.
+- Edits preserve line endings: file reads and writes use
+  `newline=""` (no translation), so one edit of a CRLF file never
+  rewrites the whole file.
+- The syntax and lint checks of an edit apply to `.py` files only;
+  other edited files report only the replacement count.
+- `list_files` filters only the `.git` directory. PATCH_IGNORE keeps
+  scoping the search scope (`iter_python_files`) and later the patch
+  assembly, not the file listing.
+
 ## Consequences
 
 - Tool behavior is identical in local and Docker modes by
