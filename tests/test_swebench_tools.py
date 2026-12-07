@@ -12,7 +12,14 @@ import pytest
 from mcp.server.fastmcp.exceptions import ToolError
 
 import mcp_tools_swebench as sweb
-from mcp_tools_swebench import edit_file, list_files, read_file
+from mcp_tools_swebench import (
+    edit_file,
+    find_references,
+    list_files,
+    read_file,
+    search_code,
+    search_function_or_class_definition_in_code,
+)
 
 
 def _ten_lines(testbed: Path) -> None:
@@ -506,3 +513,120 @@ def test_read_file_start_beyond_last_line_raises(testbed: Path) -> None:
     message = str(excinfo.value)
     assert "11" in message
     assert "10" in message
+
+
+# --- search tools -------------------------------------------------------
+
+
+def test_search_code_matches_pinned_format(testbed: Path) -> None:
+    display = (testbed / "pkg" / "core.py").as_posix()
+    assert search_code("return") == f"{display}:2     return 1"
+
+
+def test_search_code_file_pattern(testbed: Path) -> None:
+    out = search_code("1", file_pattern="scripts/*")
+    display = (testbed / "scripts" / "tool.py").as_posix()
+    assert out == f"{display}:1 x = 1"
+
+
+def test_search_code_invalid_regex_raises(testbed: Path) -> None:
+    with pytest.raises(ToolError, match="unterminated subpattern"):
+        search_code("(")
+
+
+def test_search_code_no_matches(testbed: Path) -> None:
+    assert search_code("zzz_no_such_token") == "No matches found"
+
+
+def test_search_code_cap_marker(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (testbed / "big.py").write_text("a = 1\n" * 100, encoding="utf-8")
+    monkeypatch.setattr(sweb, "OUTPUT_CAP", 15)
+    out = search_code("1")
+    first = f"{(testbed / 'big.py').as_posix()}:1 a = 1"
+    assert out.splitlines()[0] == first[:15]
+    assert out.splitlines()[-1].startswith("[truncated ")
+
+
+def test_search_definitions_finds_nested_class_async(testbed: Path) -> None:
+    (testbed / "code.py").write_text(
+        "def outer():\n"
+        "    def helper():\n"
+        "        pass\n"
+        "    return helper\n"
+        "\n"
+        "class Widget:\n"
+        "    def method(self):\n"
+        "        pass\n"
+        "\n"
+        "async def afunc():\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    display = (testbed / "code.py").as_posix()
+    assert (
+        search_function_or_class_definition_in_code("helper")
+        == f"{display}:2     def helper():"
+    )
+    assert (
+        search_function_or_class_definition_in_code("Widget")
+        == f"{display}:6 class Widget:"
+    )
+    assert (
+        search_function_or_class_definition_in_code("method")
+        == f"{display}:7     def method(self):"
+    )
+    assert (
+        search_function_or_class_definition_in_code("afunc")
+        == f"{display}:10 async def afunc():"
+    )
+    assert (
+        search_function_or_class_definition_in_code("no_such_name")
+        == "No matches found"
+    )
+
+
+def test_search_definitions_empty_name_and_unparseable(
+    testbed: Path,
+) -> None:
+    with pytest.raises(ToolError):
+        search_function_or_class_definition_in_code("")
+    (testbed / "broken.py").write_text("def def def(:\n", encoding="utf-8")
+    assert (
+        search_function_or_class_definition_in_code("def")
+        == "No matches found"
+    )
+
+
+def test_find_references_excludes_def_site(testbed: Path) -> None:
+    (testbed / "defs.py").write_text(
+        "def worker():\n    return 1\n\nworker()\n", encoding="utf-8"
+    )
+    (testbed / "user.py").write_text(
+        "from defs import worker\n", encoding="utf-8"
+    )
+    out = find_references("worker", "defs.py", 1)
+    defs_display = (testbed / "defs.py").as_posix()
+    user_display = (testbed / "user.py").as_posix()
+    assert out.splitlines() == [
+        f"{defs_display}:4 worker()",
+        f"{user_display}:1 from defs import worker",
+    ]
+
+
+def test_find_references_word_boundaries(testbed: Path) -> None:
+    (testbed / "w.py").write_text(
+        "fetch = 1\nfetch()\nfetcher = 2\n", encoding="utf-8"
+    )
+    out = find_references("fetch", "w.py", 1)
+    display = (testbed / "w.py").as_posix()
+    # Line 1 is the excluded def site; "fetcher" is not a \bfetch\b match.
+    assert out == f"{display}:2 fetch()"
+
+
+def test_find_references_empty_name_and_escape(testbed: Path) -> None:
+    with pytest.raises(ToolError):
+        find_references("", "defs.py", 1)
+    with pytest.raises(ToolError, match="escapes"):
+        find_references("x", "../outside.py", 1)

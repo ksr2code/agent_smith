@@ -21,6 +21,7 @@ import ast
 import builtins
 import fnmatch
 import os
+import re
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -432,6 +433,111 @@ def list_files(directory: str = ".", pattern: str = "*") -> str:
     if len(rel_paths) > LIST_LIMIT:
         out += f"\n[truncated {len(rel_paths) - LIST_LIMIT} files]"
     return out
+
+
+def _relative_of(root: Path, display: str) -> str:
+    """Root-relative form of a display path.
+
+    Host-side helper: a Docker backend's tool layer reuses it to
+    derive the relative path from whatever display path its candidates
+    carry, so file_pattern matching stays byte-identical across modes.
+    """
+    prefix = root.as_posix().rstrip("/") + "/"
+    if display.startswith(prefix):
+        return display[len(prefix) :]
+    return display
+
+
+def _line_at(text: str, lineno: int) -> str:
+    """The 1-based line's text with its terminator stripped."""
+    lines = text.splitlines()
+    if 1 <= lineno <= len(lines):
+        return lines[lineno - 1]
+    return ""
+
+
+def search_code(pattern: str, file_pattern: str = "*") -> str:
+    """Search .py files for a regex; /abs/path.py:N <line> per match.
+
+    The pattern is a Python regular expression searched line by line
+    over every .py file in the testbed (skipping .git and build
+    artifacts); file_pattern is an fnmatch against the root-relative
+    path. Invalid patterns are tool errors.
+    """
+    try:
+        regex = re.compile(pattern)
+    except re.error as exc:
+        raise ToolError(f"invalid pattern: {exc}") from exc
+    backend = get_backend()
+    out: list[str] = []
+    for display, text in backend.iter_python_files():
+        if not fnmatch.fnmatch(
+            _relative_of(backend.root, display), file_pattern
+        ):
+            continue
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if regex.search(line):
+                out.append(f"{display}:{lineno} {line}")
+    if not out:
+        return "No matches found"
+    return _cap_output("\n".join(out))
+
+
+def search_function_or_class_definition_in_code(name: str) -> str:
+    """Find function/class definitions of a name; /abs/path.py:N form.
+
+    Parses every .py file in the testbed (files that fail to parse are
+    skipped) and reports every def or class line whose defined name
+    equals the argument — nested functions and methods included.
+    """
+    if not name:
+        raise ToolError("name must not be empty")
+    backend = get_backend()
+    out: list[str] = []
+    for display, text in backend.iter_python_files():
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if (
+                isinstance(
+                    node,
+                    (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef),
+                )
+                and node.name == name
+            ):
+                out.append(
+                    f"{display}:{node.lineno} {_line_at(text, node.lineno)}"
+                )
+    if not out:
+        return "No matches found"
+    return _cap_output("\n".join(out))
+
+
+def find_references(name: str, filepath: str, line: int) -> str:
+    """Find uses of a name; /abs/path.py:N <line> per reference.
+
+    The name is searched as a whole word (regex word boundaries around
+    the escaped name) across every .py file in the testbed. Matches in
+    the given file at the given 1-based line (the definition site) are
+    excluded; escapes of the testbed root are tool errors.
+    """
+    if not name:
+        raise ToolError("name must not be empty")
+    backend = get_backend()
+    _, display = _confine(backend.root, filepath)
+    regex = re.compile(rf"\b{re.escape(name)}\b")
+    out: list[str] = []
+    for cand_display, text in backend.iter_python_files():
+        for lineno, line_text in enumerate(text.splitlines(), start=1):
+            if cand_display == display and lineno == line:
+                continue
+            if regex.search(line_text):
+                out.append(f"{cand_display}:{lineno} {line_text}")
+    if not out:
+        return "No matches found"
+    return _cap_output("\n".join(out))
 
 
 def edit_file(filepath: str, old_str: str, new_str: str) -> str:
