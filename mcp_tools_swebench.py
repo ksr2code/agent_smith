@@ -43,9 +43,11 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import IO, Protocol
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -65,24 +67,43 @@ COMMAND_TIMEOUT_S = 120.0
 TAIL_CHARS = 2000
 LIST_LIMIT = 500
 PATCH_ADD_CHUNK = 100  # git add -N argv chunk size (very many paths)
+STREAM_CAP_BYTES = 4 * 1024 * 1024  # kept per stream; the rest is counted
+DRAIN_GRACE_S = 2.0  # post-kill deadline for reader threads
 
 mcp = FastMCP("swebench-tools")
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    """Captured child output (bounded, decode policy pinned).
+
+    stdout and stderr are the captured bytes decoded as UTF-8 with
+    errors replaced by the replacement character, NO newline
+    translation; dropped_bytes counts bytes read but not kept because
+    they exceeded STREAM_CAP_BYTES.
+    """
+
+    exit_code: int
+    stdout: str
+    stderr: str
+    dropped_bytes: int
 
 
 class CommandTimeout(Exception):
     """A child command exceeded its timeout — NOT a tool error.
 
-    Carries the stdout and stderr drained from the child's pipes after
-    it was killed (strings, possibly empty). Raised by the backend;
-    the TOOL layer decides the shape of the returned observation
-    (protocol §5: only service or configuration failures are tool
-    errors).
+    Carries the captured stdout and stderr (same decode policy as
+    CommandResult) plus dropped_bytes, drained from the pipes after
+    the process group was killed. Raised by the backend; the TOOL
+    layer decides the shape of the returned observation (protocol §5:
+    only service or configuration failures are tool errors).
     """
 
-    def __init__(self, stdout: str, stderr: str) -> None:
+    def __init__(self, stdout: str, stderr: str, dropped_bytes: int) -> None:
         super().__init__("command timed out")
         self.stdout = stdout
         self.stderr = stderr
+        self.dropped_bytes = dropped_bytes
 
 
 _BASE_COMMITS: dict[str, str | None] = {}
@@ -118,17 +139,25 @@ class Backend(Protocol):
       skipping the .git directory, PATCH_IGNORE entries, and files
       that do not decode as UTF-8. The enumeration ORDER is not part
       of this contract — the tools sort their matches.
-    - run(argv, workdir, stdin, timeout) -> (exit code, stdout,
-      stderr): argv run with NO shell; workdir "." names the testbed
-      root, anything else is a display path; stdin is text (None =
-      closed at once); the child environment is filtered (no
-      *API_KEY* variables); the child runs in its own process group,
-      and on expiry the whole tree is killed, the pipes drained, and
-      CommandTimeout raised with the partial output — never ToolError.
-      OS-level spawn failures are ToolError.
-    - run_shell(command, workdir, timeout) -> same return shape and
-      timeout semantics: the only shell case (sh -c style), for
-      run_tests and run_command.
+    - run(argv, workdir, stdin, timeout, *, strict=False) ->
+      CommandResult: argv run with NO shell; workdir "." names the
+      testbed root, anything else is a display path; stdin is UTF-8
+      text written and closed before waiting (None = closed at once);
+      the child environment is filtered (no *API_KEY* variables); the
+      child runs in its own process group. Capture is bounded: two
+      daemon reader threads drain the pipes to EOF, keeping at most
+      STREAM_CAP_BYTES per stream and counting the rest in
+      dropped_bytes; the timeout kills the whole tree and bounds the
+      drain (DRAIN_GRACE_S; threads still alive are abandoned).
+      stdout/stderr decode as UTF-8 with errors replaced and NO
+      newline translation; strict=True raises ToolError instead when
+      a stream is not valid UTF-8. A timeout raises CommandTimeout
+      carrying the same fields — never ToolError. OS-level spawn
+      failures are ToolError.
+    - run_shell(command, workdir, timeout, *, strict=False) -> same
+      shape, decode policy, bounded capture, and timeout semantics:
+      the only shell case (sh -c style), for run_tests and
+      run_command.
     - base_commit() -> str | None: the commit HEAD pointed to when
       first captured for this root in this process (lazily, once per
       resolved root), or None when there is no HEAD or the capture
@@ -157,11 +186,18 @@ class Backend(Protocol):
         workdir: str,
         stdin: str | None,
         timeout: float,
-    ) -> tuple[int, str, str]: ...
+        *,
+        strict: bool = False,
+    ) -> CommandResult: ...
 
     def run_shell(
-        self, command: str, workdir: str, timeout: float
-    ) -> tuple[int, str, str]: ...
+        self,
+        command: str,
+        workdir: str,
+        timeout: float,
+        *,
+        strict: bool = False,
+    ) -> CommandResult: ...
 
 
 class LocalBackend:
@@ -260,7 +296,7 @@ class LocalBackend:
 
     def _capture_head_commit(self) -> str | None:
         try:
-            code, out, _err = self.run(
+            result = self.run(
                 ["git", "rev-parse", "--verify", "HEAD"],
                 ".",
                 None,
@@ -268,9 +304,9 @@ class LocalBackend:
             )
         except (ToolError, CommandTimeout):
             return None
-        if code != 0:
+        if result.exit_code != 0:
             return None
-        return out.strip() or None
+        return result.stdout.strip() or None
 
     def run(
         self,
@@ -278,47 +314,143 @@ class LocalBackend:
         workdir: str,
         stdin: str | None,
         timeout: float,
-    ) -> tuple[int, str, str]:
-        try:
-            proc = subprocess.Popen(
-                argv,
-                cwd=self.root if workdir == "." else Path(workdir),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                shell=False,
-                start_new_session=True,
-                env=_child_env(),
-            )
-        except OSError as exc:
-            raise ToolError(f"cannot run {argv[0]}: {exc}") from exc
-        return _finish(proc, stdin, timeout)
+        *,
+        strict: bool = False,
+    ) -> CommandResult:
+        return self._spawn_and_capture(
+            argv, False, workdir, stdin, timeout, strict, argv[0]
+        )
 
     def run_shell(
         self,
         command: str,
         workdir: str,
         timeout: float,
-    ) -> tuple[int, str, str]:
+        *,
+        strict: bool = False,
+    ) -> CommandResult:
+        return self._spawn_and_capture(
+            command, True, workdir, None, timeout, strict, "command"
+        )
+
+    def _spawn_and_capture(
+        self,
+        args: list[str] | str,
+        shell: bool,
+        workdir: str,
+        stdin: str | None,
+        timeout: float,
+        strict: bool,
+        fail_label: str,
+    ) -> CommandResult:
+        """Spawn in BYTES mode; capture with bounded, threaded drains."""
         try:
             proc = subprocess.Popen(
-                command,
+                args,
                 cwd=self.root if workdir == "." else Path(workdir),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
-                shell=True,
+                shell=shell,
                 start_new_session=True,
                 env=_child_env(),
             )
         except OSError as exc:
-            raise ToolError(f"cannot run command: {exc}") from exc
-        return _finish(proc, None, timeout)
+            raise ToolError(f"cannot run {fail_label}: {exc}") from exc
+        out_buf: list[bytes] = []
+        err_buf: list[bytes] = []
+        dropped_out = [0]
+        dropped_err = [0]
+        assert proc.stdout is not None and proc.stderr is not None
+        readers = [
+            threading.Thread(
+                target=_drain_stream,
+                args=(proc.stdout, out_buf, dropped_out),
+                daemon=True,
+            ),
+            threading.Thread(
+                target=_drain_stream,
+                args=(proc.stderr, err_buf, dropped_err),
+                daemon=True,
+            ),
+        ]
+        for reader in readers:
+            reader.start()
+        # Write and close stdin BEFORE waiting: the readers keep the
+        # pipes empty, so even a large stdin cannot deadlock.
+        if stdin is not None and proc.stdin is not None:
+            try:
+                proc.stdin.write(stdin.encode("utf-8"))
+            except OSError:
+                pass  # the child exited before reading stdin
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        timed_out = False
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_tree(proc)
+        # Bounded drain under ONE deadline: normally EOF arrives at
+        # once; a stray descendant holding the pipes can only stall
+        # the whole drain DRAIN_GRACE_S (threads are daemons — they
+        # are abandoned, their captured bytes kept).
+        drain_deadline = time.monotonic() + DRAIN_GRACE_S
+        for reader in readers:
+            remaining = drain_deadline - time.monotonic()
+            if remaining > 0:
+                reader.join(remaining)
+        raw_out = b"".join(out_buf)
+        raw_err = b"".join(err_buf)
+        if strict:
+            for label, raw in (("stdout", raw_out), ("stderr", raw_err)):
+                try:
+                    raw.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise ToolError(
+                        f"command {label} is not valid UTF-8: {exc}"
+                    ) from exc
+        result = CommandResult(
+            exit_code=proc.returncode if proc.returncode is not None else -1,
+            stdout=raw_out.decode("utf-8", errors="replace"),
+            stderr=raw_err.decode("utf-8", errors="replace"),
+            dropped_bytes=dropped_out[0] + dropped_err[0],
+        )
+        if timed_out:
+            raise CommandTimeout(
+                result.stdout, result.stderr, result.dropped_bytes
+            )
+        return result
 
 
-def _kill_tree(proc: subprocess.Popen[str]) -> None:
+def _drain_stream(
+    pipe: IO[bytes], sink: list[bytes], dropped: list[int]
+) -> None:
+    """Drain a pipe to EOF so the child never blocks on a full pipe.
+
+    Keeps at most STREAM_CAP_BYTES in sink; counts every byte beyond
+    the cap in dropped[0]. Runs as a daemon thread: after a kill the
+    main thread joins it with a deadline and abandons it if a stray
+    descendant keeps the pipe open.
+    """
+    kept = 0
+    while True:
+        chunk = pipe.read(65536)
+        if not chunk:
+            return
+        if kept < STREAM_CAP_BYTES:
+            room = STREAM_CAP_BYTES - kept
+            sink.append(chunk[:room])
+            dropped[0] += len(chunk) - room
+            kept += room
+        else:
+            dropped[0] += len(chunk)
+
+
+def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
     """Kill the child and its process group (descendants included).
 
     The child was started with start_new_session=True, so its pid is
@@ -329,23 +461,6 @@ def _kill_tree(proc: subprocess.Popen[str]) -> None:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         proc.kill()
-
-
-def _finish(
-    proc: subprocess.Popen[str], stdin: str | None, timeout: float
-) -> tuple[int, str, str]:
-    """Wait for the child; on expiry kill it, drain, raise CommandTimeout.
-
-    The drained output after the kill includes anything the child
-    produced before expiry, so partial output is captured reliably.
-    """
-    try:
-        out, err = proc.communicate(input=stdin, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_tree(proc)
-        out, err = proc.communicate()
-        raise CommandTimeout(out or "", err or "") from None
-    return proc.returncode, out, err
 
 
 def get_backend() -> Backend:
@@ -667,6 +782,13 @@ def _tail(text: str) -> str:
     return text[-TAIL_CHARS:]
 
 
+def _dropped_marker(dropped: int) -> str:
+    """Final-line marker naming output bytes lost to the stream cap."""
+    if dropped <= 0:
+        return ""
+    return f"\n[{dropped} bytes of output were not captured]"
+
+
 @mcp.tool()
 def run_tests() -> str:
     """Run the testbed's eval script; report exit code and output tail.
@@ -683,11 +805,18 @@ def run_tests() -> str:
         raise ToolError("EVAL_SCRIPT_PATH is not set")
     backend = get_backend()
     try:
-        code, out, err = backend.run(["bash", raw], ".", None, TEST_TIMEOUT_S)
+        result = backend.run(["bash", raw], ".", None, TEST_TIMEOUT_S)
     except CommandTimeout as exc:
         head = f"Timed out after {TEST_TIMEOUT_S:g} s"
-        return _cap_output(f"{head}\n\n{_tail(exc.stdout + exc.stderr)}")
-    return f"Exit code: {code}\n\n{_tail(out + err)}"
+        return _cap_output(
+            f"{head}\n\n{_tail(exc.stdout + exc.stderr)}"
+            + _dropped_marker(exc.dropped_bytes)
+        )
+    report = (
+        f"Exit code: {result.exit_code}\n\n"
+        f"{_tail(result.stdout + result.stderr)}"
+    )
+    return _cap_output(report + _dropped_marker(result.dropped_bytes))
 
 
 @mcp.tool()
@@ -713,13 +842,18 @@ def run_command(command: str, workdir: str = ".") -> str:
         )
 
     try:
-        code, out, err = backend.run_shell(
-            command, dir_display, COMMAND_TIMEOUT_S
-        )
+        result = backend.run_shell(command, dir_display, COMMAND_TIMEOUT_S)
     except CommandTimeout as exc:
         head = f"Timed out after {COMMAND_TIMEOUT_S:g} s"
-        return _cap_output(f"{head}\n\n{_sections(exc.stdout, exc.stderr)}")
-    return _cap_output(f"Exit code: {code}\n\n{_sections(out, err)}")
+        return _cap_output(
+            f"{head}\n\n{_sections(exc.stdout, exc.stderr)}"
+            + _dropped_marker(exc.dropped_bytes)
+        )
+    return _cap_output(
+        f"Exit code: {result.exit_code}\n\n"
+        f"{_sections(result.stdout, result.stderr)}"
+        + _dropped_marker(result.dropped_bytes)
+    )
 
 
 @mcp.tool()
@@ -739,14 +873,14 @@ def get_patch() -> str:
 
     def _git(argv: list[str]) -> str:
         try:
-            code, out, err = backend.run(argv, ".", None, COMMAND_TIMEOUT_S)
+            result = backend.run(argv, ".", None, COMMAND_TIMEOUT_S)
         except CommandTimeout as exc:
             raise ToolError(
                 f"git timed out after {COMMAND_TIMEOUT_S:g} s"
             ) from exc
-        if code != 0:
-            raise ToolError(f"git failed: {_tail(err)}")
-        return out
+        if result.exit_code != 0:
+            raise ToolError(f"git failed: {_tail(result.stderr)}")
+        return result.stdout
 
     listed = _git(["git", "ls-files", "--others", "--exclude-standard", "-z"])
     kept = [p for p in listed.split("\x00") if p and not _file_ignored(p)]

@@ -7,6 +7,7 @@ is exercised separately (live stdio smoke, later task leg).
 
 import os
 import posixpath
+import signal
 import subprocess
 import sys
 import time
@@ -247,11 +248,15 @@ def test_backend_write_read_roundtrip(testbed: Path) -> None:
 def test_backend_run_no_shell_stdin_exit(testbed: Path) -> None:
     backend = sweb.get_backend()
     workdir = str(testbed)
-    code, out, err = backend.run(
+    result = backend.run(
         [sys.executable, "-c", "print('hi')"], workdir, None, 10.0
     )
-    assert (code, out.strip(), err) == (0, "hi", "")
-    code, out, err = backend.run(
+    assert (result.exit_code, result.stdout.strip(), result.stderr) == (
+        0,
+        "hi",
+        "",
+    )
+    result = backend.run(
         [
             sys.executable,
             "-c",
@@ -261,14 +266,14 @@ def test_backend_run_no_shell_stdin_exit(testbed: Path) -> None:
         None,
         10.0,
     )
-    assert (code, out, err) == (3, "", "bad")
-    code, out, err = backend.run(
+    assert (result.exit_code, result.stdout, result.stderr) == (3, "", "bad")
+    result = backend.run(
         [sys.executable, "-c", "import sys; print(sys.stdin.read())"],
         workdir,
         "ping",
         10.0,
     )
-    assert (code, out.strip()) == (0, "ping")
+    assert (result.exit_code, result.stdout.strip()) == (0, "ping")
     # "echo hi" as ONE argv entry must fail: no shell joins it.
     with pytest.raises(ToolError):
         backend.run(["echo hi"], workdir, None, 10.0)
@@ -321,8 +326,8 @@ def test_backend_run_timeout_kills_descendants(testbed: Path) -> None:
 
 def test_backend_run_shell(testbed: Path) -> None:
     backend = sweb.get_backend()
-    code, out, err = backend.run_shell("printf 'a\\nb'", str(testbed), 10.0)
-    assert (code, out, err) == (0, "a\nb", "")
+    result = backend.run_shell("printf 'a\\nb'", str(testbed), 10.0)
+    assert (result.exit_code, result.stdout, result.stderr) == (0, "a\nb", "")
 
 
 def test_iter_python_files_skips_git_and_artifacts(testbed: Path) -> None:
@@ -942,15 +947,26 @@ class FakeBackend:
         workdir: str,
         stdin: str | None,
         timeout: float,
-    ) -> tuple[int, str, str]:
+        *,
+        strict: bool = False,
+    ) -> sweb.CommandResult:
         self.calls.append(("run", " ".join(argv)))
-        return 0, "", ""
+        return sweb.CommandResult(
+            exit_code=0, stdout="", stderr="", dropped_bytes=0
+        )
 
     def run_shell(
-        self, command: str, workdir: str, timeout: float
-    ) -> tuple[int, str, str]:
+        self,
+        command: str,
+        workdir: str,
+        timeout: float,
+        *,
+        strict: bool = False,
+    ) -> sweb.CommandResult:
         self.calls.append(("run_shell", command))
-        return 0, "fake-stdout", ""
+        return sweb.CommandResult(
+            exit_code=0, stdout="fake-stdout", stderr="", dropped_bytes=0
+        )
 
     def base_commit(self) -> str | None:
         self.calls.append(("base_commit", ""))
@@ -1058,3 +1074,137 @@ def test_base_commit_captured_per_root(
     assert second != first
     monkeypatch.setenv("TESTBED_PATH", str(git_testbed))
     assert sweb.get_backend().base_commit() == first
+
+
+# --- bounded capture with pinned decode policy (commit A) ---------------
+
+
+def test_backend_run_replaces_invalid_utf8(testbed: Path) -> None:
+    backend = sweb.get_backend()
+    result = backend.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write(b'a\\xffb\\n')",
+        ],
+        str(testbed),
+        None,
+        10.0,
+    )
+    assert result.exit_code == 0
+    assert result.stdout == "a\ufffdb\n"
+
+
+def test_run_command_replaces_invalid_utf8(testbed: Path) -> None:
+    out = run_command("printf 'a\\377b'", ".")
+    assert out.startswith("Exit code: 0\n\nSTDOUT:\na\ufffdb")
+    assert "Traceback" not in out and "UnicodeDecodeError" not in out
+
+
+def test_backend_run_keeps_crlf_bytes(testbed: Path) -> None:
+    backend = sweb.get_backend()
+    result = backend.run(
+        [sys.executable, "-c", "print('a\\r\\nb', end='')"],
+        str(testbed),
+        None,
+        10.0,
+    )
+    # No newline translation: the carriage returns survive.
+    assert "\r\n" in result.stdout
+
+
+def test_backend_run_strict_flag(
+    testbed: Path,
+) -> None:
+    backend = sweb.get_backend()
+    with pytest.raises(ToolError, match="not valid UTF-8"):
+        backend.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.stdout.buffer.write(b'a\\xffb')",
+            ],
+            str(testbed),
+            None,
+            10.0,
+            strict=True,
+        )
+    ok = backend.run(
+        [sys.executable, "-c", "print('ok')"],
+        str(testbed),
+        None,
+        10.0,
+        strict=True,
+    )
+    assert ok.stdout == "ok\n"
+
+
+def test_backend_run_stream_cap_and_dropped_bytes(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sweb, "STREAM_CAP_BYTES", 10)
+    backend = sweb.get_backend()
+    result = backend.run(
+        [sys.executable, "-c", "print('x' * 1000)"],
+        str(testbed),
+        None,
+        10.0,
+    )
+    assert len(result.stdout) == 10
+    assert result.dropped_bytes == 991  # 1000 chars + newline - kept 10
+
+
+def test_run_command_dropped_bytes_marker(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sweb, "STREAM_CAP_BYTES", 10)
+    out = run_command("printf 'xxxxxxxxxxxxxxxxxxxx'", ".")
+    # 20 bytes emitted, 10 kept: the marker names the dropped count and
+    # is the LAST line of the observation (before the char cap).
+    assert out.splitlines()[-1] == "[10 bytes of output were not captured]"
+
+
+def test_run_tests_dropped_bytes_marker(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = testbed / "noisy.sh"
+    script.write_text("printf 'xxxxxxxxxxxxxxxxxxxx'\n", encoding="utf-8")
+    monkeypatch.setenv("EVAL_SCRIPT_PATH", str(script))
+    monkeypatch.setattr(sweb, "STREAM_CAP_BYTES", 10)
+    out = run_tests()
+    assert out.splitlines()[-1] == "[10 bytes of output were not captured]"
+
+
+def test_backend_run_timeout_descendant_setsid_does_not_hang(
+    testbed: Path,
+) -> None:
+    backend = sweb.get_backend()
+    script = testbed / "detach.sh"
+    # The group leader (bash + sleep 30) is killed at expiry; the
+    # detached python leaves the group and keeps the pipes open.
+    script.write_text(
+        "/usr/bin/python3 -c "
+        "'import os; os.setsid(); "
+        'open("pid.txt", "w").write(str(os.getpid())); '
+        "import time; time.sleep(6)' &\n"
+        "echo go\n"
+        "sleep 30\n",
+        encoding="utf-8",
+    )
+    started = time.monotonic()
+    try:
+        with pytest.raises(sweb.CommandTimeout):
+            backend.run(["bash", str(script)], str(testbed), None, 1.0)
+    finally:
+        pid_file = testbed / "pid.txt"
+        if pid_file.exists():
+            try:
+                os.kill(
+                    int(pid_file.read_text(encoding="utf-8")),
+                    signal.SIGKILL,
+                )
+            except (ProcessLookupError, ValueError):
+                pass
+    # A descendant that left the process group must not stall the
+    # bounded drain (observed: ~6 s unbounded before this fix).
+    assert time.monotonic() - started < 5
