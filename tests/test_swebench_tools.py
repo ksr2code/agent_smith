@@ -12,7 +12,7 @@ import pytest
 from mcp.server.fastmcp.exceptions import ToolError
 
 import mcp_tools_swebench as sweb
-from mcp_tools_swebench import list_files, read_file
+from mcp_tools_swebench import edit_file, list_files, read_file
 
 
 @pytest.fixture()
@@ -279,3 +279,123 @@ def test_child_env_drops_api_key_vars(
     assert "OPENAI_API_KEY" not in env
     assert "MY_API_KEY_2" not in env
     assert "PATH" in env
+
+
+# --- edit_file ---------------------------------------------------------
+
+
+def test_edit_file_replaces_all_and_syntax_ok(testbed: Path) -> None:
+    (testbed / "app.py").write_text("a = OLD\nb = OLD\n", encoding="utf-8")
+    out = edit_file("app.py", "OLD", "NEW")
+    lines = out.splitlines()
+    assert lines[0] == "Replaced 2 occurrence(s)"
+    assert lines[1] == "syntax OK"
+    assert (testbed / "app.py").read_text(encoding="utf-8") == (
+        "a = NEW\nb = NEW\n"
+    )
+
+
+def test_edit_file_zero_matches_raises_quoting_old_str(
+    testbed: Path,
+) -> None:
+    (testbed / "app.py").write_text("x = 1\n", encoding="utf-8")
+    with pytest.raises(ToolError) as excinfo:
+        edit_file("app.py", "X" * 200 + "ABSENT_MARKER", "y")
+    message = str(excinfo.value)
+    # The quote is the first 200 characters of old_str: the truncated
+    # head is present, the dropped tail is not.
+    assert "X" * 200 in message
+    assert "ABSENT_MARKER" not in message
+
+
+def test_edit_file_missing_file_raises(testbed: Path) -> None:
+    with pytest.raises(ToolError):
+        edit_file("missing.py", "a", "b")
+
+
+def test_edit_file_syntax_error_reports_line_and_writes(
+    testbed: Path,
+) -> None:
+    (testbed / "app.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+    out = edit_file("app.py", "y = 2", "y = (")
+    lines = out.splitlines()
+    assert lines[0] == "Replaced 1 occurrence(s)"
+    assert lines[1].startswith("SYNTAX ERROR introduced: ")
+    assert "(line 2)" in lines[1]
+    assert lines[1].endswith("— fix it")
+    # The edit is on disk BEFORE the checks report it.
+    assert (testbed / "app.py").read_text(encoding="utf-8") == (
+        "x = 1\ny = (\n"
+    )
+
+
+def test_edit_file_reports_new_undefined_name(testbed: Path) -> None:
+    (testbed / "app.py").write_text("x = 1\n", encoding="utf-8")
+    out = edit_file("app.py", "x = 1", "x = 1\ny = undefined_thing")
+    lines = out.splitlines()
+    assert lines[1] == "syntax OK"
+    assert lines[2] == (
+        "LINT VIOLATION: undefined name 'undefined_thing' (line 2)"
+    )
+
+
+def test_edit_file_preexisting_undefined_not_reported(
+    testbed: Path,
+) -> None:
+    (testbed / "app.py").write_text("x = ghost\n", encoding="utf-8")
+    out = edit_file("app.py", "x = ghost", "x = ghost\nz = other_ghost")
+    violations = [
+        line for line in out.splitlines() if line.startswith("LINT VIOLATION")
+    ]
+    assert violations == [
+        "LINT VIOLATION: undefined name 'other_ghost' (line 2)"
+    ]
+
+
+def test_edit_file_preedit_unparseable_reports_all(testbed: Path) -> None:
+    (testbed / "app.py").write_text("x = (\n", encoding="utf-8")
+    out = edit_file("app.py", "x = (", "x = 1\ny = phantom")
+    assert "syntax OK" in out
+    assert "LINT VIOLATION: undefined name 'phantom' (line 2)" in out
+
+
+def test_lint_walker_bindings_prevent_false_positives(
+    testbed: Path,
+) -> None:
+    (testbed / "app.py").write_text("x = 1\n", encoding="utf-8")
+    body = (
+        "import os\n"
+        "from sys import path as p\n"
+        "VAR, OTHER = 1, 2\n"
+        "n = 0\n"
+        "n += 1\n"
+        "\n"
+        "def fn(param):\n"
+        "    total = 0\n"
+        "    for i in range(param):\n"
+        "        total += i\n"
+        "    with open('f') as fh:\n"
+        "        pass\n"
+        "    vals = [j for j in range(3)]\n"
+        "    walrus = [(y := 5)]\n"
+        "    def inner():\n"
+        "        nonlocal total\n"
+        "        total = 2\n"
+        "    inner()\n"
+        "    return os.path, p, VAR, OTHER, n, total, i, fh, j, y\n"
+        "\n"
+        "\n"
+        "class C:\n"
+        "    pass\n"
+        "\n"
+        "try:\n"
+        "    fn(C)\n"
+        "except ValueError as e:\n"
+        "    print(e)\n"
+        "GLOBAL_X = fn(C)\n"
+        "global GLOBAL_ALIAS\n"
+        "GLOBAL_ALIAS = GLOBAL_X\n"
+    )
+    out = edit_file("app.py", "x = 1", body)
+    assert "syntax OK" in out
+    assert "LINT VIOLATION" not in out

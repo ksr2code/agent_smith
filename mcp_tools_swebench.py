@@ -17,6 +17,8 @@ This leg implements the seam plus read_file and list_files; the
 remaining tools build on it in later commits.
 """
 
+import ast
+import builtins
 import fnmatch
 import os
 import subprocess
@@ -256,6 +258,74 @@ def _child_env() -> dict[str, str]:
     }
 
 
+_BUILTIN_NAMES = frozenset(dir(builtins))
+
+
+def _collect_bound(node: ast.AST, bound: set[str]) -> None:
+    """Record the names a node binds (small stdlib-only lint walker).
+
+    Name nodes with Store (or Del) context cover assignments (plain,
+    annotated, augmented), unpacking targets, for/with/comprehension
+    targets, and walrus; the remaining binding forms need their own
+    node types. Match-statement patterns bind without Name nodes and
+    are out of scope for this walker (may miss a match binding).
+    """
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            bound.add(alias.asname or alias.name.split(".")[0])
+    elif isinstance(node, ast.ImportFrom):
+        for alias in node.names:
+            if alias.name != "*":
+                bound.add(alias.asname or alias.name)
+    elif isinstance(
+        node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    ):
+        bound.add(node.name)
+    elif isinstance(node, ast.arg):
+        bound.add(node.arg)
+    elif isinstance(node, (ast.Global, ast.Nonlocal)):
+        bound.update(node.names)
+    elif isinstance(node, ast.ExceptHandler):
+        if node.name:
+            bound.add(node.name)
+    elif isinstance(node, ast.Name) and isinstance(
+        node.ctx, (ast.Store, ast.Del)
+    ):
+        bound.add(node.id)
+
+
+def _collect_load(node: ast.AST, loaded: dict[str, int]) -> None:
+    """Record the first line on which a name is loaded."""
+    if (
+        isinstance(node, ast.Name)
+        and isinstance(node.ctx, ast.Load)
+        and node.id not in loaded
+    ):
+        loaded[node.id] = node.lineno
+
+
+def _undefined_names(text: str) -> dict[str, int]:
+    """Map each loaded-but-never-bound name to its first load line.
+
+    Module-file approximation: a name counts as defined when it is
+    bound ANYWHERE in the file (any scope) or is a builtin. Both the
+    pre-edit and post-edit texts get the same analysis and the
+    violations are subtracted, so only edits that introduce a new
+    undefined name are reported.
+    """
+    bound: set[str] = set()
+    loaded: dict[str, int] = {}
+    tree = ast.parse(text)
+    for node in ast.walk(tree):
+        _collect_bound(node, bound)
+        _collect_load(node, loaded)
+    return {
+        name: line
+        for name, line in sorted(loaded.items(), key=lambda kv: kv[1])
+        if name not in bound and name not in _BUILTIN_NAMES
+    }
+
+
 def read_file(
     filepath: str, start_line: int = 1, end_line: int | None = None
 ) -> str:
@@ -293,3 +363,45 @@ def list_files(directory: str = ".", pattern: str = "*") -> str:
     if len(rel_paths) > LIST_LIMIT:
         out += f"\n[truncated {len(rel_paths) - LIST_LIMIT} files]"
     return out
+
+
+def edit_file(filepath: str, old_str: str, new_str: str) -> str:
+    """Replace every occurrence of old_str in a testbed file.
+
+    The edit is written to disk BEFORE the checks, so the feedback
+    describes what the edit introduced: first a "Replaced N
+    occurrence(s)" line, then "syntax OK" or a "SYNTAX ERROR
+    introduced: <message> (line L) — fix it" line, then one
+    "LINT VIOLATION: undefined name 'x' (line L)" line per NEWLY
+    undefined name (undefined in the edited text but not in the
+    pre-edit text; all violations when the pre-edit text does not
+    parse). Zero matches and missing files are tool errors.
+    """
+    backend = get_backend()
+    path, _ = _confine(backend.root, filepath)
+    pre_text = backend.read_text(path)
+    count = pre_text.count(old_str)
+    if count == 0:
+        raise ToolError(f"old_str not found: {old_str[:200]!r}")
+    new_text = pre_text.replace(old_str, new_str)
+    backend.write_text(path, new_text)
+    report = [f"Replaced {count} occurrence(s)"]
+    try:
+        ast.parse(new_text)
+    except SyntaxError as exc:
+        line = exc.lineno or 0
+        report.append(
+            f"SYNTAX ERROR introduced: {exc.msg} (line {line}) — fix it"
+        )
+        return "\n".join(report)
+    report.append("syntax OK")
+    pre_violations: dict[str, int] | None
+    try:
+        pre_violations = _undefined_names(pre_text)
+    except SyntaxError:
+        pre_violations = None
+    for name, line in _undefined_names(new_text).items():
+        if pre_violations is not None and name in pre_violations:
+            continue
+        report.append(f"LINT VIOLATION: undefined name '{name}' (line {line})")
+    return "\n".join(report)
