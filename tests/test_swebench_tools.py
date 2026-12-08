@@ -1304,6 +1304,86 @@ def test_backend_run_timeout_descendant_setsid_does_not_hang(
     assert time.monotonic() - started < 5
 
 
+# --- output capture kept in full (round 4, commit A) -------------------
+
+
+def test_backend_run_keeps_full_output_under_production_cap(
+    testbed: Path,
+) -> None:
+    # ~322 KiB: above one 64 KiB read chunk, below the 4 MiB cap —
+    # the shape that fails when only the first chunk is ever kept.
+    backend = sweb.get_backend()
+    result = backend.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys\n"
+                "for i in range(30000):\n"
+                "    sys.stdout.write(f'line {i:05d}\\n')"
+            ),
+        ],
+        str(testbed),
+        None,
+        30.0,
+    )
+    assert result.exit_code == 0
+    assert result.dropped_bytes == 0
+    assert len(result.stdout) == 11 * 30000
+    assert result.stdout.split("\n")[0] == "line 00000"
+    assert result.stdout.split("\n")[-2] == "line 29999"
+
+
+def test_run_tests_tail_reaches_final_line(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = testbed / "big.sh"
+    script.write_text(
+        "i=0\n"
+        'while [ $i -lt 30000 ]; do echo "line $i"; i=$((i+1)); done\n'
+        "echo 'SUMMARY: all done'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("EVAL_SCRIPT_PATH", str(script))
+    out = run_tests()
+    assert "SUMMARY: all done" in out
+
+
+def test_backend_run_partial_cap_exact_accounting(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A cap that is NOT a multiple of the 64 KiB read size.
+    monkeypatch.setattr(sweb, "STREAM_CAP_BYTES", 100_000)
+    backend = sweb.get_backend()
+    result = backend.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.write('y' * 249999 + '\\n')",
+        ],
+        str(testbed),
+        None,
+        30.0,
+    )
+    assert result.dropped_bytes == 150_000  # 250000 total - 100000 kept
+    assert len(result.stdout) == 100_000
+
+
+def test_backend_run_exact_cap_zero_dropped(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sweb, "STREAM_CAP_BYTES", 100_000)
+    backend = sweb.get_backend()
+    result = backend.run(
+        [sys.executable, "-c", "import sys; sys.stdout.write('y'*100000)"],
+        str(testbed),
+        None,
+        30.0,
+    )
+    assert result.dropped_bytes == 0
+    assert len(result.stdout) == 100_000
+
+
 # --- tool edge cases from review (commit B) -----------------------------
 
 

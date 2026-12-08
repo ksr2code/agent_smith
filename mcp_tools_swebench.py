@@ -453,10 +453,14 @@ def _drain_stream(
         if not chunk:
             return
         if kept < STREAM_CAP_BYTES:
-            room = STREAM_CAP_BYTES - kept
-            sink.append(chunk[:room])
-            dropped[0] += len(chunk) - room
-            kept += room
+            keep = chunk[: STREAM_CAP_BYTES - kept]
+            sink.append(keep)
+            # Account by bytes ACTUALLY kept: crediting the whole room
+            # here once jumped the counter to the cap, so every later
+            # chunk fell through to the else branch (only the first
+            # chunk survived) and the dropped count went negative.
+            kept += len(keep)
+            dropped[0] += len(chunk) - len(keep)
         else:
             dropped[0] += len(chunk)
 
