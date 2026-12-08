@@ -132,17 +132,22 @@ def _serve_sweb_http() -> tuple[str, object]:
         for route in app.routes
         if getattr(route, "path", "").endswith("mcp")
     )
-    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + SECONDS
-    while not server.started and time.monotonic() < deadline:
-        time.sleep(0.05)
-    if not server.started:
-        raise RuntimeError("uvicorn did not start within 10s")
-    port = server.servers[0].sockets[0].getsockname()[1]
-    return f"http://127.0.0.1:{port}{path}", server
+    for _attempt in range(2):  # startup can flake under suite load
+        config = uvicorn.Config(
+            app, host="127.0.0.1", port=0, log_level="warning"
+        )
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + SECONDS
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if server.started and server.servers:
+            port = server.servers[0].sockets[0].getsockname()[1]
+            return f"http://127.0.0.1:{port}{path}", server
+        server.should_exit = True
+        thread.join(timeout=5)
+    raise RuntimeError("uvicorn did not start within two attempts")
 
 
 async def _use_http(url: str) -> tuple[set[str], str]:
@@ -163,17 +168,58 @@ async def _use_http(url: str) -> tuple[set[str], str]:
         )
 
 
-def test_streamable_http_lists_and_calls(
+# Catches: a broken HTTP transport, an HTTP-only dispatch failure,
+# or a change in whether sync tools occupy the event loop.
+def test_streamable_http_lists_calls_and_blocks(
     sweb_testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Catches: a broken HTTP transport or an HTTP-only dispatch failure.
     # The app runs in THIS process: get_backend() reads the env here.
+    # NOTE: the app is served exactly ONCE per process — FastMCP's
+    # streamable session manager is single-use, so no second serve.
     monkeypatch.setenv("TESTBED_PATH", str(sweb_testbed))
     url, server = _serve_sweb_http()
     try:
         names, listing = asyncio.run(_use_http(url))
+        assert names == TOOL_NAMES
+        # A real tool call over HTTP, not only list_tools.
+        assert listing == "README.md\npkg/core.py"
+        blocked = asyncio.run(_probe_loop_blocking(url))
     finally:
         server.should_exit = True
-    assert names == TOOL_NAMES
-    # A real tool call over HTTP, not only list_tools.
-    assert listing == "README.md\npkg/core.py"
+    assert blocked
+
+
+async def _probe_loop_blocking(url: str) -> bool:
+    """True when session B is NOT served while session A's sync tool
+    call (run_command sleeping 5 s) occupies the server event loop."""
+
+    async def session_a() -> None:
+        async with (
+            streamable_http_client(url) as (r, w, _),
+            ClientSession(r, w, read_timeout_seconds=TIMEOUT) as session,
+        ):
+            await asyncio.wait_for(session.initialize(), timeout=SECONDS)
+            await session.call_tool(
+                "run_command", {"command": "sleep 5", "workdir": "."}
+            )
+
+    async def session_b() -> str:
+        async with (
+            streamable_http_client(url) as (r, w, _),
+            ClientSession(r, w, read_timeout_seconds=TIMEOUT) as session,
+        ):
+            await asyncio.wait_for(session.initialize(), timeout=SECONDS)
+            tools = await asyncio.wait_for(
+                session.call_tool("list_tools", {}), timeout=2.0
+            )
+            return str(tools)
+
+    task_a = asyncio.create_task(session_a())
+    await asyncio.sleep(1.0)  # A is now inside the sleeping run_command
+    try:
+        await asyncio.wait_for(session_b(), timeout=2.0)
+        return False  # B was served while A ran: loop not blocked
+    except asyncio.TimeoutError:
+        return True
+    finally:
+        task_a.cancel()

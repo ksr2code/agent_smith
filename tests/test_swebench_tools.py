@@ -1652,3 +1652,171 @@ def test_get_patch_missing_base_commit_is_tool_error(
     with pytest.raises(ToolError, match="bad object") as excinfo:
         get_patch()
     assert base[:8] in str(excinfo.value)
+
+
+# --- get_patch edge cases and review nits (round 4, commit B) ----------
+
+
+def test_get_patch_unborn_repo_shows_staged_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "unborn_staged"
+    repo.mkdir()
+    (repo / "kept.py").write_text("k = 1\n", encoding="utf-8")
+    for argv in (
+        ["git", "init"],
+        ["git", "config", "user.name", "T"],
+        ["git", "config", "user.email", "t@t"],
+        ["git", "add", "-A"],  # STAGED, but no commit exists yet
+    ):
+        proc = subprocess.run(argv, cwd=repo, capture_output=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+    monkeypatch.setenv("TESTBED_PATH", str(repo))
+    patch = get_patch()
+    # No base commit: diff against the EMPTY TREE, not the index —
+    # a staged file must still be in the submitted patch.
+    assert "diff --git a/kept.py b/kept.py" in patch
+    assert "+k = 1" in patch
+
+
+def test_get_patch_second_call_returns_same_patch(git_testbed: Path) -> None:
+    (git_testbed / "README.md").write_text("stable\n", encoding="utf-8")
+    first = get_patch()
+    second = get_patch()
+    assert first == second
+
+
+def test_find_references_line_below_one_raises(testbed: Path) -> None:
+    (testbed / "d.py").write_text("x = 1\n", encoding="utf-8")
+    with pytest.raises(ToolError):
+        find_references("x", "d.py", 0)
+
+
+def test_find_references_regex_special_name(testbed: Path) -> None:
+    (testbed / "spec.py").write_text("ab = 1\na + b = ab\n", encoding="utf-8")
+    (testbed / "spec2.py").write_text("y = a+b\n", encoding="utf-8")
+    refs = find_references("a+b", "spec.py", 2)
+    # 'a+b' unescaped is a regex matching 'ab': the spec.py 'ab' lines
+    # must NOT be reported (and spec.py:2 is the excluded def site).
+    assert "spec.py:1 ab = 1" not in refs
+    assert "spec.py:2" not in refs
+    display = (testbed / "spec2.py").as_posix()
+    assert refs == f"{display}:1 y = a+b"
+
+
+def test_edit_file_non_utf8_raises(testbed: Path) -> None:
+    (testbed / "bin.py").write_bytes(b"x = 1\n\xffbroken\n")
+    with pytest.raises(ToolError):
+        edit_file("bin.py", "x = 1", "x = 2")
+
+
+def test_testbed_path_not_a_directory_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    not_dir = tmp_path / "plain_file.txt"
+    not_dir.write_text("x\n", encoding="utf-8")
+    monkeypatch.setenv("TESTBED_PATH", str(not_dir))
+    with pytest.raises(ToolError, match="TESTBED_PATH"):
+        read_file("anything.py")
+
+
+def test_get_patch_includes_deleted_tracked_file(git_testbed: Path) -> None:
+    assert run_command("git rm -q README.md", ".").startswith("Exit code: 0")
+    patch = get_patch()
+    assert "deleted file mode" in patch
+    assert "b/README.md" in patch
+
+
+def test_main_dispatches_http_argument(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str | None] = []
+
+    class FakeServer:
+        def run(self, transport: str | None = None) -> None:
+            calls.append(transport)
+
+    monkeypatch.setattr(sweb, "mcp", FakeServer())
+    monkeypatch.setattr(sys, "argv", ["mcp_tools_swebench.py", "http"])
+    sweb.main()
+    monkeypatch.setattr(sys, "argv", ["mcp_tools_swebench.py"])
+    sweb.main()
+    # stdio is FastMCP's default: main passes no explicit transport.
+    assert calls == ["streamable-http", None]
+
+
+def test_get_patch_skips_untracked_non_utf8_name(
+    git_testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (git_testbed / "good.py").write_text("g = 1\n", encoding="utf-8")
+    original_run = sweb.LocalBackend.run
+
+    def run_with_undecodable_name(
+        self: sweb.LocalBackend,
+        argv: list[str],
+        workdir: str,
+        stdin: str | None,
+        timeout: float,
+        *,
+        strict: bool = False,
+    ) -> sweb.CommandResult:
+        result = original_run(
+            self, argv, workdir, stdin, timeout, strict=strict
+        )
+        if argv[:2] == ["git", "ls-files"]:
+            # Simulate a name the host could not decode (Linux ext4
+            # allows raw bytes; this host's APFS rejects them).
+            injected = result.stdout.replace(
+                "\x00", "\x00bad\ufffdname.txt\x00", 1
+            )
+            return sweb.CommandResult(
+                result.exit_code,
+                injected,
+                result.stderr,
+                result.dropped_bytes,
+            )
+        return result
+
+    monkeypatch.setattr(sweb.LocalBackend, "run", run_with_undecodable_name)
+    patch = get_patch()  # must not fail on the undecodable NAME
+    assert "+g = 1" in patch
+    assert "bad" not in patch
+
+
+def test_run_command_marker_survives_char_cap(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sweb, "STREAM_CAP_BYTES", 10)
+    monkeypatch.setattr(sweb, "OUTPUT_CAP", 25)
+    out = run_command("printf 'xxxxxxxxxxxxxxxxxxxx'", ".")
+    assert out.splitlines()[-1] == "[10 bytes of output were not captured]"
+
+
+def test_run_command_crlf_sections_have_no_trailing_cr(testbed: Path) -> None:
+    out = run_command("printf 'a\\r\\n'; printf 'e\\r\\n' >&2", ".")
+    # The section CLOSER strips CR and LF: no bare \r sits before
+    # STDERR: or at the very end of the report.
+    assert "\r\n\nSTDERR:" not in out
+    assert not out.endswith("\r")
+
+
+def test_edit_single_line_old_str_multiline_new_crlf(testbed: Path) -> None:
+    target = testbed / "win3.py"
+    target.write_bytes(b"a = 1\r\nb = 2\r\n")
+    out = edit_file("win3.py", "b = 2", "b = 9\nc = 8")
+    assert out.splitlines()[0] == "Replaced 1 occurrence(s)"
+    # A consistently-CRLF file converts BARE line feeds in new_str
+    # even on the direct (non-retry) path.
+    assert target.read_bytes() == b"a = 1\r\nb = 9\r\nc = 8\r\n"
+
+
+def test_edit_crlf_new_str_never_double_converted(testbed: Path) -> None:
+    target = testbed / "win4.py"
+    target.write_bytes(b"a = 1\r\nb = 2\r\nc = 3\r\n")
+    # The LF old_str forces the retry path; the new_str ALREADY has
+    # CRLF: converting its bare line feeds must leave it untouched.
+    out = edit_file("win4.py", "b = 2\nc = 3", "b = 9\r\nc = 8")
+    assert out.splitlines()[0] == "Replaced 1 occurrence(s)"
+    body = target.read_bytes()
+    assert b"\r\r" not in body  # no CR CR LF anywhere
+    assert body == b"a = 1\r\nb = 9\r\nc = 8\r\n"

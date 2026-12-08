@@ -90,8 +90,7 @@ Option (b) (PROJECT_PLAN §2 ADR row 0009: tools run locally on
   the backend's traversal order.
 - The backend exposes `base_commit()`: lazily captured once per
   resolved root per process, via git run through the backend itself;
-  None when there is no HEAD or the capture fails. (Reserved for the
-  patch round; get_patch does not use it yet.)
+  None when there is no HEAD or the capture fails.
 
 ## Amendment (2026-12-08, T10 review round 2 — capture and edge cases)
 
@@ -136,6 +135,28 @@ Option (b) (PROJECT_PLAN §2 ADR row 0009: tools run locally on
   diff, and the intent-to-add step leaves entries in the index (a
   later call is unaffected; truly concurrent calls can collide on
   the index lock).
+
+## Amendment (2026-12-08, T10 review round 4 — patch and capture edges)
+
+- Base-capture outcomes are classified: a commit and a confirmed
+  unborn HEAD (git ran inside the repository but HEAD does not
+  resolve) are cached permanently per root; an unknown failure (git
+  missing, not a repository, timeout) is never cached and retried on
+  a later construction. A repository that gains its first commit
+  therefore never promotes the agent's own commit to the base.
+- With no base commit, get_patch diffs against git's EMPTY TREE
+  (obtained via `git hash-object -t tree --stdin` through the
+  backend, so any hash algorithm works) instead of the index, so
+  files staged before the first commit still appear.
+- Strict decoding applies to the diff command only; the untracked
+  listing decodes leniently and names containing the replacement
+  character are skipped (such a name cannot exist in a UTF-8 patch,
+  and an incidental artifact must not block the patch). The _git
+  helper also raises when the capture dropped bytes, so a patch size
+  can never be silently truncated.
+- Threading, measured on the installed SDK: a synchronous tool call
+  occupies the server's event loop — a concurrent streamable-HTTP
+  session does not get served until it returns.
 
 ## Consequences
 

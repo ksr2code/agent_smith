@@ -107,6 +107,7 @@ class CommandTimeout(Exception):
 
 
 _BASE_COMMITS: dict[str, str | None] = {}
+_BASE_CAPTURED_ROOTS: set[str] = set()
 _BASE_COMMIT_LOCK = threading.Lock()
 
 
@@ -116,7 +117,10 @@ class Backend(Protocol):
     All path arguments are DISPLAY PATHS: absolute forward-slash
     strings under the testbed root, exactly as tool outputs print
     them. The Docker backend (T23) must reproduce this contract
-    exactly so tool outputs stay byte-identical across modes:
+    exactly so tool outputs stay byte-identical across modes. Two
+    invariants the callers rely on: the base-commit capture is per
+    process per root, and the server is started ONCE PER TASK — T23
+    and T24 must keep one server process per task:
 
     - confine(raw) -> display path: normalize then confine under the
       root; symlink and dot-dot escapes raise ToolError. Local mode
@@ -144,7 +148,9 @@ class Backend(Protocol):
       testbed root, anything else is a display path; stdin is UTF-8
       text written and closed before waiting (None = closed at once);
       the child environment is filtered (no *API_KEY* variables); the
-      child runs in its own process group. Capture is bounded: two
+      child runs in its own process group. stdin must stay small
+      (pipe-buffer sized) and is written and closed before waiting —
+      no tool passes stdin today. Capture is bounded: two
       daemon reader threads drain the pipes to EOF, keeping at most
       STREAM_CAP_BYTES per stream and counting the rest in
       dropped_bytes; the timeout kills the whole tree and bounds the
@@ -156,13 +162,15 @@ class Backend(Protocol):
       failures are ToolError.
     - run_shell(command, workdir, timeout, *, strict=False) -> same
       shape, decode policy, bounded capture, and timeout semantics:
-      the only shell case (sh -c style), for run_tests and
-      run_command.
+      the only shell case (sh -c style), for run_command (run_tests
+      runs bash with argv through run).
     - base_commit() -> str | None: the commit HEAD pointed to when
       this backend's root was FIRST constructed in this process (the
       local backend captures eagerly at construction, once per
-      resolved root, with this accessor as the lazy fallback), or
-      None when there is no HEAD or the capture fails. Never raises.
+      resolved root, with this accessor as the lazy fallback). A
+      confirmed unborn HEAD caches as None permanently for the root;
+      an unknown failure is not cached and retried later. None when
+      there is no commit. Never raises.
     """
 
     def base_commit(self) -> str | None: ...
@@ -214,6 +222,7 @@ class LocalBackend:
 
     def __init__(self, root: Path) -> None:
         self.root = root
+        self._head_was_unborn = False
         # Eager base capture: the FIRST construction for a root fixes
         # the starting commit (before the agent can commit anything),
         # so get_patch stays complete. A failing capture yields None
@@ -298,26 +307,37 @@ class LocalBackend:
     def base_commit(self) -> str | None:
         key = self.root.as_posix()
         with _BASE_COMMIT_LOCK:
-            if key in _BASE_COMMITS:
+            if key in _BASE_CAPTURED_ROOTS:
                 return _BASE_COMMITS[key]
         commit = self._capture_head_commit()
         with _BASE_COMMIT_LOCK:
-            _BASE_COMMITS[key] = commit
+            # Only a COMMIT or a confirmed UNBORN HEAD is cached
+            # permanently per root; an unknown failure (git missing,
+            # not a repository, timeout) is retried on the next
+            # construction for that root.
+            if commit is not None or self._head_was_unborn:
+                _BASE_COMMITS[key] = commit
+                _BASE_CAPTURED_ROOTS.add(key)
         return commit
 
     def _capture_head_commit(self) -> str | None:
+        self._head_was_unborn = False
         try:
             result = self.run(
-                ["git", "rev-parse", "--verify", "HEAD"],
+                ["git", "rev-parse", "--verify", "--quiet", "HEAD"],
                 ".",
                 None,
                 COMMAND_TIMEOUT_S,
             )
         except (ToolError, CommandTimeout):
             return None
-        if result.exit_code != 0:
-            return None
-        return result.stdout.strip() or None
+        if result.exit_code == 0:
+            return result.stdout.strip() or None
+        if result.exit_code == 1 and not result.stderr.strip():
+            # git ran INSIDE a repository and HEAD does not resolve:
+            # an unborn HEAD, permanent for this root.
+            self._head_was_unborn = True
+        return None
 
     def run(
         self,
@@ -414,6 +434,13 @@ class LocalBackend:
             remaining = drain_deadline - time.monotonic()
             if remaining > 0:
                 reader.join(remaining)
+        if timed_out:
+            # Reap the killed child so it never lingers as a zombie;
+            # ignore this short wait's own expiry.
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
         raw_out = b"".join(out_buf)
         raw_err = b"".join(err_buf)
         if strict:
@@ -816,6 +843,8 @@ def find_references(name: str, filepath: str, line: int) -> str:
     """
     if not name:
         raise ToolError("name must not be empty")
+    if line < 1:
+        raise ToolError("line must be 1 or greater")
     backend = get_backend()
     def_display = backend.confine(filepath)
     regex = re.compile(rf"\b{re.escape(name)}\b")
@@ -863,15 +892,15 @@ def run_tests() -> str:
         result = backend.run(["bash", raw], ".", None, TEST_TIMEOUT_S)
     except CommandTimeout as exc:
         head = f"Timed out after {TEST_TIMEOUT_S:g} s"
-        return _cap_output(
-            f"{head}\n\n{_tail(exc.stdout + exc.stderr)}"
-            + _dropped_marker(exc.dropped_bytes)
-        )
+        body = _cap_output(f"{head}\n\n{_tail(exc.stdout + exc.stderr)}")
+        return body + _dropped_marker(exc.dropped_bytes)
     report = (
         f"Exit code: {result.exit_code}\n\n"
         f"{_tail(result.stdout + result.stderr)}"
     )
-    return _cap_output(report + _dropped_marker(result.dropped_bytes))
+    # The marker goes AFTER the character cap so it can never be
+    # swallowed by it.
+    return _cap_output(report) + _dropped_marker(result.dropped_bytes)
 
 
 @mcp.tool()
@@ -892,23 +921,26 @@ def run_command(command: str, workdir: str = ".") -> str:
         raise ToolError(f"not a directory: {dir_display}")
 
     def _sections(out: str, err: str) -> str:
-        return (
-            f"STDOUT:\n{out.rstrip(chr(10))}\n\nSTDERR:\n{err.rstrip(chr(10))}"
-        )
+        # The section CLOSER strips trailing line terminators (CR and
+        # LF): CRLF output never leaves a bare \r before STDERR: or
+        # at the end of the report.
+        stripped_out = out.rstrip("\r\n")
+        stripped_err = err.rstrip("\r\n")
+        return f"STDOUT:\n{stripped_out}\n\nSTDERR:\n{stripped_err}"
 
     try:
         result = backend.run_shell(command, dir_display, COMMAND_TIMEOUT_S)
     except CommandTimeout as exc:
         head = f"Timed out after {COMMAND_TIMEOUT_S:g} s"
-        return _cap_output(
-            f"{head}\n\n{_sections(exc.stdout, exc.stderr)}"
-            + _dropped_marker(exc.dropped_bytes)
-        )
-    return _cap_output(
+        body = _cap_output(f"{head}\n\n{_sections(exc.stdout, exc.stderr)}")
+        return body + _dropped_marker(exc.dropped_bytes)
+    body = _cap_output(
         f"Exit code: {result.exit_code}\n\n"
         f"{_sections(result.stdout, result.stderr)}"
-        + _dropped_marker(result.dropped_bytes)
     )
+    # The marker goes AFTER the character cap so it can never be
+    # swallowed by it.
+    return body + _dropped_marker(result.dropped_bytes)
 
 
 @mcp.tool()
@@ -937,21 +969,27 @@ def get_patch() -> str:
     backend = get_backend()
     base = backend.base_commit()
 
-    def _git(argv: list[str]) -> str:
+    def _git(argv: list[str], *, strict: bool = False) -> str:
         try:
             result = backend.run(
-                argv, ".", None, COMMAND_TIMEOUT_S, strict=True
+                argv, ".", None, COMMAND_TIMEOUT_S, strict=strict
             )
         except CommandTimeout as exc:
             raise ToolError(
                 f"git timed out after {COMMAND_TIMEOUT_S:g} s"
             ) from exc
+        if result.dropped_bytes > 0:
+            raise ToolError("git output exceeded the capture limit")
         if result.exit_code != 0:
             raise ToolError(f"git failed: {_tail(result.stderr)}")
         return result.stdout
 
     listed = _git(["git", "ls-files", "--others", "--exclude-standard", "-z"])
-    kept = [p for p in listed.split("\x00") if p and not _file_ignored(p)]
+    kept = [
+        p
+        for p in listed.split("\x00")
+        if p and "\ufffd" not in p and not _file_ignored(p)
+    ]
     for start in range(0, len(kept), PATCH_ADD_CHUNK):
         chunk = kept[start : start + PATCH_ADD_CHUNK]
         # --literal-pathspecs (global option, before the subcommand):
@@ -971,9 +1009,17 @@ def get_patch() -> str:
         "--no-ext-diff",
         "--no-textconv",
     ]
-    if base is not None:
+    if base is None:
+        # No commits yet: diff against the EMPTY TREE (hash-object
+        # works for any hash algorithm), so even STAGED files appear.
+        empty_tree = _git(
+            ["git", "hash-object", "-t", "tree", "--stdin"], strict=False
+        ).strip()
+        if empty_tree:
+            diff_argv.append(empty_tree)
+    else:
         diff_argv.append(base)
-    diff = _git(diff_argv)
+    diff = _git(diff_argv, strict=True)
     if not diff:
         return "No changes detected"
     if len(diff) > PATCH_CAP:
@@ -1004,15 +1050,20 @@ def edit_file(filepath: str, old_str: str, new_str: str) -> str:
     display = backend.confine(filepath)
     pre_text = backend.read_text(display)
     count = pre_text.count(old_str)
-    if count == 0 and "\r\n" in pre_text and "\r" not in old_str:
-        # old_str read from read_file output is LF-normalized; retry
-        # against a CRLF file with CRLF forms so the edit can match
-        # and the written lines keep the file's line endings.
-        crlf_old = old_str.replace("\n", "\r\n")
-        crlf_new = new_str.replace("\n", "\r\n")
-        crlf_count = pre_text.count(crlf_old)
-        if crlf_count:
-            count, old_str, new_str = crlf_count, crlf_old, crlf_new
+    # A consistently-CRLF file (every line feed preceded by a carriage
+    # return) converts BARE line feeds in old_str/new_str — always,
+    # not only when matching fails — so even a single-line old_str
+    # with a multi-line new_str keeps CRLF endings. The lookbehind
+    # never touches a line feed that already has a carriage return,
+    # so text already containing CRLF is never double-converted.
+    consistently_crlf = "\n" in pre_text and pre_text.count(
+        "\n"
+    ) == pre_text.count("\r\n")
+    if consistently_crlf and "\n" in old_str + new_str:
+        bare_lf = re.compile(r"(?<!\r)\n")
+        old_str = bare_lf.sub("\r\n", old_str)
+        new_str = bare_lf.sub("\r\n", new_str)
+        count = pre_text.count(old_str)
     if count == 0:
         raise ToolError(f"old_str not found: {old_str[:200]!r}")
     new_text = pre_text.replace(old_str, new_str)
