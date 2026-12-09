@@ -650,6 +650,27 @@ def test_search_code_cap_marker(
     assert out.splitlines()[-1].startswith("[truncated ")
 
 
+def test_search_code_hit_cap(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: an unbounded search result.
+    monkeypatch.setattr(sweb, "OUTPUT_CAP", 1_000_000)
+    (testbed / "many.py").write_text(
+        "hit_token\n" * sweb.SEARCH_HIT_CAP, encoding="utf-8"
+    )
+    out = search_code("hit_token")
+    assert len(out.splitlines()) == sweb.SEARCH_HIT_CAP
+    assert "[capped at" not in out
+    (testbed / "many.py").write_text(
+        "hit_token\n" * (sweb.SEARCH_HIT_CAP + 1), encoding="utf-8"
+    )
+    out = search_code("hit_token")
+    lines = out.splitlines()
+    assert len(lines) == sweb.SEARCH_HIT_CAP + 1
+    assert lines[-1] == f"[capped at {sweb.SEARCH_HIT_CAP} hits]"
+    assert lines[0].endswith(":1 hit_token")
+
+
 def test_search_definitions_finds_nested_class_async(testbed: Path) -> None:
     # Catches: a definition search missing nested defs, classes, or async defs.
     (testbed / "code.py").write_text(
@@ -685,7 +706,7 @@ def test_search_definitions_finds_nested_class_async(testbed: Path) -> None:
     )
     assert (
         search_function_or_class_definition_in_code("no_such_name")
-        == "No matches found"
+        == "(no definition found for 'no_such_name')"
     )
 
 
@@ -698,8 +719,29 @@ def test_search_definitions_empty_name_and_unparseable(
     (testbed / "broken.py").write_text("def def def(:\n", encoding="utf-8")
     assert (
         search_function_or_class_definition_in_code("def")
-        == "No matches found"
+        == "(no definition found for 'def')"
     )
+
+
+def test_search_definitions_hit_cap(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: an unbounded definition search.
+    monkeypatch.setattr(sweb, "OUTPUT_CAP", 1_000_000)
+    (testbed / "manydefs.py").write_text(
+        "def dup():\n    pass\n" * sweb.SEARCH_HIT_CAP, encoding="utf-8"
+    )
+    out = search_function_or_class_definition_in_code("dup")
+    assert len(out.splitlines()) == sweb.SEARCH_HIT_CAP
+    assert "[capped at" not in out
+    (testbed / "manydefs.py").write_text(
+        "def dup():\n    pass\n" * (sweb.SEARCH_HIT_CAP + 1),
+        encoding="utf-8",
+    )
+    out = search_function_or_class_definition_in_code("dup")
+    lines = out.splitlines()
+    assert len(lines) == sweb.SEARCH_HIT_CAP + 1
+    assert lines[-1] == f"[capped at {sweb.SEARCH_HIT_CAP} hits]"
 
 
 def test_find_references_excludes_def_site(testbed: Path) -> None:
@@ -728,6 +770,27 @@ def test_find_references_word_boundaries(testbed: Path) -> None:
     display = (testbed / "w.py").as_posix()
     # Line 1 is the excluded def site; "fetcher" is not a \bfetch\b match.
     assert out == f"{display}:2 fetch()"
+
+
+def test_find_references_hit_cap(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: an unbounded reference search.
+    monkeypatch.setattr(sweb, "OUTPUT_CAP", 1_000_000)
+    (testbed / "defs.py").write_text("tref = 1\n", encoding="utf-8")
+    (testbed / "refs.py").write_text(
+        "tref = 1\n" * sweb.SEARCH_HIT_CAP, encoding="utf-8"
+    )
+    out = find_references("tref", "defs.py", 1)
+    assert len(out.splitlines()) == sweb.SEARCH_HIT_CAP
+    assert "[capped at" not in out
+    (testbed / "refs.py").write_text(
+        "tref = 1\n" * (sweb.SEARCH_HIT_CAP + 1), encoding="utf-8"
+    )
+    out = find_references("tref", "defs.py", 1)
+    lines = out.splitlines()
+    assert len(lines) == sweb.SEARCH_HIT_CAP + 1
+    assert lines[-1] == f"[capped at {sweb.SEARCH_HIT_CAP} hits]"
 
 
 def test_find_references_empty_name_and_escape(testbed: Path) -> None:
@@ -1524,12 +1587,12 @@ def test_search_tools_skip_named_pipe(testbed: Path) -> None:
         lambda: search_function_or_class_definition_in_code("marker_token")
     )
     assert not thread.is_alive(), "definition search hung on a named pipe"
-    assert outcome[0][1] == "No matches found"
+    assert outcome[0][1] == "(no definition found for 'marker_token')"
     thread, outcome = _run_with_deadline(
         lambda: find_references("marker_token", "real.py", 1)
     )
     assert not thread.is_alive(), "find_references hung on a named pipe"
-    assert outcome[0][1] == "No matches found"
+    assert outcome[0][1] == "(no references found for 'marker_token')"
 
 
 def test_get_patch_nested_repo_raises_and_leaves_outer_untouched(
@@ -1682,11 +1745,11 @@ def test_search_skips_symlinked_python_escaping_root(testbed: Path) -> None:
     assert search_code("zzz_marker_token") == "No matches found"
     assert (
         search_function_or_class_definition_in_code("zzz_marker_token")
-        == "No matches found"
+        == "(no definition found for 'zzz_marker_token')"
     )
     assert (
         find_references("zzz_marker_token", "pkg/core.py", 1)
-        == "No matches found"
+        == "(no references found for 'zzz_marker_token')"
     )
 
 
@@ -1804,7 +1867,10 @@ def test_search_tools_never_return_non_python(testbed: Path) -> None:
     )
     for line in search_code("return").splitlines():
         assert line.split(":")[0].endswith(".py")
-    assert find_references("zzz_marker", "notes.md", 2) == "No matches found"
+    assert (
+        find_references("zzz_marker", "notes.md", 2)
+        == "(no references found for 'zzz_marker')"
+    )
 
 
 def test_read_file_directory_raises(testbed: Path) -> None:

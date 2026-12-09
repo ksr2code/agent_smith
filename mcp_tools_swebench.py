@@ -75,6 +75,7 @@ COMMAND_TIMEOUT_S = 120.0
 TAIL_CHARS = 2000
 LIST_LIMIT = 500
 SEARCH_LINE_CAP = 2000
+SEARCH_HIT_CAP = 200
 PATCH_ADD_CHUNK = 100  # git add -N argv chunk size (very many paths)
 STREAM_CAP_BYTES = 4 * 1024 * 1024  # kept per stream; the rest is counted
 DRAIN_GRACE_S = 2.0  # post-kill deadline for reader threads
@@ -804,12 +805,10 @@ def _has_star_import(text: str) -> bool:
 def read_file(
     filepath: str, start_line: int = 1, end_line: int | None = None
 ) -> str:
-    """Read a testbed file, lines numbered cat -n style ("n: line").
+    """Read a testbed file as cat -n style numbered lines.
 
-    start_line and end_line are 1-based and inclusive; end_line None
-    means to the end. Missing or non-UTF-8 files are tool errors; so
-    is end_line smaller than start_line, and start_line beyond the
-    file's last line (the error names the line count).
+    Paths are relative to the testbed root; start_line and end_line
+    are 1-based and inclusive.
     """
     if start_line < 1:
         raise ToolError("start_line must be 1 or greater")
@@ -837,11 +836,9 @@ def read_file(
 
 @mcp.tool()
 def list_files(directory: str = ".", pattern: str = "*") -> str:
-    """List testbed files: root-relative paths, one per line, sorted.
+    """List files under a testbed directory, one path per line, sorted.
 
-    Anything under .git is filtered out; pattern is an fnmatch against
-    the root-relative path; at most LIST_LIMIT entries are shown, with
-    a [truncated N files] marker when more exist.
+    Paths are root-relative; pattern is an fnmatch against them.
     """
     backend = get_backend()
     dir_display = backend.confine(directory)
@@ -900,21 +897,31 @@ def _line_at(text: str, lineno: int) -> str:
     return ""
 
 
+def _search_output(
+    matches: list[tuple[str, int, str]], skipped: int = 0
+) -> str:
+    """Join search hits; the hit-cap note, when present, is last."""
+    capped = len(matches) > SEARCH_HIT_CAP
+    out = "\n".join(
+        f"{d}:{n} {line}" for d, n, line in matches[:SEARCH_HIT_CAP]
+    )
+    if skipped:
+        out += (
+            f"\n[{skipped} lines longer than {SEARCH_LINE_CAP} "
+            "characters were not searched]"
+        )
+    out = _cap_output(out)
+    if capped:
+        out += f"\n[capped at {SEARCH_HIT_CAP} hits]"
+    return out
+
+
 @mcp.tool()
 def search_code(pattern: str, file_pattern: str = "*") -> str:
-    """Search .py files for a regex; /abs/path.py:N <line> per match.
+    """Search .py files for a regular expression.
 
-    The pattern is a Python regular expression searched line by line
-    over every .py file in the testbed (skipping .git and build
-    artifacts); file_pattern is an fnmatch against the root-relative
-    path. Invalid patterns are tool errors; patterns with NESTED
-    variable repetition (a variable-count repeat inside another,
-    through groups, alternations and lookarounds) are rejected — the
-    backtracking engine has no timeout and one such pattern on a long
-    line can freeze the server. This is a cheap guard, not a complete
-    bound: a pattern without nested repetition but with overlapping
-    alternatives inside a repeat can still be slow. Lines longer than
-    SEARCH_LINE_CAP are skipped and noted at the end of the output.
+    file_pattern is an fnmatch against root-relative paths. Each match
+    is a line: /abs/path.py:<line> <content>.
     """
     try:
         parsed = _sre_parser.parse(pattern)
@@ -933,7 +940,7 @@ def search_code(pattern: str, file_pattern: str = "*") -> str:
     backend = get_backend()
     matches: list[tuple[str, int, str]] = []
     skipped = 0
-    for display, text in backend.iter_python_files():
+    for display, text in sorted(backend.iter_python_files()):
         if not fnmatch.fnmatch(backend.relative_of(display), file_pattern):
             continue
         for lineno, line in enumerate(_split_lines(text), start=1):
@@ -942,6 +949,8 @@ def search_code(pattern: str, file_pattern: str = "*") -> str:
                 continue
             if regex.search(line):
                 matches.append((display, lineno, line))
+                if len(matches) > SEARCH_HIT_CAP:
+                    return _search_output(matches, skipped)
     if not matches:
         out = "No matches found"
         if skipped:
@@ -950,60 +959,52 @@ def search_code(pattern: str, file_pattern: str = "*") -> str:
                 "characters were not searched]"
             )
         return out
-    # Enumeration order is backend-specific: sort by display path,
-    # then line, so output never depends on it.
-    matches.sort(key=lambda m: (m[0], m[1]))
-    out = "\n".join(f"{d}:{n} {line}" for d, n, line in matches)
-    if skipped:
-        out += (
-            f"\n[{skipped} lines longer than {SEARCH_LINE_CAP} "
-            "characters were not searched]"
-        )
-    return _cap_output(out)
+    return _search_output(matches, skipped)
 
 
 @mcp.tool()
 def search_function_or_class_definition_in_code(name: str) -> str:
-    """Find function/class definitions of a name; /abs/path.py:N form.
+    """Find where a function or class is defined in the .py files.
 
-    Parses every .py file in the testbed (files that fail to parse are
-    skipped) and reports every def or class line whose defined name
-    equals the argument — nested functions and methods included.
+    Methods and nested defs included. Each match is a line:
+    /abs/path.py:<line> <content>.
     """
     if not name:
         raise ToolError("name must not be empty")
     backend = get_backend()
     matches: list[tuple[str, int, str]] = []
-    for display, text in backend.iter_python_files():
+    for display, text in sorted(backend.iter_python_files()):
         try:
             tree = _parse(text)
         except (SyntaxError, ValueError):
             continue
-        for node in ast.walk(tree):
-            if (
-                isinstance(
-                    node,
-                    (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef),
-                )
-                and node.name == name
-            ):
+        defs = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(
+                node,
+                (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef),
+            )
+        ]
+        defs.sort(key=lambda node: node.lineno)
+        for node in defs:
+            if node.name == name:
                 matches.append(
                     (display, node.lineno, _line_at(text, node.lineno))
                 )
+                if len(matches) > SEARCH_HIT_CAP:
+                    return _search_output(matches)
     if not matches:
-        return "No matches found"
-    matches.sort(key=lambda m: (m[0], m[1]))
-    return _cap_output("\n".join(f"{d}:{n} {line}" for d, n, line in matches))
+        return f"(no definition found for {name!r})"
+    return _search_output(matches)
 
 
 @mcp.tool()
 def find_references(name: str, filepath: str, line: int) -> str:
-    """Find uses of a name; /abs/path.py:N <line> per reference.
+    """Find whole-word uses of a name in the .py files.
 
-    The name is searched as a whole word (regex word boundaries around
-    the escaped name) across every .py file in the testbed. Matches in
-    the given file at the given 1-based line (the definition site) are
-    excluded; escapes of the testbed root are tool errors.
+    Matches at the given definition site (filepath, 1-based line) are
+    excluded. Each match is a line: /abs/path.py:<line> <content>.
     """
     if not name:
         raise ToolError("name must not be empty")
@@ -1013,16 +1014,17 @@ def find_references(name: str, filepath: str, line: int) -> str:
     def_display = backend.confine(filepath)
     regex = re.compile(rf"\b{re.escape(name)}\b")
     matches: list[tuple[str, int, str]] = []
-    for cand_display, text in backend.iter_python_files():
+    for cand_display, text in sorted(backend.iter_python_files()):
         for lineno, line_text in enumerate(_split_lines(text), start=1):
             if cand_display == def_display and lineno == line:
                 continue
             if regex.search(line_text):
                 matches.append((cand_display, lineno, line_text))
+                if len(matches) > SEARCH_HIT_CAP:
+                    return _search_output(matches)
     if not matches:
-        return "No matches found"
-    matches.sort(key=lambda m: (m[0], m[1]))
-    return _cap_output("\n".join(f"{d}:{n} {line}" for d, n, line in matches))
+        return f"(no references found for {name!r})"
+    return _search_output(matches)
 
 
 def _tail(text: str) -> str:
@@ -1103,14 +1105,10 @@ def _cap_section(text: str, limit: int, *, keep_end: bool) -> str:
 
 @mcp.tool()
 def run_tests() -> str:
-    """Run the testbed's eval script; report exit code and output tail.
+    """Run the testbed's eval script (600 s limit) and return the exit
+    code plus the last 2000 characters of its output.
 
-    Runs "bash $EVAL_SCRIPT_PATH" in the testbed root (the path read
-    from the environment on every call), no shell, TEST_TIMEOUT_S
-    bound. Returns "Exit code: N", a blank line, then the last
-    TAIL_CHARS characters of stdout followed by stderr. A timeout is
-    a normal observation ("Timed out after N s" plus the partial
-    output), not a tool error.
+    A timeout is a normal result, not an error.
     """
     raw = os.environ.get("EVAL_SCRIPT_PATH")
     if not raw:
@@ -1141,17 +1139,10 @@ def run_tests() -> str:
 
 @mcp.tool()
 def run_command(command: str, workdir: str = ".") -> str:
-    """Run a shell command in the testbed; exit code, stdout, stderr.
+    """Run a shell command in the testbed (120 s limit).
 
-    workdir is confined to the testbed (relative to it). Returns
-    "Exit code: N", a blank line, then STDOUT: and STDERR: sections.
-    Each section is capped at half OUTPUT_CAP — stdout keeps its first
-    characters, stderr its LAST ones, each with its own truncation
-    marker — so a long stdout can never push the error section out;
-    the exit-code line and both labels always survive, and the
-    not-captured-bytes marker stays last. A timeout is a normal
-    observation ("Timed out after N s" plus the partial sections),
-    not a tool error.
+    Returns the exit code plus STDOUT and STDERR sections; workdir is
+    relative to the testbed root.
     """
     if not command:
         raise ToolError("command must not be empty")
@@ -1200,27 +1191,10 @@ def run_command(command: str, workdir: str = ".") -> str:
 
 @mcp.tool()
 def get_patch() -> str:
-    """Return the complete testbed diff; untracked files included.
+    """Return the complete testbed diff, untracked files included.
 
-    The patch is the working-tree state relative to the commit HEAD
-    pointed to when the backend was FIRST created for this root in
-    this process, so the agent's staged or committed work is part of
-    it. Runs git in the
-    testbed root with NO shell and strict UTF-8 decode: untracked
-    files are listed (-z, exclude-standard), PATCH_IGNORE entries
-    dropped, the rest intent-to-add (git add -N, --literal-pathspecs,
-    chunked), then a pinned diff command (-c core.fileMode=false, -c
-    diff.noprefix=false, -c diff.mnemonicPrefix=false, diff
-    --no-color --no-ext-diff --no-textconv) against the base commit —
-    or without it when the repository has no commits yet — returned
-    VERBATIM, never truncated (protocol §5: complete patch or
-    explicit error; over PATCH_CAP is a tool error naming the size
-    and the cap). A clean tree returns "No changes detected"; a git
-    failure, a hung git command, or a non-UTF-8 patch is a tool
-    error. Limits: binary files are not representable in the text
-    diff, and the intent-to-add step leaves entries in the index (a
-    later call is unaffected; truly concurrent calls can collide on
-    the index lock).
+    The patch is against the starting commit, returned verbatim; a
+    clean tree returns "No changes detected".
     """
     backend = get_backend()
     if not backend.is_repo_top_level():
@@ -1297,18 +1271,10 @@ def get_patch() -> str:
 
 @mcp.tool()
 def edit_file(filepath: str, old_str: str, new_str: str) -> str:
-    """Replace every occurrence of old_str in a testbed file.
+    """Replace every occurrence of old_str with new_str in a file.
 
-    The edit is written to disk BEFORE the checks, so the feedback
-    describes what the edit introduced: first a "Replaced N
-    occurrence(s)" line, then — for .py files only — "syntax OK" or a
-    "SYNTAX ERROR introduced: <message> (line L) — fix it" line, then
-    one "LINT VIOLATION: undefined name 'x' (line L)" line per NEWLY
-    undefined name (undefined in the edited text but not in the
-    pre-edit text; all violations when the pre-edit text does not
-    parse; the lint is skipped entirely when the file has a star
-    import). Zero matches, an empty old_str, and missing files are
-    tool errors. The report goes through the output cap.
+    Returns the replacement count, then syntax and lint feedback for
+    .py files.
     """
     if not old_str:
         raise ToolError("old_str must not be empty")
