@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling", "editables>=0.3"]
 build-backend = "hatchling.build"
 
 [project]
@@ -18,15 +18,27 @@ dependencies = [
 sandbox = "sandbox.cli:main"
 
 [tool.hatch.build.targets.wheel]
-# The four packages ship as packages; the root modules (models.py
-# T02 verbatim grader contract, solution_io.py T03,
-# mcp_tools_swebench.py T10 — ADR-0010) ship via force-include,
-# which hatchling honors. NOTE: a `py-modules` key (setuptools
-# spelling) is silently ignored by hatchling's BUILT wheel (the
-# editable install copied the files instead) — the wheel shipped
-# none of the modules until force-include.
-packages = ["sandbox", "agent", "llm", "mcp_client"]
-force-include = { "models.py" = "models.py", "solution_io.py" = "solution_io.py", "mcp_tools_swebench.py" = "mcp_tools_swebench.py" }
+# The four packages and the three root modules (models.py T02 verbatim
+# grader contract, solution_io.py T03, mcp_tools_swebench.py T10 —
+# ADR-0010) are selected with only-include, so the built wheel carries
+# all seven at their top-level locations. The EDITABLE install then
+# exposes them from the REPOSITORY FILES via the .pth path entries it
+# writes — no module is copied into site-packages, so an edit is
+# visible to the next test run with no re-sync. Two dead ends that
+# must not come back: a `py-modules` key (setuptools spelling) is
+# silently ignored by hatchling's built wheel, and `force-include`
+# files are COPIED into editable installs, where the stale copies
+# shadowed the repository (tests/test_root_modules_importable.py
+# fails loudly if that ever returns).
+only-include = [
+    "sandbox",
+    "agent",
+    "llm",
+    "mcp_client",
+    "models.py",
+    "solution_io.py",
+    "mcp_tools_swebench.py",
+]
 
 [tool.ruff]
 line-length = 79
