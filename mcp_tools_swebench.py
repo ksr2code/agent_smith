@@ -7,8 +7,9 @@ only strings and Backend operations — no Path, no resolve or is-dir
 checks, no subprocess — so any backend that satisfies the Protocol
 plugs in without touching tool logic (LocalBackend here; the Docker
 backend selected by AGENT_CONTAINER arrives with T23 and must
-reproduce the same operation contract, so outputs stay byte-identical
-across modes — ADR-0009).
+reproduce the same operation contract, so outputs keep the same
+shapes and formatting across modes; absolute path prefixes reflect
+each mode's root — ADR-0009).
 
 Every path argument is a DISPLAY PATH confined under TESTBED_PATH,
 which the backend factory reads from the environment on every call
@@ -49,10 +50,15 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Protocol, cast
+from typing import IO, Any, Protocol, cast
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+
+try:  # the regex parser the re package itself uses
+    import re._parser as _sre_parser  # type: ignore[import-not-found]
+except ImportError:  # Python 3.10 keeps the historical module name
+    import sre_parse as _sre_parser  # type: ignore[import-untyped,no-redef]
 
 OUTPUT_CAP = 10_000
 PATCH_CAP = 50_000
@@ -68,6 +74,7 @@ TEST_TIMEOUT_S = 600.0
 COMMAND_TIMEOUT_S = 120.0
 TAIL_CHARS = 2000
 LIST_LIMIT = 500
+SEARCH_LINE_CAP = 2000
 PATCH_ADD_CHUNK = 100  # git add -N argv chunk size (very many paths)
 STREAM_CAP_BYTES = 4 * 1024 * 1024  # kept per stream; the rest is counted
 DRAIN_GRACE_S = 2.0  # post-kill deadline for reader threads
@@ -125,7 +132,9 @@ class Backend(Protocol):
     All path arguments are DISPLAY PATHS: absolute forward-slash
     strings under the testbed root, exactly as tool outputs print
     them. The Docker backend (T23) must reproduce this contract
-    exactly so tool outputs stay byte-identical across modes. Two
+    exactly so tool outputs keep the same shapes and formatting
+    across modes; absolute path prefixes reflect each mode's root.
+    Two
     invariants the callers rely on: the base-commit capture is per
     process per root, and the server is started ONCE PER TASK — T23
     and T24 must keep one server process per task:
@@ -262,7 +271,11 @@ class LocalBackend:
         candidate = Path(raw)
         if not candidate.is_absolute():
             candidate = self.root / candidate
-        resolved = candidate.resolve()
+        try:
+            resolved = candidate.resolve()
+        except (OSError, ValueError) as exc:
+            # A NUL byte makes resolve raise ValueError, not OSError.
+            raise ToolError(f"invalid path: {raw!r}") from exc
         if resolved != self.root and self.root not in resolved.parents:
             raise ToolError(f"path escapes the testbed root: {raw}")
         return resolved.as_posix()
@@ -295,7 +308,8 @@ class LocalBackend:
     def read_text(self, display: str) -> str:
         try:
             st = os.stat(display)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
+            # ValueError: a NUL byte in the path is not an OSError.
             raise ToolError(f"cannot read {display}: {exc}") from exc
         if not stat_module.S_ISREG(st.st_mode):
             # Named pipes and other specials BLOCK on open until a
@@ -317,7 +331,8 @@ class LocalBackend:
             st = os.stat(display)
         except FileNotFoundError:
             st = None  # creating a new file is fine
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
+            # ValueError: a NUL byte in the path is not an OSError.
             raise ToolError(f"cannot write {display}: {exc}") from exc
         if st is not None and not stat_module.S_ISREG(st.st_mode):
             raise ToolError(f"not a regular file: {display}")
@@ -892,26 +907,59 @@ def search_code(pattern: str, file_pattern: str = "*") -> str:
     The pattern is a Python regular expression searched line by line
     over every .py file in the testbed (skipping .git and build
     artifacts); file_pattern is an fnmatch against the root-relative
-    path. Invalid patterns are tool errors.
+    path. Invalid patterns are tool errors; patterns with NESTED
+    variable repetition (a variable-count repeat inside another,
+    through groups, alternations and lookarounds) are rejected — the
+    backtracking engine has no timeout and one such pattern on a long
+    line can freeze the server. This is a cheap guard, not a complete
+    bound: a pattern without nested repetition but with overlapping
+    alternatives inside a repeat can still be slow. Lines longer than
+    SEARCH_LINE_CAP are skipped and noted at the end of the output.
     """
+    try:
+        parsed = _sre_parser.parse(pattern)
+    except re.error as exc:
+        raise ToolError(f"invalid pattern: {exc}") from exc
+    if _has_nested_repetition(parsed):
+        raise ToolError(
+            "the pattern has nested repetition (a variable-count "
+            "repeat inside another); the backtracking engine has no "
+            "timeout — use a simpler pattern"
+        )
     try:
         regex = re.compile(pattern)
     except re.error as exc:
         raise ToolError(f"invalid pattern: {exc}") from exc
     backend = get_backend()
     matches: list[tuple[str, int, str]] = []
+    skipped = 0
     for display, text in backend.iter_python_files():
         if not fnmatch.fnmatch(backend.relative_of(display), file_pattern):
             continue
         for lineno, line in enumerate(_split_lines(text), start=1):
+            if len(line) > SEARCH_LINE_CAP:
+                skipped += 1
+                continue
             if regex.search(line):
                 matches.append((display, lineno, line))
     if not matches:
-        return "No matches found"
+        out = "No matches found"
+        if skipped:
+            out += (
+                f"\n[{skipped} lines longer than {SEARCH_LINE_CAP} "
+                "characters were not searched]"
+            )
+        return out
     # Enumeration order is backend-specific: sort by display path,
     # then line, so output never depends on it.
     matches.sort(key=lambda m: (m[0], m[1]))
-    return _cap_output("\n".join(f"{d}:{n} {line}" for d, n, line in matches))
+    out = "\n".join(f"{d}:{n} {line}" for d, n, line in matches)
+    if skipped:
+        out += (
+            f"\n[{skipped} lines longer than {SEARCH_LINE_CAP} "
+            "characters were not searched]"
+        )
+    return _cap_output(out)
 
 
 @mcp.tool()
@@ -993,6 +1041,46 @@ _ABANDONED_MARKER = (
     "\n[output capture stopped early: a background process still "
     "holds the output pipe]"
 )
+
+
+_REPEAT_OPS = ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT")
+
+
+def _has_nested_repetition(parsed: Any) -> bool:
+    """True when a variable-count repeat nests another one.
+
+    A variable-count repeat (minimum different from maximum) that
+    contains — through groups, alternations, lookarounds and
+    non-capturing groups — another variable-count repeat can explode
+    the backtracking engine. Fixed-count repeats are transparent
+    containers: exactly-N does not count as a quantifier here.
+    """
+
+    def walk(sub: Any, inside_variable: bool) -> bool:
+        for op, av in sub:
+            name = getattr(op, "name", "")
+            if name in _REPEAT_OPS:
+                low, high, body = av
+                variable = low != high
+                if variable and inside_variable:
+                    return True
+                if walk(body, inside_variable or variable):
+                    return True
+            elif name in (
+                "SUBPATTERN",
+                "ATOMIC_GROUP",
+                "ASSERT",
+                "ASSERT_NOT",
+            ):
+                if walk(av[-1], inside_variable):
+                    return True
+            elif name == "BRANCH" and any(
+                walk(branch, inside_variable) for branch in av[1]
+            ):
+                return True
+        return False
+
+    return walk(parsed, False)
 
 
 def _cap_section(text: str, limit: int, *, keep_end: bool) -> str:

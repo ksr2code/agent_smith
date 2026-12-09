@@ -12,7 +12,9 @@ machine (the grader tests the tools standalone, before and without
 our Docker setup) and, later, a container (T23, Docker mode behind
 `AGENT_CONTAINER`). The tool outputs must not depend on which
 environment runs them, because the agent's prompts, the feedback
-loop, and our own tests pin the exact output formats. The patch the
+loop, and our own tests pin the exact output formats — the same
+shapes and formatting in every mode; absolute path prefixes reflect
+each mode's root. The patch the
 tools produce is the submitted solution, and the agent runs under a
 tight token and time budget, so every tool output must be complete
 or honestly bounded, and every wait must terminate.
@@ -57,7 +59,16 @@ setup).
 - Pinned output formats: `read_file` numbers lines cat -n style
   (`<n>: <line>`); the three search tools print
   `/abs/path.py:<line> <content>` — one match per line, sorted by
-  display path and line, "No matches found" when empty. Line
+  display path and line, "No matches found" when empty. `search_code`
+  is bounded against regular-expression blowup: patterns with NESTED
+  variable repetition (a variable-count repeat inside another,
+  through groups, alternations and lookarounds) are rejected with a
+  tool error asking for a simpler pattern, and lines longer than
+  `SEARCH_LINE_CAP` are skipped, noted at the end of the output.
+  This is a cheap guard, NOT a complete bound: a pattern without
+  nested repetition but with overlapping alternatives inside a
+  repeat can still be slow. `find_references` needs no such guard —
+  its pattern is an escaped name, so no quantifier exists. Line
   splitting splits on the newline character only (one trailing
   carriage return stripped per line), so line numbers match Python's
   own numbering, and parsing strips one leading byte-order mark —
@@ -80,9 +91,13 @@ setup).
   exit code plus the last `TAIL_CHARS` characters; `run_command`
   reports STDOUT/STDERR sections capped at half `OUTPUT_CAP` each
   (stdout keeps its head, stderr keeps its tail), and any
-  dropped-bytes marker is appended after the caps. Child
+  dropped-bytes marker is appended after the caps. `OUTPUT_CAP`
+  bounds the CONTENT of an observation; labels and markers are added
+  on top, so `run_command`'s report can slightly exceed it. Child
   environments never receive variables whose name contains
-  `API_KEY` (case-insensitive).
+  `API_KEY` (case-insensitive). A path containing a NUL byte — which
+  makes `resolve()` and `stat()` raise ValueError, not OSError — is
+  a tool error wherever a path is resolved or stat'ed.
 - `edit_file` replaces every occurrence (empty `old_str` is a tool
   error), writes the edit to disk before the checks, and reports
   count, syntax, and NEWLY undefined names for `.py` files only
@@ -94,7 +109,9 @@ setup).
 - `list_files` shows root-relative paths, sorted, with `.git`
   filtered out as a path component (listing `.git` itself returns
   nothing); the tool layer applies the fnmatch pattern, the
-  `LIST_LIMIT` cut, and the truncation markers.
+  `LIST_LIMIT` cut, and the truncation markers. The list prunes ONLY
+  the `.git` directory, while the search scope also prunes the
+  `PATCH_IGNORE` directories, as the plan specifies.
 - `get_patch` requires the testbed to BE the top level of its
   repository: git searches upward, and a testbed that is a plain
   directory inside another repository must never act on the outer
@@ -123,8 +140,10 @@ setup).
 - Tool behavior is identical in local and Docker modes by
   construction: the backend interface is the only place that knows
   how files are read or processes are run, and T23 must reproduce
-  the same operation contract (same return shapes, byte-identical
-  outputs) rather than inventing new formats.
+  the same operation contract — same shapes and formatting; outputs
+  that carry a path cannot be byte-identical, because local mode
+  prints host-absolute paths and Docker mode prints
+  container-absolute ones — rather than inventing new formats.
 - The base-commit cache is per process per root, and the server is
   started ONCE PER TASK — T23 and T24 must keep one server process
   per task. A Docker backend's base-commit cache MUST be keyed by

@@ -2103,6 +2103,108 @@ def test_get_patch_git_config_independent(git_testbed: Path) -> None:
     assert "\x1b[" not in patch
 
 
+# --- search_code guard, bad paths, retry pin (final round) --------------
+
+
+def test_search_code_nested_repetition_raises(testbed: Path) -> None:
+    # Catches: search_code compiling agent patterns with nested
+    # variable repetition — such a pattern on a long line can run for
+    # hours and a tool call occupies the server until it returns.
+    (testbed / "code.py").write_text(
+        "def run():\n    return 1\n", encoding="utf-8"
+    )
+    for pattern in ("(a+)+", "(?:a+)+", "((a+)+)+"):
+        with pytest.raises(ToolError, match="nested repetition"):
+            search_code(pattern)
+
+
+def test_search_code_accepts_useful_patterns(testbed: Path) -> None:
+    (testbed / "code.py").write_text(
+        "def run():\n    return 1\n", encoding="utf-8"
+    )
+    display = (testbed / "code.py").as_posix()
+    # Two quantifiers SIDE BY SIDE are fine ...
+    assert (
+        f"{display}:1 def run():"
+        in search_code(r"def \w+\(.*\):").splitlines()
+    )
+    # ... and a FIXED-count repeat may wrap a variable one.
+    assert search_code("(a+){3}") == "No matches found"
+
+
+def test_search_code_skips_long_lines_and_notes_it(testbed: Path) -> None:
+    # Catches: running the regex over unbounded line lengths.
+    (testbed / "long.py").write_text(
+        "x = '" + "z" * 3000 + "needle_token'\nneedle_token = 1\n",
+        encoding="utf-8",
+    )
+    out = search_code("needle_token")
+    lines = out.splitlines()
+    assert f"{(testbed / 'long.py').as_posix()}:2 needle_token = 1" in lines
+    assert "zzz" not in out
+    assert lines[-1] == (
+        "[1 lines longer than 2000 characters were not searched]"
+    )
+
+
+def test_nul_paths_raise_tool_errors(testbed: Path) -> None:
+    # Catches: a NUL byte in a path escaping as a raw ValueError from
+    # resolve()/stat() instead of the single tool-error shape.
+    with pytest.raises(ToolError):
+        read_file("bad\x00path.py")
+    with pytest.raises(ToolError):
+        edit_file("bad\x00path.py", "a", "b")
+    with pytest.raises(ToolError):
+        list_files(directory="bad\x00dir")
+    with pytest.raises(ToolError):
+        run_command("echo hi", "bad\x00workdir")
+
+
+def test_base_capture_retry_after_unknown_failure(git_testbed: Path) -> None:
+    # Catches: an unknown-failure capture being cached permanently, so
+    # the retry path would never run. The first capture returns the
+    # same None shape the unknown-outcome classification produces.
+    real_capture = sweb.LocalBackend._capture_head_commit
+    calls = {"n": 0}
+
+    def flaky_capture(self: sweb.LocalBackend) -> str | None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None  # an unknown failure: the root stays UNCACHED
+        return real_capture(self)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sweb.LocalBackend, "_capture_head_commit", flaky_capture)
+        # First construction: the EAGER capture hits the unknown
+        # failure and leaves the root uncached (unobservable directly
+        # — its effect shows in what the retry captures).
+        sweb.get_backend()
+    # The root stayed uncached: a later construction captures the HEAD
+    # of ITS moment (a commit made after the failure).
+    (git_testbed / "later.py").write_text("l = 1\n", encoding="utf-8")
+    proc = subprocess.run(
+        ["git", "add", "-A"], cwd=git_testbed, capture_output=True, check=False
+    )
+    assert proc.returncode == 0
+    proc = subprocess.run(
+        ["git", "commit", "-qm", "later"],
+        cwd=git_testbed,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=git_testbed,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    first = sweb.get_backend().base_commit()
+    assert first is not None
+    assert first == head
+
+
 def test_get_patch_missing_base_commit_is_tool_error(
     git_testbed: Path,
 ) -> None:
