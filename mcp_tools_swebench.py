@@ -708,15 +708,14 @@ def _search_output(
 ) -> str:
     """Join search hits; the hit-cap note, when present, is last."""
     capped = len(matches) > SEARCH_HIT_CAP
-    out = "\n".join(
-        f"{d}:{n} {line}" for d, n, line in matches[:SEARCH_HIT_CAP]
+    out = _cap_output(
+        "\n".join(f"{d}:{n} {line}" for d, n, line in matches[:SEARCH_HIT_CAP])
     )
     if skipped:
         out += (
             f"\n[{skipped} lines longer than {SEARCH_LINE_CAP} "
             "characters were not searched]"
         )
-    out = _cap_output(out)
     if capped:
         out += f"\n[capped at {SEARCH_HIT_CAP} hits]"
     return out

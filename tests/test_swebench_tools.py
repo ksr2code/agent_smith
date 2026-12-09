@@ -2060,6 +2060,23 @@ def test_search_code_skips_long_lines_and_notes_it(testbed: Path) -> None:
     )
 
 
+def test_search_code_skipped_note_survives_char_cap(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: the skipped-lines note swallowed by the character cap.
+    monkeypatch.setattr(sweb, "OUTPUT_CAP", 15)
+    (testbed / "long.py").write_text(
+        "x = '" + "z" * 3000 + "needle_token'\nneedle_token = 1\n",
+        encoding="utf-8",
+    )
+    out = search_code("needle_token")
+    lines = out.splitlines()
+    assert lines[-2].startswith("[truncated ")
+    assert lines[-1] == (
+        "[1 lines longer than 2000 characters were not searched]"
+    )
+
+
 def test_nul_paths_raise_tool_errors(testbed: Path) -> None:
     # Catches: a NUL byte escaping as a raw ValueError.
     with pytest.raises(ToolError):
