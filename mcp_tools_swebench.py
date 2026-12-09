@@ -1,38 +1,6 @@
-"""SWE-bench MCP tools (T10) — the FastMCP server "swebench-tools".
-
-The nine tools are thin: matching, formatting, and output caps live
-host-side in this module, while ALL file and process access goes
-through one typed I/O seam, the Backend Protocol. Tool bodies handle
-only strings and Backend operations — no Path, no resolve or is-dir
-checks, no subprocess — so any backend that satisfies the Protocol
-plugs in without touching tool logic (LocalBackend here; the Docker
-backend selected by AGENT_CONTAINER arrives with T23 and must
-reproduce the same operation contract, so outputs keep the same
-shapes and formatting across modes; absolute path prefixes reflect
-each mode's root — ADR-0009).
-
-Every path argument is a DISPLAY PATH confined under TESTBED_PATH,
-which the backend factory reads from the environment on every call
-(never cached, never hardcoded). In local mode confinement is
-resolve()-then-parents, so symlinks and dot-dot escapes are denied
-with a tool error. Tool errors raise ToolError (FastMCP marks the
-call isError). Child commands never receive environment variables
-whose name contains API_KEY; a child-command timeout is a
-CommandTimeout carrying the partial output, and the tool layer shapes
-the returned observation. The search tools sort their matches by
-display path and line, so output never depends on the backend's
-enumeration order.
-
-The tools: read_file (cat -n style), edit_file (replace + syntax and
-lint feedback), list_files, the search trio (search_code,
-search_function_or_class_definition_in_code, find_references —
-/abs/path.py:N <line> per match), run_tests (the eval script),
-get_patch (complete testbed diff), run_command.
-
-Transports: stdio is the default — running this module serves it;
-the single argument "http" serves streamable HTTP instead. Both
-transports expose the same tool surface, and the functions stay
-plainly importable for direct testing.
+"""SWE-bench MCP tools (T10): the FastMCP server "swebench-tools".
+Thin tools over the Backend Protocol I/O seam (ADR-0009); stdio by
+default, "http" serves streamable HTTP.
 """
 
 import ast
@@ -85,15 +53,7 @@ mcp = FastMCP("swebench-tools")
 
 @dataclass(frozen=True)
 class CommandResult:
-    """Captured child output (bounded, decode policy pinned).
-
-    stdout and stderr are the captured bytes decoded as UTF-8 with
-    errors replaced by the replacement character, NO newline
-    translation; dropped_bytes counts bytes read but not kept because
-    they exceeded STREAM_CAP_BYTES; abandoned is True when a reader
-    thread was still alive after the drain grace (bytes that arrived
-    after the grace are neither captured nor counted).
-    """
+    """Captured child output (bounded, UTF-8 errors-replaced decode)."""
 
     exit_code: int
     stdout: str
@@ -103,14 +63,7 @@ class CommandResult:
 
 
 class CommandTimeout(Exception):
-    """A child command exceeded its timeout — NOT a tool error.
-
-    Carries the captured stdout and stderr (same decode policy as
-    CommandResult), dropped_bytes, and the abandoned flag. Raised by
-    the backend; the TOOL layer decides the shape of the returned
-    observation (protocol §5: only service or configuration failures
-    are tool errors).
-    """
+    """A child command exceeded its timeout (not a tool error)."""
 
     def __init__(
         self, stdout: str, stderr: str, dropped_bytes: int, abandoned: bool
@@ -128,85 +81,25 @@ _BASE_COMMIT_LOCK = threading.Lock()
 
 
 class Backend(Protocol):
-    """The typed I/O seam every tool depends on.
+    """The typed I/O seam every tool depends on; full contract: ADR-0009.
 
     All path arguments are DISPLAY PATHS: absolute forward-slash
     strings under the testbed root, exactly as tool outputs print
-    them. The Docker backend (T23) must reproduce this contract
-    exactly so tool outputs keep the same shapes and formatting
-    across modes; absolute path prefixes reflect each mode's root.
-    Two
-    invariants the callers rely on: the base-commit capture is per
-    process per root, and the server is started ONCE PER TASK — T23
-    and T24 must keep one server process per task:
-
-    - confine(raw) -> display path: normalize then confine under the
-      root; symlink and dot-dot escapes raise ToolError. Local mode
-      resolves against the host root; Docker mode confines lexically
-      inside the container.
-    - is_dir(display) -> bool: existence is checked against the
-      backend's own filesystem (inside the container in Docker mode).
-    - is_repo_top_level() -> bool: whether the testbed IS the top
-      level of its repository (git's show-toplevel compared as
-      resolved paths). False also when the testbed is not a
-      repository or git is unavailable — nothing outside the testbed
-      may ever be written.
-    - read_text(display) -> str: UTF-8 text with line endings
-      preserved byte-for-byte; decode or read failures are ToolError.
-    - write_text(display, text) -> None: UTF-8, no newline
-      translation; OS failures are ToolError.
-    - list_files(directory) -> list[str]: every file under directory
-      as a root-relative path, sorted, with the .git directory
-      filtered out and nothing else — matching, ordering across
-      files, and capping happen in the tool layer.
-    - relative_of(display) -> str: the root-relative form of a
-      display path.
-    - iter_python_files() -> Iterator[tuple[str, str]]: pairs of
-      (display path, text) for every .py file under the root,
-      skipping the .git directory, PATCH_IGNORE entries, file
-      symlinks that resolve outside the root, NON-REGULAR files
-      (named pipes and devices block on open), and files that do not
-      decode as UTF-8. The enumeration ORDER is not part
-      of this contract — the tools sort their matches.
-    - run(argv, workdir, stdin, timeout, *, strict=False) ->
-      CommandResult: argv run with NO shell; workdir "." names the
-      testbed root, anything else is a display path; stdin is UTF-8
-      text written and closed before waiting (None = closed at once);
-      the child environment is filtered (no *API_KEY* variables); the
-      child runs in its own process group. stdin must stay small
-      (pipe-buffer sized) and is written and closed before waiting —
-      no tool passes stdin today. Capture is bounded: two
-      daemon reader threads drain the pipes to EOF (reading whatever
-      is available instead of blocking on a full chunk), keeping at
-      most STREAM_CAP_BYTES per stream and counting the rest in
-      dropped_bytes; the timeout kills the whole tree and bounds the
-      drain (DRAIN_GRACE_S; threads still alive are abandoned). A
-      descendant that outlives a NORMAL exit is neither reaped nor
-      killed (an agent may legitimately background a server): output
-      that arrived before the grace is captured, and anything after
-      it is neither captured nor counted — the results carry the
-      abandoned flag so the tool layer can say so, and such a call
-      costs the drain grace; the abandoned reader threads and their
-      two descriptors are reclaimed when the descendant exits.
-      stdout/stderr decode as UTF-8 with errors replaced and NO
-      newline translation; strict=True raises ToolError instead when
-      a stream is not valid UTF-8. A timeout raises CommandTimeout
-      carrying the same fields — never ToolError. OS-level spawn
-      failures are ToolError.
-    - run_shell(command, workdir, timeout, *, strict=False) -> same
-      shape, decode policy, bounded capture, and timeout semantics:
-      the only shell case (sh -c style), for run_command (run_tests
-      runs bash with argv through run).
-    - base_commit() -> str | None: the commit HEAD pointed to when
-      this backend's root was FIRST constructed in this process (the
-      local backend captures eagerly at construction, once per
-      resolved root, with this accessor as the lazy fallback). A
-      confirmed unborn HEAD caches as None permanently for the root;
-      an unknown failure is not cached and retried later. None when
-      there is no commit. Never raises. A DOCKER BACKEND MUST KEY ITS
-      BASE-COMMIT CACHE BY CONTAINER IDENTITY: the in-container root
-      is the same string across tasks, and a stale base yields a
-      wrong patch.
+    them; the Docker backend (T23) must reproduce this contract
+    exactly so outputs keep the same shapes across modes. Operations:
+    confine(raw) -> display path (symlink and dot-dot escapes raise
+    ToolError); is_dir/is_repo_top_level -> bool (False also when not
+    a repository or git is unavailable); read_text/write_text (UTF-8,
+    no newline translation, failures are ToolError); list_files ->
+    sorted root-relative paths with only .git filtered; relative_of
+    -> root-relative form; iter_python_files -> (display, text)
+    pairs in NO guaranteed order (the tools sort); run/run_shell ->
+    CommandResult (no shell, child environment without *API_KEY*
+    variables, bounded capture, UTF-8 errors-replaced decode,
+    strict=True a ToolError on invalid UTF-8). A timeout raises
+    CommandTimeout carrying the partial output, never ToolError.
+    base_commit -> str | None: the first-captured HEAD per root; a
+    Docker backend MUST key this cache by container identity.
     """
 
     def base_commit(self) -> str | None: ...
@@ -248,23 +141,12 @@ class Backend(Protocol):
 
 
 class LocalBackend:
-    """Local backend: direct host-filesystem and subprocess access.
-
-    The root is a resolved host Path fixed at construction (the
-    factory re-reads TESTBED_PATH per call, so nothing survives
-    across calls). Confinement is resolve()-then-parents; existence
-    checks and file I/O run against the host; base_commit captures
-    once per resolved root into a process-level map guarded by a
-    lock, implemented with git run through this backend (no shell).
-    """
+    """Local backend: direct host-filesystem and subprocess access."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
         self._head_was_unborn = False
-        # Eager base capture: the FIRST construction for a root fixes
-        # the starting commit (before the agent can commit anything),
-        # so get_patch stays complete. A failing capture yields None
-        # and never breaks a tool.
+        # Eager base capture pins the starting commit before any edit.
         self.base_commit()
 
     def confine(self, raw: str) -> str:
@@ -285,13 +167,7 @@ class LocalBackend:
         return Path(display).is_dir()
 
     def is_repo_top_level(self) -> bool:
-        """Whether the testbed IS the top level of its repository.
-
-        git searches upward for a repository: when the testbed is a
-        plain directory inside one, commands would act on the OUTER
-        repository's index and history. False also when the testbed
-        is not a repository or git is unavailable.
-        """
+        """False also when the testbed is not a repository."""
         try:
             result = self.run(
                 ["git", "rev-parse", "--show-toplevel"],
@@ -313,9 +189,7 @@ class LocalBackend:
             # ValueError: a NUL byte in the path is not an OSError.
             raise ToolError(f"cannot read {display}: {exc}") from exc
         if not stat_module.S_ISREG(st.st_mode):
-            # Named pipes and other specials BLOCK on open until a
-            # peer appears; a tool call occupies the event loop, so
-            # one such file would wedge the server.
+            # Specials block on open and would wedge the event loop.
             raise ToolError(f"not a regular file: {display}")
         try:
             with open(display, "r", encoding="utf-8", newline="") as fh:
@@ -351,8 +225,7 @@ class LocalBackend:
             dirnames[:] = sorted(d for d in dirnames if d != ".git")
             for name in sorted(filenames):
                 rel = (Path(dirpath) / name).relative_to(self.root).as_posix()
-                # .git is filtered as a COMPONENT, so listing the .git
-                # directory itself returns nothing too.
+                # .git is filtered as a COMPONENT, not a prefix.
                 if ".git" in Path(rel).parts:
                     continue
                 matches.append(rel)
@@ -365,9 +238,6 @@ class LocalBackend:
         return display
 
     def iter_python_files(self) -> Iterator[tuple[str, str]]:
-        # Enumeration order: sorted directory names depth-first, files
-        # sorted within each directory (os.walk top-down). NOT part of
-        # the contract — the tools sort their matches.
         for dirpath, dirnames, filenames in os.walk(
             self.root, followlinks=False
         ):
@@ -378,13 +248,11 @@ class LocalBackend:
                 if not name.endswith(".py"):
                     continue
                 full = Path(dirpath) / name
-                # A file symlink pointing outside the root takes the
-                # search scope with it: skip the escape.
+                # A file symlink escaping the root is out of scope.
                 resolved = full.resolve()
                 if resolved != self.root and self.root not in resolved.parents:
                     continue
-                # Non-regular files (named pipes, devices) BLOCK on
-                # open: they never enter the search scope.
+                # Non-regular files would block on open.
                 try:
                     st = full.stat()
                 except OSError:
@@ -394,9 +262,7 @@ class LocalBackend:
                 if _file_ignored(full.relative_to(self.root).as_posix()):
                     continue
                 try:
-                    # Same newline policy as direct reads (no
-                    # translation): line numbers must agree between
-                    # the search scope and read_file.
+                    # No newline translation: line numbers match read_file.
                     with open(full, "r", encoding="utf-8", newline="") as fh:
                         text = fh.read()
                 except (UnicodeDecodeError, OSError):
@@ -410,10 +276,8 @@ class LocalBackend:
                 return _BASE_COMMITS[key]
         commit = self._capture_head_commit()
         with _BASE_COMMIT_LOCK:
-            # Only a COMMIT or a confirmed UNBORN HEAD is cached
-            # permanently per root; an unknown failure (git missing,
-            # not a repository, timeout) is retried on the next
-            # construction for that root.
+            # Only a commit or a confirmed unborn HEAD is cached;
+            # unknown failures retry.
             if commit is not None or self._head_was_unborn:
                 _BASE_COMMITS[key] = commit
                 _BASE_CAPTURED_ROOTS.add(key)
@@ -422,9 +286,7 @@ class LocalBackend:
     def _capture_head_commit(self) -> str | None:
         self._head_was_unborn = False
         try:
-            # git searches upward: a testbed that is NOT a repository
-            # top level is an UNKNOWN outcome (never cached, never
-            # acted on), whatever the outer repository looks like.
+            # git searches upward: a non-top-level testbed is unknown.
             top = self.run(
                 ["git", "rev-parse", "--show-toplevel"],
                 ".",
@@ -446,8 +308,7 @@ class LocalBackend:
         if result.exit_code == 0:
             return result.stdout.strip() or None
         if result.exit_code == 1 and not result.stderr.strip():
-            # git ran INSIDE a repository and HEAD does not resolve:
-            # an unborn HEAD, permanent for this root.
+            # git ran inside a repository: an unborn HEAD, permanent.
             self._head_was_unborn = True
         return None
 
@@ -521,9 +382,7 @@ class LocalBackend:
         ]
         for reader in readers:
             reader.start()
-        # Write stdin from a daemon helper thread: the write can block
-        # forever against a child that never reads, and it must NOT
-        # delay the timed wait below.
+        # The stdin write can block forever; keep it off the timed wait.
         if stdin is not None and proc.stdin is not None:
             payload = stdin.encode("utf-8")
 
@@ -547,18 +406,14 @@ class LocalBackend:
         except subprocess.TimeoutExpired:
             timed_out = True
             _kill_tree(proc)
-        # Bounded drain under ONE deadline: normally EOF arrives at
-        # once; a stray descendant holding the pipes can only stall
-        # the whole drain DRAIN_GRACE_S (threads are daemons — they
-        # are abandoned, their captured bytes kept).
+        # Bounded drain: a stray descendant costs at most DRAIN_GRACE_S.
         drain_deadline = time.monotonic() + DRAIN_GRACE_S
         for reader in readers:
             remaining = drain_deadline - time.monotonic()
             if remaining > 0:
                 reader.join(remaining)
         if timed_out:
-            # Reap the killed child so it never lingers as a zombie;
-            # ignore this short wait's own expiry.
+            # Reap the killed child; ignore this wait's own expiry.
             try:
                 proc.wait(timeout=0.5)
             except subprocess.TimeoutExpired:
@@ -570,8 +425,7 @@ class LocalBackend:
         stdout = raw_out.decode("utf-8", errors="replace")
         stderr = raw_err.decode("utf-8", errors="replace")
         if timed_out:
-            # A timeout is the operationally important outcome: it wins
-            # over the strict encoding check.
+            # A timeout wins over the strict encoding check.
             raise CommandTimeout(stdout, stderr, dropped_total, abandoned)
         if strict:
             for label, raw in (("stdout", raw_out), ("stderr", raw_err)):
@@ -593,31 +447,18 @@ class LocalBackend:
 def _drain_stream(
     pipe: IO[bytes], sink: list[bytes], dropped: list[int]
 ) -> None:
-    """Drain a pipe to EOF so the child never blocks on a full pipe.
-
-    Keeps at most STREAM_CAP_BYTES in sink; counts every byte beyond
-    the cap in dropped[0]. Runs as a daemon thread: after a kill the
-    main thread joins it with a deadline and abandons it if a stray
-    descendant keeps the pipe open.
-    """
+    """Drain a pipe to EOF, keeping at most STREAM_CAP_BYTES."""
     reader = cast(io.BufferedReader, pipe)  # Popen PIPE is buffered
     kept = 0
     while True:
-        # read1 returns whatever is AVAILABLE now (one raw-stream call)
-        # instead of blocking for a full 64 KiB: a descendant holding
-        # the pipe open must never trap already-arrived bytes inside
-        # this call — the main thread abandons the reader after the
-        # grace and would otherwise report an EMPTY capture.
+        # read1 takes what is available; never blocks on a full chunk.
         chunk = reader.read1(65536)
         if not chunk:
             return
         if kept < STREAM_CAP_BYTES:
             keep = chunk[: STREAM_CAP_BYTES - kept]
             sink.append(keep)
-            # Account by bytes ACTUALLY kept: crediting the whole room
-            # here once jumped the counter to the cap, so every later
-            # chunk fell through to the else branch (only the first
-            # chunk survived) and the dropped count went negative.
+            # Credit only bytes actually kept.
             kept += len(keep)
             dropped[0] += len(chunk) - len(keep)
         else:
@@ -625,12 +466,7 @@ def _drain_stream(
 
 
 def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
-    """Kill the child and its process group (descendants included).
-
-    The child was started with start_new_session=True, so its pid is
-    the group id; a plain proc.kill() would orphan grandchildren that
-    inherit the pipes and stall the drain until they exit on their own.
-    """
+    """Kill the child's process group (descendants included)."""
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
@@ -638,14 +474,7 @@ def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
 
 
 def get_backend() -> Backend:
-    """Select the backend for this tool call — the single hook point.
-
-    The factory re-reads TESTBED_PATH on every call (root validation
-    happens there: a missing or non-directory TESTBED_PATH is a tool
-    error) and constructs a fresh LocalBackend, so the ROOT is never
-    cached — only the base commit is, once per root. T23 hooks HERE:
-    AGENT_CONTAINER will select the Docker backend.
-    """
+    """Select the backend for this call; TESTBED_PATH re-read per call."""
     return LocalBackend(_testbed_root())
 
 
@@ -683,11 +512,7 @@ def _file_ignored(rel: str) -> bool:
 
 
 def _cap_output(text: str) -> str:
-    """Keep the first OUTPUT_CAP characters; mark what was dropped.
-
-    The marker goes on its own line so a cut mid-line never glues the
-    marker onto a partial line of content.
-    """
+    """Keep the first OUTPUT_CAP characters; mark what was dropped."""
     if len(text) <= OUTPUT_CAP:
         return text
     dropped = len(text) - OUTPUT_CAP
@@ -724,14 +549,7 @@ _KNOWN_NAMES = _BUILTIN_NAMES | _MODULE_DUNDERS
 
 
 def _collect_bound(node: ast.AST, bound: set[str]) -> None:
-    """Record the names a node binds (small stdlib-only lint walker).
-
-    Name nodes with Store (or Del) context cover assignments (plain,
-    annotated, augmented), unpacking targets, for/with/comprehension
-    targets, and walrus; the remaining binding forms need their own
-    node types. Match-statement patterns bind via the name attributes
-    of MatchAs and MatchStar and the rest attribute of MatchMapping.
-    """
+    """Record the names a node binds (assignments, targets, patterns)."""
     if isinstance(node, ast.Import):
         for alias in node.names:
             bound.add(alias.asname or alias.name.split(".")[0])
@@ -770,14 +588,7 @@ def _collect_load(node: ast.AST, loaded: dict[str, int]) -> None:
 
 
 def _undefined_names(text: str) -> dict[str, int]:
-    """Map each loaded-but-never-bound name to its first load line.
-
-    Module-file approximation: a name counts as defined when it is
-    bound ANYWHERE in the file (any scope) or is a builtin. Both the
-    pre-edit and post-edit texts get the same analysis and the
-    violations are subtracted, so only edits that introduce a new
-    undefined name are reported.
-    """
+    """Map each loaded-but-never-bound name to its first load line."""
     bound: set[str] = set()
     loaded: dict[str, int] = {}
     tree = _parse(text)
@@ -861,12 +672,7 @@ def list_files(directory: str = ".", pattern: str = "*") -> str:
 
 
 def _split_lines(text: str) -> list[str]:
-    """Split on the newline character only; strip one trailing CR.
-
-    str.splitlines would also break on form feeds and vertical tabs,
-    which would shift line numbers away from Python's own numbering;
-    a lone trailing newline does not start a new line.
-    """
+    """Split on "\n" only (one trailing CR stripped) — not splitlines."""
     lines = text.split("\n")
     if lines and lines[-1] == "":
         lines.pop()
@@ -1049,14 +855,7 @@ _REPEAT_OPS = ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT")
 
 
 def _has_nested_repetition(parsed: Any) -> bool:
-    """True when a variable-count repeat nests another one.
-
-    A variable-count repeat (minimum different from maximum) that
-    contains — through groups, alternations, lookarounds and
-    non-capturing groups — another variable-count repeat can explode
-    the backtracking engine. Fixed-count repeats are transparent
-    containers: exactly-N does not count as a quantifier here.
-    """
+    """True when a variable-count repeat nests another one."""
 
     def walk(sub: Any, inside_variable: bool) -> bool:
         for op, av in sub:
@@ -1086,19 +885,11 @@ def _has_nested_repetition(parsed: Any) -> bool:
 
 
 def _cap_section(text: str, limit: int, *, keep_end: bool) -> str:
-    """Cap one report section to `limit` characters.
-
-    stdout keeps its FIRST characters; stderr keeps its LAST ones (the
-    end of a traceback is what matters). Each carries its own
-    [truncated N chars] marker — after the kept text for a head cut,
-    on its own line before the kept text for a tail cut.
-    """
+    """Cap one section: stdout keeps its head, stderr its tail."""
     if len(text) <= limit:
         return text
     dropped = len(text) - limit
     if keep_end:
-        # A tail cut announces the dropped head BEFORE the kept text
-        # (the section join already places this on its own line).
         return f"[truncated {dropped} chars]\n{text[-limit:]}"
     return f"{text[:limit]}\n[truncated {dropped} chars]"
 
@@ -1128,8 +919,7 @@ def run_tests() -> str:
         f"Exit code: {result.exit_code}\n\n"
         f"{_tail(result.stdout + result.stderr)}"
     )
-    # The markers go AFTER the character cap so they can never be
-    # swallowed by it: dropped bytes first, then the abandoned flag.
+    # Markers go AFTER the character cap so they can never be swallowed.
     return (
         _cap_output(report)
         + _dropped_marker(result.dropped_bytes)
@@ -1153,9 +943,7 @@ def run_command(command: str, workdir: str = ".") -> str:
     limit = OUTPUT_CAP // 2
 
     def _sections(out: str, err: str) -> str:
-        # The section CLOSER strips trailing line terminators (CR and
-        # LF): CRLF output never leaves a bare \r before STDERR: or
-        # at the end of the report.
+        # Strip trailing CR/LF: CRLF output never leaves a bare \r.
         stripped_out = out.rstrip("\r\n")
         stripped_err = err.rstrip("\r\n")
         return (
@@ -1170,9 +958,7 @@ def run_command(command: str, workdir: str = ".") -> str:
     except CommandTimeout as exc:
         head = f"Timed out after {COMMAND_TIMEOUT_S:g} s"
         body = f"{head}\n\n{_sections(exc.stdout, exc.stderr)}"
-        # The markers go AFTER the section caps so they can never be
-        # swallowed by them: dropped bytes first, then the abandoned
-        # flag.
+        # Markers go AFTER the section caps so they can never be swallowed.
         return (
             body
             + _dropped_marker(exc.dropped_bytes)
@@ -1198,8 +984,7 @@ def get_patch() -> str:
     """
     backend = get_backend()
     if not backend.is_repo_top_level():
-        # Nothing outside the testbed may ever be written: git would
-        # otherwise act on the OUTER repository's index and history.
+        # git searches upward: never act on an outer repository.
         raise ToolError("the testbed is not a git repository root")
     base = backend.base_commit()
 
@@ -1226,9 +1011,7 @@ def get_patch() -> str:
     ]
     for start in range(0, len(kept), PATCH_ADD_CHUNK):
         chunk = kept[start : start + PATCH_ADD_CHUNK]
-        # --literal-pathspecs (global option, before the subcommand):
-        # names with glob metacharacters are taken literally, never
-        # read as a pathspec pattern.
+        # --literal-pathspecs: glob-metacharacter names stay literal.
         _git(["git", "--literal-pathspecs", "add", "-N", "--"] + chunk)
     diff_argv = [
         "git",
@@ -1250,8 +1033,7 @@ def get_patch() -> str:
         "--no-textconv",
     ]
     if base is None:
-        # No commits yet: diff against the EMPTY TREE (hash-object
-        # works for any hash algorithm), so even STAGED files appear.
+        # No commits yet: diff against the empty tree (staged files show).
         empty_tree = _git(
             ["git", "hash-object", "-t", "tree", "--stdin"], strict=False
         ).strip()
@@ -1283,23 +1065,18 @@ def edit_file(filepath: str, old_str: str, new_str: str) -> str:
     pre_text = backend.read_text(display)
     original_old_str = old_str
     count = pre_text.count(old_str)
-    # A consistently-CRLF file (every line feed preceded by a carriage
-    # return) converts BARE line feeds in old_str/new_str — always,
-    # not only when matching fails — so even a single-line old_str
-    # with a multi-line new_str keeps CRLF endings. The lookbehind
-    # never touches a line feed that already has a carriage return,
-    # so text already containing CRLF is never double-converted.
+    # A consistently-CRLF file converts bare line feeds in the arguments.
     consistently_crlf = "\n" in pre_text and pre_text.count(
         "\n"
     ) == pre_text.count("\r\n")
     if consistently_crlf and "\n" in old_str + new_str:
+        # Convert bare line feeds so CRLF files keep their endings.
         bare_lf = re.compile(r"(?<!\r)\n")
         old_str = bare_lf.sub("\r\n", old_str)
         new_str = bare_lf.sub("\r\n", new_str)
         count = pre_text.count(old_str)
     if count == 0:
-        # Quote the ORIGINAL argument: on a consistently-CRLF file the
-        # matching forms are converted, but the caller typed LF forms.
+        # Quote the original argument the caller typed.
         raise ToolError(f"old_str not found: {original_old_str[:200]!r}")
     new_text = pre_text.replace(old_str, new_str)
     backend.write_text(display, new_text)

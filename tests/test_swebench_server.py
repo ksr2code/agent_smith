@@ -1,10 +1,6 @@
-"""Transport smoke tests for the swebench-tools server (T10).
-
-stdio spawns THIS module as a subprocess with a temporary TESTBED_PATH
-in its environment; streamable HTTP serves the same app on an
-ephemeral localhost port in a background thread. Every await is
-wrapped in a timeout so a hang fails the test instead of stalling the
-suite (same conventions as test_mcp_hello).
+"""Transport smoke tests for the swebench-tools server (T10): stdio
+spawns this module as a subprocess with a temporary TESTBED_PATH;
+streamable HTTP serves the same app on an ephemeral localhost port.
 """
 
 import asyncio
@@ -132,7 +128,7 @@ def _serve_sweb_http() -> tuple[str, object]:
         for route in app.routes
         if getattr(route, "path", "").endswith("mcp")
     )
-    for _attempt in range(2):  # startup can flake under suite load
+    for _attempt in range(2):
         config = uvicorn.Config(
             app, host="127.0.0.1", port=0, log_level="warning"
         )
@@ -168,20 +164,15 @@ async def _use_http(url: str) -> tuple[set[str], str]:
         )
 
 
-# Catches: a broken HTTP transport, an HTTP-only dispatch failure,
-# or a change in whether sync tools occupy the event loop.
 def test_streamable_http_lists_calls_and_blocks(
     sweb_testbed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The app runs in THIS process: get_backend() reads the env here.
-    # NOTE: the app is served exactly ONCE per process — FastMCP's
-    # streamable session manager is single-use, so no second serve.
+    # Catches: a broken HTTP transport or an HTTP-only dispatch failure.
     monkeypatch.setenv("TESTBED_PATH", str(sweb_testbed))
     url, server = _serve_sweb_http()
     try:
         names, listing = asyncio.run(_use_http(url))
         assert names == TOOL_NAMES
-        # A real tool call over HTTP, not only list_tools.
         assert listing == "README.md\npkg/core.py"
         blocked = asyncio.run(_probe_loop_blocking(url))
     finally:
@@ -190,8 +181,7 @@ def test_streamable_http_lists_calls_and_blocks(
 
 
 async def _probe_loop_blocking(url: str) -> bool:
-    """True when session B is NOT served while session A's sync tool
-    call (run_command sleeping 5 s) occupies the server event loop."""
+    """True when a sync tool call occupies the server event loop."""
 
     async def session_a() -> None:
         async with (
@@ -209,7 +199,6 @@ async def _probe_loop_blocking(url: str) -> bool:
             ClientSession(r, w, read_timeout_seconds=TIMEOUT) as session,
         ):
             await asyncio.wait_for(session.initialize(), timeout=SECONDS)
-            # A real, cheap tool call — not a nonexistent tool name.
             result = await asyncio.wait_for(
                 session.call_tool("list_files", {}), timeout=2.0
             )
@@ -217,10 +206,10 @@ async def _probe_loop_blocking(url: str) -> bool:
             return str(result.content[0].text)
 
     task_a = asyncio.create_task(session_a())
-    await asyncio.sleep(1.0)  # A is now inside the sleeping run_command
+    await asyncio.sleep(1.0)
     try:
         await asyncio.wait_for(session_b(), timeout=2.0)
-        return False  # B was served while A ran: loop not blocked
+        return False
     except asyncio.TimeoutError:
         return True
     finally:
