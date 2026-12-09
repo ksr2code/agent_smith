@@ -1675,11 +1675,194 @@ def test_get_patch_non_utf8_diff_is_tool_error(git_testbed: Path) -> None:
         get_patch()
 
 
+# --- tidy round (commit B) ---------------------------------------------
+
+
+def test_lone_cr_line_numbers_agree(testbed: Path) -> None:
+    # Catches: the search scope reading with newline translation while
+    # read_file reads raw — line numbers would disagree.
+    (testbed / "cr.py").write_bytes(b"a = 1\rb = 2\r")
+    assert read_file("cr.py") == "1: a = 1\rb = 2"
+    display = (testbed / "cr.py").as_posix()
+    assert search_code("b = 2") == f"{display}:1 a = 1\rb = 2"
+
+
+def test_list_files_git_directory_itself_empty(testbed: Path) -> None:
+    # Catches: a .git-component leak into the listing (the docstring
+    # promises nothing under .git, including the directory itself).
+    assert list_files(directory=".git") == ""
+
+
+def test_edit_file_crlf_zero_match_quotes_original(testbed: Path) -> None:
+    # Catches: the zero-match error quoting CRLF-CONVERTED old_str —
+    # the caller typed LF forms and must see them back.
+    (testbed / "win5.py").write_bytes(b"a = 1\r\nb = 2\r\n")
+    with pytest.raises(ToolError) as excinfo:
+        edit_file("win5.py", "missing_a\nmissing_b", "replacement")
+    assert "missing_a\\nmissing_b" in str(excinfo.value)
+
+
+def test_backend_run_empty_argv_raises(testbed: Path) -> None:
+    # Catches: an empty argv crashing with IndexError inside the
+    # spawn instead of a tool error.
+    backend = sweb.get_backend()
+    with pytest.raises(ToolError):
+        backend.run([], str(testbed), None, 10.0)
+
+
+def test_run_tests_uses_bash(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: run_tests rewritten to sh — $BASH_VERSINFO exists only
+    # under bash, so a sh rewrite fails with exit code 42 here.
+    script = testbed / "bashcheck.sh"
+    script.write_text(
+        'if [ -z "$BASH_VERSINFO" ]; then echo "NOT BASH"; exit 42; fi\n'
+        "echo bash-ok\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("EVAL_SCRIPT_PATH", str(script))
+    out = run_tests()
+    assert out.startswith("Exit code: 0")
+    assert "bash-ok" in out
+
+
+def test_get_patch_untracked_file_stable_across_calls(
+    git_testbed: Path,
+) -> None:
+    # Catches: the intent-to-add step making a second call differ.
+    (git_testbed / "fresh.py").write_text("f = 1\n", encoding="utf-8")
+    first = get_patch()
+    second = get_patch()
+    assert first == second
+    assert "+f = 1" in second
+
+
+def test_get_patch_base_stays_none_after_first_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: an unborn-HEAD capture being re-captured later, which
+    # would turn the agent's own first commit into the base.
+    repo = tmp_path / "unborn_then_commit"
+    repo.mkdir()
+    for argv in (
+        ["git", "init"],
+        ["git", "config", "user.name", "T"],
+        ["git", "config", "user.email", "t@t"],
+    ):
+        proc = subprocess.run(argv, cwd=repo, capture_output=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+    monkeypatch.setenv("TESTBED_PATH", str(repo))
+    assert sweb.get_backend().base_commit() is None  # unborn: cached
+    (repo / "a.py").write_text("a = 1\n", encoding="utf-8")
+    proc = subprocess.run(
+        ["git", "add", "-A"], cwd=repo, capture_output=True, check=False
+    )
+    assert proc.returncode == 0
+    proc = subprocess.run(
+        ["git", "commit", "-qm", "first"],
+        cwd=repo,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert sweb.get_backend().base_commit() is None  # STILL the empty tree
+    patch = get_patch()
+    assert "+a = 1" in patch
+
+
+def test_get_patch_chunks_intent_to_add(
+    git_testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: a chunking bug dropping files past the first chunk.
+    monkeypatch.setattr(sweb, "PATCH_ADD_CHUNK", 5)
+    for i in range(12):
+        (git_testbed / f"chunk_{i:02d}.py").write_text(
+            f"c{i} = 1\n", encoding="utf-8"
+        )
+    patch = get_patch()
+    for i in range(12):
+        assert f"+c{i} = 1" in patch
+
+
+def test_backend_run_stderr_cap_and_dropped(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: a stderr stream exempt from the cap or its accounting.
+    monkeypatch.setattr(sweb, "STREAM_CAP_BYTES", 100)
+    backend = sweb.get_backend()
+    result = backend.run(
+        [sys.executable, "-c", "import sys; sys.stderr.write('e'*250)"],
+        str(testbed),
+        None,
+        10.0,
+    )
+    assert len(result.stderr) == 100
+    assert result.dropped_bytes == 150
+
+
+def test_output_cap_exact_no_marker(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: a cap marker emitted at EXACTLY the cap boundary.
+    monkeypatch.setattr(sweb, "OUTPUT_CAP", 10)
+    (testbed / "small.txt").write_text("0123456", encoding="utf-8")
+    out = read_file("small.txt")  # exactly 10 characters
+    assert out == "1: 0123456"
+    assert "[truncated" not in out
+
+
+def test_list_files_file_path_raises(testbed: Path) -> None:
+    # Catches: a file path accepted as a directory listing root.
+    with pytest.raises(ToolError, match="not a directory"):
+        list_files(directory="README.md")
+
+
+def test_list_files_empty_directory(testbed: Path) -> None:
+    # Catches: an empty directory returning a non-empty observation.
+    (testbed / "void").mkdir()
+    assert list_files(directory="void") == ""
+
+
 def test_get_patch_git_config_independent(git_testbed: Path) -> None:
     # Catches: repo git config corrupting the patch.
-    (git_testbed / "README.md").write_text("cfg work\n", encoding="utf-8")
+    # Ten-line tracked file, committed BEFORE the first backend
+    # construction (the eager base capture pins the starting commit).
+    (git_testbed / "readme_long.md").write_text(
+        "".join(f"row {i}\n" for i in range(1, 11)), encoding="utf-8"
+    )
+    proc = subprocess.run(
+        ["git", "add", "-A"],
+        cwd=git_testbed,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    proc = subprocess.run(
+        ["git", "commit", "-qm", "longfile"],
+        cwd=git_testbed,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    # Now change line 5, stage a rename for the renames pin, and set
+    # a CRLF worktree change for the autocrlf pin.
+    (git_testbed / "readme_long.md").write_text(
+        "".join(
+            f"row {i}\n" if i != 5 else "row 5 changed\n" for i in range(1, 11)
+        ),
+        encoding="utf-8",
+    )
+    assert run_command(
+        "git mv pkg/core.py pkg/renamed_core.py", "."
+    ).startswith("Exit code: 0")
+    (git_testbed / "README.md").write_bytes(b"hello changed\r\n")
     setup = run_command(
         "git config diff.noprefix true"
+        " && git config diff.mnemonicPrefix true"
+        " && git config diff.renames false"
+        " && git config diff.context 8"
+        " && git config core.autocrlf true"
         " && git config color.ui always"
         " && printf '#!/bin/sh\\nexit 0\\n' > extdiff.sh"
         " && chmod +x extdiff.sh"
@@ -1688,11 +1871,14 @@ def test_get_patch_git_config_independent(git_testbed: Path) -> None:
     )
     assert setup.startswith("Exit code: 0")
     patch = get_patch()
-    # The pinned options beat the repo's own git config: standard
-    # a/ b/ prefixes, no color escapes, and the real (not external)
-    # diff driver's output.
-    assert "diff --git a/README.md b/README.md" in patch
-    assert "+cfg work" in patch
+    # Every pinned setting beats the repo's own git config: standard
+    # a/ b/ prefixes, no color escapes, the real diff driver, rename
+    # detection ON, exactly three context lines, and no CRLF mangling.
+    assert "diff --git a/readme_long.md b/readme_long.md" in patch
+    assert "rename from" in patch and "rename to" in patch
+    assert "@@ -2,7 +2,7 @@" in patch
+    assert "+row 5 changed" in patch
+    assert "+hello changed\r" in patch
     assert "\x1b[" not in patch
 
 

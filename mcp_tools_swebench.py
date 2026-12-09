@@ -23,10 +23,10 @@ display path and line, so output never depends on the backend's
 enumeration order.
 
 The tools: read_file (cat -n style), edit_file (replace + syntax and
-lint feedback), list_files, search_code, and
-search_function_or_class_definition_in_code, find_references (the
-search trio, /abs/path.py:N <line> per match), run_tests (the eval
-script), get_patch (complete testbed diff), run_command.
+lint feedback), list_files, the search trio (search_code,
+search_function_or_class_definition_in_code, find_references —
+/abs/path.py:N <line> per match), run_tests (the eval script),
+get_patch (complete testbed diff), run_command.
 
 Transports: stdio is the default — running this module serves it;
 the single argument "http" serves streamable HTTP instead. Both
@@ -177,7 +177,10 @@ class Backend(Protocol):
       resolved root, with this accessor as the lazy fallback). A
       confirmed unborn HEAD caches as None permanently for the root;
       an unknown failure is not cached and retried later. None when
-      there is no commit. Never raises.
+      there is no commit. Never raises. A DOCKER BACKEND MUST KEY ITS
+      BASE-COMMIT CACHE BY CONTAINER IDENTITY: the in-container root
+      is the same string across tasks, and a stale base yields a
+      wrong patch.
     """
 
     def base_commit(self) -> str | None: ...
@@ -275,6 +278,10 @@ class LocalBackend:
             dirnames[:] = sorted(d for d in dirnames if d != ".git")
             for name in sorted(filenames):
                 rel = (Path(dirpath) / name).relative_to(self.root).as_posix()
+                # .git is filtered as a COMPONENT, so listing the .git
+                # directory itself returns nothing too.
+                if ".git" in Path(rel).parts:
+                    continue
                 matches.append(rel)
         return sorted(matches)
 
@@ -306,7 +313,11 @@ class LocalBackend:
                 if _file_ignored(full.relative_to(self.root).as_posix()):
                     continue
                 try:
-                    text = full.read_text(encoding="utf-8")
+                    # Same newline policy as direct reads (no
+                    # translation): line numbers must agree between
+                    # the search scope and read_file.
+                    with open(full, "r", encoding="utf-8", newline="") as fh:
+                        text = fh.read()
                 except (UnicodeDecodeError, OSError):
                     continue
                 yield full.as_posix(), text
@@ -355,6 +366,8 @@ class LocalBackend:
         *,
         strict: bool = False,
     ) -> CommandResult:
+        if not argv:
+            raise ToolError("argv must not be empty")
         return self._spawn_and_capture(
             argv, False, workdir, stdin, timeout, strict, argv[0]
         )
@@ -525,9 +538,9 @@ def get_backend() -> Backend:
 
     The factory re-reads TESTBED_PATH on every call (root validation
     happens there: a missing or non-directory TESTBED_PATH is a tool
-    error) and constructs a fresh LocalBackend, so nothing survives
-    across calls. T23 hooks HERE: AGENT_CONTAINER will select the
-    Docker backend.
+    error) and constructs a fresh LocalBackend, so the ROOT is never
+    cached — only the base commit is, once per root. T23 hooks HERE:
+    AGENT_CONTAINER will select the Docker backend.
     """
     return LocalBackend(_testbed_root())
 
@@ -990,9 +1003,10 @@ def run_command(command: str, workdir: str = ".") -> str:
 def get_patch() -> str:
     """Return the complete testbed diff; untracked files included.
 
-    The patch is the diff from the commit HEAD pointed to when the
-    backend was FIRST created for this root in this process — so
-    staged or committed agent work is never lost. Runs git in the
+    The patch is the working-tree state relative to the commit HEAD
+    pointed to when the backend was FIRST created for this root in
+    this process, so the agent's staged or committed work is part of
+    it. Runs git in the
     testbed root with NO shell and strict UTF-8 decode: untracked
     files are listed (-z, exclude-standard), PATCH_IGNORE entries
     dropped, the rest intent-to-add (git add -N, --literal-pathspecs,
@@ -1047,6 +1061,12 @@ def get_patch() -> str:
         "diff.noprefix=false",
         "-c",
         "diff.mnemonicPrefix=false",
+        "-c",
+        "diff.renames=true",
+        "-c",
+        "diff.context=3",
+        "-c",
+        "core.autocrlf=false",
         "diff",
         "--no-color",
         "--no-ext-diff",
@@ -1092,6 +1112,7 @@ def edit_file(filepath: str, old_str: str, new_str: str) -> str:
     backend = get_backend()
     display = backend.confine(filepath)
     pre_text = backend.read_text(display)
+    original_old_str = old_str
     count = pre_text.count(old_str)
     # A consistently-CRLF file (every line feed preceded by a carriage
     # return) converts BARE line feeds in old_str/new_str — always,
@@ -1108,7 +1129,9 @@ def edit_file(filepath: str, old_str: str, new_str: str) -> str:
         new_str = bare_lf.sub("\r\n", new_str)
         count = pre_text.count(old_str)
     if count == 0:
-        raise ToolError(f"old_str not found: {old_str[:200]!r}")
+        # Quote the ORIGINAL argument: on a consistently-CRLF file the
+        # matching forms are converted, but the caller typed LF forms.
+        raise ToolError(f"old_str not found: {original_old_str[:200]!r}")
     new_text = pre_text.replace(old_str, new_str)
     backend.write_text(display, new_text)
     report = [f"Replaced {count} occurrence(s)"]

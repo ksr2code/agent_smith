@@ -1,9 +1,9 @@
 """The root modules and packages must import FROM the repository.
 
-The editable install must expose root modules through finder mappings
-to the repository files, never as real copies in site-packages: a
-shadowed copy makes edits invisible to tests until a forced re-sync.
-If this test fails, run:
+The editable install must expose root modules through the editable
+path entries to the repository files, never as real copies in
+site-packages: a shadowed copy makes edits invisible to tests until a
+forced re-sync. If this test fails, run:
 
     uv sync --reinstall-package agent-smith
 

@@ -209,10 +209,12 @@ async def _probe_loop_blocking(url: str) -> bool:
             ClientSession(r, w, read_timeout_seconds=TIMEOUT) as session,
         ):
             await asyncio.wait_for(session.initialize(), timeout=SECONDS)
-            tools = await asyncio.wait_for(
-                session.call_tool("list_tools", {}), timeout=2.0
+            # A real, cheap tool call — not a nonexistent tool name.
+            result = await asyncio.wait_for(
+                session.call_tool("list_files", {}), timeout=2.0
             )
-            return str(tools)
+            assert not result.isError
+            return str(result.content[0].text)
 
     task_a = asyncio.create_task(session_a())
     await asyncio.sleep(1.0)  # A is now inside the sleeping run_command
