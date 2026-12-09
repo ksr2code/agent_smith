@@ -51,7 +51,9 @@ setup).
   and dot-dot, including intermediate symlinked directories and file
   symlinks in the search scope) are denied with a tool error. Local
   mode resolves against the host root; existence is checked against
-  the backend's own filesystem.
+  the backend's own filesystem. Only REGULAR files are read, written
+  or searched: named pipes and other specials block on open, and one
+  such file would wedge the server's event loop.
 - Pinned output formats: `read_file` numbers lines cat -n style
   (`<n>: <line>`); the three search tools print
   `/abs/path.py:<line> <content>` — one match per line, sorted by
@@ -66,7 +68,9 @@ setup).
   `STREAM_CAP_BYTES` per stream, and count the remainder in
   `dropped_bytes`; a timeout kills the whole process group and
   bounds the drain to `DRAIN_GRACE_S`, after which still-alive
-  reader threads are abandoned with their captured bytes. Streams
+  reader threads are abandoned with their captured bytes — the
+  result carries an abandoned flag so the observation can say that
+  output stopped early. Streams
   decode as UTF-8 with errors replaced and NO newline translation;
   a keyword-only strict flag turns non-UTF-8 output into a tool
   error. A timeout is an observation (`CommandTimeout` carrying the
@@ -91,7 +95,12 @@ setup).
   filtered out as a path component (listing `.git` itself returns
   nothing); the tool layer applies the fnmatch pattern, the
   `LIST_LIMIT` cut, and the truncation markers.
-- `get_patch` produces the working-tree state relative to the
+- `get_patch` requires the testbed to BE the top level of its
+  repository: git searches upward, and a testbed that is a plain
+  directory inside another repository must never act on the outer
+  repository's index or history — the tool raises an error and the
+  base-commit capture treats that case as an unknown outcome (not
+  cached). `get_patch` produces the working-tree state relative to the
   commit HEAD pointed to when the backend was FIRST created for the
   root (captured eagerly, once per root per process; a confirmed
   unborn HEAD caches as None permanently; unknown failures are
@@ -124,10 +133,15 @@ setup).
 - Confinement is a per-call property, not a startup property: if the
   grader repoints `TESTBED_PATH` between calls, the very next call
   resolves against the new root.
+- A symlinked testbed path is the one place where byte-identity
+  across modes is not guaranteed: local mode canonicalizes display
+  paths through `resolve()`, while Docker mode confines lexically —
+  the T23 handoff must account for it.
 - A tool error (FastMCP `isError`) is the single failure shape for
-  escapes, missing or undecodable files, invalid patterns, over-cap
-  patches, and git failures — the agent sees one consistent failure
-  channel; a child-command timeout is not on that channel.
+  escapes, missing or undecodable files, non-regular files, testbeds
+  that are not repository roots, invalid patterns, over-cap patches,
+  and git failures — the agent sees one consistent failure channel;
+  a child-command timeout is not on that channel.
 - The API_KEY filter applies to every child process the tools spawn
   (test runs, command runs), defense in depth on top of the worker
   rule that already keeps keys out of the sandbox.

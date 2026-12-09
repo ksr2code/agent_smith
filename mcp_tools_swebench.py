@@ -41,6 +41,7 @@ import io
 import os
 import re
 import signal
+import stat as stat_module
 import subprocess
 import sys
 import threading
@@ -81,30 +82,36 @@ class CommandResult:
     stdout and stderr are the captured bytes decoded as UTF-8 with
     errors replaced by the replacement character, NO newline
     translation; dropped_bytes counts bytes read but not kept because
-    they exceeded STREAM_CAP_BYTES.
+    they exceeded STREAM_CAP_BYTES; abandoned is True when a reader
+    thread was still alive after the drain grace (bytes that arrived
+    after the grace are neither captured nor counted).
     """
 
     exit_code: int
     stdout: str
     stderr: str
     dropped_bytes: int
+    abandoned: bool
 
 
 class CommandTimeout(Exception):
     """A child command exceeded its timeout — NOT a tool error.
 
     Carries the captured stdout and stderr (same decode policy as
-    CommandResult) plus dropped_bytes, drained from the pipes after
-    the process group was killed. Raised by the backend; the TOOL
-    layer decides the shape of the returned observation (protocol §5:
-    only service or configuration failures are tool errors).
+    CommandResult), dropped_bytes, and the abandoned flag. Raised by
+    the backend; the TOOL layer decides the shape of the returned
+    observation (protocol §5: only service or configuration failures
+    are tool errors).
     """
 
-    def __init__(self, stdout: str, stderr: str, dropped_bytes: int) -> None:
+    def __init__(
+        self, stdout: str, stderr: str, dropped_bytes: int, abandoned: bool
+    ) -> None:
         super().__init__("command timed out")
         self.stdout = stdout
         self.stderr = stderr
         self.dropped_bytes = dropped_bytes
+        self.abandoned = abandoned
 
 
 _BASE_COMMITS: dict[str, str | None] = {}
@@ -129,6 +136,11 @@ class Backend(Protocol):
       inside the container.
     - is_dir(display) -> bool: existence is checked against the
       backend's own filesystem (inside the container in Docker mode).
+    - is_repo_top_level() -> bool: whether the testbed IS the top
+      level of its repository (git's show-toplevel compared as
+      resolved paths). False also when the testbed is not a
+      repository or git is unavailable — nothing outside the testbed
+      may ever be written.
     - read_text(display) -> str: UTF-8 text with line endings
       preserved byte-for-byte; decode or read failures are ToolError.
     - write_text(display, text) -> None: UTF-8, no newline
@@ -141,8 +153,10 @@ class Backend(Protocol):
       display path.
     - iter_python_files() -> Iterator[tuple[str, str]]: pairs of
       (display path, text) for every .py file under the root,
-      skipping the .git directory, PATCH_IGNORE entries, and files
-      that do not decode as UTF-8. The enumeration ORDER is not part
+      skipping the .git directory, PATCH_IGNORE entries, file
+      symlinks that resolve outside the root, NON-REGULAR files
+      (named pipes and devices block on open), and files that do not
+      decode as UTF-8. The enumeration ORDER is not part
       of this contract — the tools sort their matches.
     - run(argv, workdir, stdin, timeout, *, strict=False) ->
       CommandResult: argv run with NO shell; workdir "." names the
@@ -158,10 +172,12 @@ class Backend(Protocol):
       dropped_bytes; the timeout kills the whole tree and bounds the
       drain (DRAIN_GRACE_S; threads still alive are abandoned). A
       descendant that outlives a NORMAL exit is neither reaped nor
-      killed (an agent may legitimately background a server): its
-      output is still captured and such a call costs the drain grace;
-      the abandoned reader threads and their two descriptors are
-      reclaimed when the descendant exits.
+      killed (an agent may legitimately background a server): output
+      that arrived before the grace is captured, and anything after
+      it is neither captured nor counted — the results carry the
+      abandoned flag so the tool layer can say so, and such a call
+      costs the drain grace; the abandoned reader threads and their
+      two descriptors are reclaimed when the descendant exits.
       stdout/stderr decode as UTF-8 with errors replaced and NO
       newline translation; strict=True raises ToolError instead when
       a stream is not valid UTF-8. A timeout raises CommandTimeout
@@ -188,6 +204,8 @@ class Backend(Protocol):
     def confine(self, raw: str) -> str: ...
 
     def is_dir(self, display: str) -> bool: ...
+
+    def is_repo_top_level(self) -> bool: ...
 
     def read_text(self, display: str) -> str: ...
 
@@ -252,7 +270,38 @@ class LocalBackend:
     def is_dir(self, display: str) -> bool:
         return Path(display).is_dir()
 
+    def is_repo_top_level(self) -> bool:
+        """Whether the testbed IS the top level of its repository.
+
+        git searches upward for a repository: when the testbed is a
+        plain directory inside one, commands would act on the OUTER
+        repository's index and history. False also when the testbed
+        is not a repository or git is unavailable.
+        """
+        try:
+            result = self.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                ".",
+                None,
+                COMMAND_TIMEOUT_S,
+            )
+        except (ToolError, CommandTimeout):
+            return False
+        if result.exit_code != 0:
+            return False
+        top_level = Path(result.stdout.strip()).resolve()
+        return top_level == self.root
+
     def read_text(self, display: str) -> str:
+        try:
+            st = os.stat(display)
+        except OSError as exc:
+            raise ToolError(f"cannot read {display}: {exc}") from exc
+        if not stat_module.S_ISREG(st.st_mode):
+            # Named pipes and other specials BLOCK on open until a
+            # peer appears; a tool call occupies the event loop, so
+            # one such file would wedge the server.
+            raise ToolError(f"not a regular file: {display}")
         try:
             with open(display, "r", encoding="utf-8", newline="") as fh:
                 return fh.read()
@@ -264,6 +313,14 @@ class LocalBackend:
             raise ToolError(f"cannot read {display}: {exc}") from exc
 
     def write_text(self, display: str, text: str) -> None:
+        try:
+            st = os.stat(display)
+        except FileNotFoundError:
+            st = None  # creating a new file is fine
+        except OSError as exc:
+            raise ToolError(f"cannot write {display}: {exc}") from exc
+        if st is not None and not stat_module.S_ISREG(st.st_mode):
+            raise ToolError(f"not a regular file: {display}")
         try:
             with open(display, "w", encoding="utf-8", newline="") as fh:
                 fh.write(text)
@@ -310,6 +367,14 @@ class LocalBackend:
                 resolved = full.resolve()
                 if resolved != self.root and self.root not in resolved.parents:
                     continue
+                # Non-regular files (named pipes, devices) BLOCK on
+                # open: they never enter the search scope.
+                try:
+                    st = full.stat()
+                except OSError:
+                    continue
+                if not stat_module.S_ISREG(st.st_mode):
+                    continue
                 if _file_ignored(full.relative_to(self.root).as_posix()):
                     continue
                 try:
@@ -341,6 +406,19 @@ class LocalBackend:
     def _capture_head_commit(self) -> str | None:
         self._head_was_unborn = False
         try:
+            # git searches upward: a testbed that is NOT a repository
+            # top level is an UNKNOWN outcome (never cached, never
+            # acted on), whatever the outer repository looks like.
+            top = self.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                ".",
+                None,
+                COMMAND_TIMEOUT_S,
+            )
+            if top.exit_code != 0:
+                return None
+            if Path(top.stdout.strip()).resolve() != self.root:
+                return None
             result = self.run(
                 ["git", "rev-parse", "--verify", "--quiet", "HEAD"],
                 ".",
@@ -427,16 +505,24 @@ class LocalBackend:
         ]
         for reader in readers:
             reader.start()
-        # Write and close stdin BEFORE waiting: the readers keep the
-        # pipes empty, so even a large stdin cannot deadlock.
+        # Write stdin from a daemon helper thread: the write can block
+        # forever against a child that never reads, and it must NOT
+        # delay the timed wait below.
         if stdin is not None and proc.stdin is not None:
+            payload = stdin.encode("utf-8")
+
+            def _write_stdin() -> None:
+                try:
+                    proc.stdin.write(payload)  # type: ignore[union-attr]
+                    proc.stdin.close()  # type: ignore[union-attr]
+                except OSError:
+                    pass  # the child exited before reading stdin
+
+            writer = threading.Thread(target=_write_stdin, daemon=True)
+            writer.start()
+        elif proc.stdin is not None:
             try:
-                proc.stdin.write(stdin.encode("utf-8"))
-            except OSError:
-                pass  # the child exited before reading stdin
-        if proc.stdin is not None:
-            try:
-                proc.stdin.close()
+                proc.stdin.close()  # EOF for children reading stdin
             except OSError:
                 pass
         timed_out = False
@@ -464,12 +550,13 @@ class LocalBackend:
         raw_out = b"".join(out_buf)
         raw_err = b"".join(err_buf)
         dropped_total = dropped_out[0] + dropped_err[0]
+        abandoned = any(reader.is_alive() for reader in readers)
         stdout = raw_out.decode("utf-8", errors="replace")
         stderr = raw_err.decode("utf-8", errors="replace")
         if timed_out:
             # A timeout is the operationally important outcome: it wins
             # over the strict encoding check.
-            raise CommandTimeout(stdout, stderr, dropped_total)
+            raise CommandTimeout(stdout, stderr, dropped_total, abandoned)
         if strict:
             for label, raw in (("stdout", raw_out), ("stderr", raw_err)):
                 try:
@@ -483,6 +570,7 @@ class LocalBackend:
             stdout=stdout,
             stderr=stderr,
             dropped_bytes=dropped_total,
+            abandoned=abandoned,
         )
 
 
@@ -901,6 +989,12 @@ def _dropped_marker(dropped: int) -> str:
     return f"\n[{dropped} bytes of output were not captured]"
 
 
+_ABANDONED_MARKER = (
+    "\n[output capture stopped early: a background process still "
+    "holds the output pipe]"
+)
+
+
 def _cap_section(text: str, limit: int, *, keep_end: bool) -> str:
     """Cap one report section to `limit` characters.
 
@@ -913,7 +1007,9 @@ def _cap_section(text: str, limit: int, *, keep_end: bool) -> str:
         return text
     dropped = len(text) - limit
     if keep_end:
-        return f"\n[truncated {dropped} chars]\n{text[-limit:]}"
+        # A tail cut announces the dropped head BEFORE the kept text
+        # (the section join already places this on its own line).
+        return f"[truncated {dropped} chars]\n{text[-limit:]}"
     return f"{text[:limit]}\n[truncated {dropped} chars]"
 
 
@@ -937,14 +1033,22 @@ def run_tests() -> str:
     except CommandTimeout as exc:
         head = f"Timed out after {TEST_TIMEOUT_S:g} s"
         body = _cap_output(f"{head}\n\n{_tail(exc.stdout + exc.stderr)}")
-        return body + _dropped_marker(exc.dropped_bytes)
+        return (
+            body
+            + _dropped_marker(exc.dropped_bytes)
+            + (_ABANDONED_MARKER if exc.abandoned else "")
+        )
     report = (
         f"Exit code: {result.exit_code}\n\n"
         f"{_tail(result.stdout + result.stderr)}"
     )
-    # The marker goes AFTER the character cap so it can never be
-    # swallowed by it.
-    return _cap_output(report) + _dropped_marker(result.dropped_bytes)
+    # The markers go AFTER the character cap so they can never be
+    # swallowed by it: dropped bytes first, then the abandoned flag.
+    return (
+        _cap_output(report)
+        + _dropped_marker(result.dropped_bytes)
+        + (_ABANDONED_MARKER if result.abandoned else "")
+    )
 
 
 @mcp.tool()
@@ -987,16 +1091,23 @@ def run_command(command: str, workdir: str = ".") -> str:
     except CommandTimeout as exc:
         head = f"Timed out after {COMMAND_TIMEOUT_S:g} s"
         body = f"{head}\n\n{_sections(exc.stdout, exc.stderr)}"
-        # The dropped-bytes marker goes AFTER the section caps so it
-        # can never be swallowed by them.
-        return body + _dropped_marker(exc.dropped_bytes)
+        # The markers go AFTER the section caps so they can never be
+        # swallowed by them: dropped bytes first, then the abandoned
+        # flag.
+        return (
+            body
+            + _dropped_marker(exc.dropped_bytes)
+            + (_ABANDONED_MARKER if exc.abandoned else "")
+        )
     report = (
         f"Exit code: {result.exit_code}\n\n"
         f"{_sections(result.stdout, result.stderr)}"
     )
-    # The dropped-bytes marker goes AFTER the section caps so it can
-    # never be swallowed by them.
-    return report + _dropped_marker(result.dropped_bytes)
+    return (
+        report
+        + _dropped_marker(result.dropped_bytes)
+        + (_ABANDONED_MARKER if result.abandoned else "")
+    )
 
 
 @mcp.tool()
@@ -1024,6 +1135,10 @@ def get_patch() -> str:
     the index lock).
     """
     backend = get_backend()
+    if not backend.is_repo_top_level():
+        # Nothing outside the testbed may ever be written: git would
+        # otherwise act on the OUTER repository's index and history.
+        raise ToolError("the testbed is not a git repository root")
     base = backend.base_commit()
 
     def _git(argv: list[str], *, strict: bool = False) -> str:

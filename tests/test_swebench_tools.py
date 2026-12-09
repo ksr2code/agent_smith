@@ -16,8 +16,9 @@ import posixpath
 import signal
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -926,7 +927,11 @@ def test_get_patch_git_timeout_is_tool_error(
     fake_bin = testbed / "fakebin"
     fake_bin.mkdir()
     fake_git = fake_bin / "git"
-    fake_git.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+    fake_git.write_text(
+        "#!/bin/sh\n"
+        f'case "$*" in *rev-parse*) echo "{testbed}" ;; *) sleep 30 ;; esac\n',
+        encoding="utf-8",
+    )
     fake_git.chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
     monkeypatch.setattr(sweb, "COMMAND_TIMEOUT_S", 1.0)
@@ -992,6 +997,9 @@ class FakeBackend:
     def is_dir(self, display: str) -> bool:
         return display in (self.root, f"{self.root}/pkg")
 
+    def is_repo_top_level(self) -> bool:
+        return True
+
     def read_text(self, display: str) -> str:
         self.calls.append(("read_text", display))
         return self.files[display]
@@ -1035,7 +1043,11 @@ class FakeBackend:
     ) -> sweb.CommandResult:
         self.calls.append(("run", " ".join(argv)))
         return sweb.CommandResult(
-            exit_code=0, stdout="", stderr="", dropped_bytes=0
+            exit_code=0,
+            stdout="",
+            stderr="",
+            dropped_bytes=0,
+            abandoned=False,
         )
 
     def run_shell(
@@ -1048,7 +1060,11 @@ class FakeBackend:
     ) -> sweb.CommandResult:
         self.calls.append(("run_shell", command))
         return sweb.CommandResult(
-            exit_code=0, stdout="fake-stdout", stderr="", dropped_bytes=0
+            exit_code=0,
+            stdout="fake-stdout",
+            stderr="",
+            dropped_bytes=0,
+            abandoned=False,
         )
 
     def base_commit(self) -> str | None:
@@ -1445,6 +1461,211 @@ def test_run_command_stderr_survives_long_stdout(
     assert lines[0] == "Exit code: 0"  # the exit-code line survives
     assert "STDOUT:" in lines and "STDERR:" in lines  # labels survive
     assert any(line == "TRACEBACK_LAST_LINE" for line in lines)
+
+
+# --- edge guards (final round) -----------------------------------------
+
+
+def _run_with_deadline(fn: "Callable[[], object]", deadline: float = 5.0):
+    """Run fn in a daemon thread; return (thread, outcome) pairs.
+
+    A tool that HANGS shows up as a still-alive thread instead of
+    wedging the whole test suite.
+    """
+    outcome: list[tuple[str, object]] = []
+
+    def target() -> None:
+        try:
+            outcome.append(("ok", fn()))
+        except BaseException as exc:  # noqa: BLE001 — deliberately
+            # broad: the thread boundary turns any failure into data
+            # for the assertion.
+            outcome.append(("exc", exc))
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(timeout=deadline)
+    return thread, outcome
+
+
+def test_read_file_named_pipe_raises_without_hanging(testbed: Path) -> None:
+    # Catches: opening a special file blocking the server's event loop
+    # until the grader's kill.
+    pipe = testbed / "pipe.fifo"
+    os.mkfifo(pipe)
+    thread, outcome = _run_with_deadline(lambda: read_file("pipe.fifo"))
+    assert not thread.is_alive(), "read_file hung on a named pipe"
+    kind, value = outcome[0]
+    assert kind == "exc" and isinstance(value, ToolError)
+    assert "not a regular file" in str(value)
+
+
+def test_edit_file_named_pipe_raises_without_hanging(testbed: Path) -> None:
+    pipe = testbed / "pipe.fifo"
+    os.mkfifo(pipe)
+    thread, outcome = _run_with_deadline(
+        lambda: edit_file("pipe.fifo", "a", "b")
+    )
+    assert not thread.is_alive(), "edit_file hung on a named pipe"
+    kind, value = outcome[0]
+    assert kind == "exc" and isinstance(value, ToolError)
+    assert "not a regular file" in str(value)
+
+
+def test_search_tools_skip_named_pipe(testbed: Path) -> None:
+    # A named pipe with a .py name must not block the search scope.
+    (testbed / "real.py").write_text("marker_token = 1\n", encoding="utf-8")
+    os.mkfifo(testbed / "fifo.py")
+    display = (testbed / "real.py").as_posix()
+    thread, outcome = _run_with_deadline(lambda: search_code("marker_token"))
+    assert not thread.is_alive(), "search_code hung on a named pipe"
+    assert outcome[0][1] == f"{display}:1 marker_token = 1"
+    thread, outcome = _run_with_deadline(
+        lambda: search_function_or_class_definition_in_code("marker_token")
+    )
+    assert not thread.is_alive(), "definition search hung on a named pipe"
+    assert outcome[0][1] == "No matches found"
+    thread, outcome = _run_with_deadline(
+        lambda: find_references("marker_token", "real.py", 1)
+    )
+    assert not thread.is_alive(), "find_references hung on a named pipe"
+    assert outcome[0][1] == "No matches found"
+
+
+def test_get_patch_nested_repo_raises_and_leaves_outer_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: git searching upward — the outer repository's commit,
+    # index, and diff must never be touched from an inner testbed.
+    outer = tmp_path / "outer_repo"
+    outer.mkdir()
+    for argv in (
+        ["git", "init"],
+        ["git", "config", "user.name", "T"],
+        ["git", "config", "user.email", "t@t"],
+        ["git", "commit", "--allow-empty", "-qm", "outer"],
+    ):
+        proc = subprocess.run(
+            argv, cwd=outer, capture_output=True, check=False
+        )
+        assert proc.returncode == 0, proc.stderr
+    inner = outer / "plain_inner"
+    inner.mkdir()
+    monkeypatch.setenv("TESTBED_PATH", str(inner))
+    with pytest.raises(ToolError, match="not a git repository root"):
+        get_patch()
+    # The outer repository's staged and intent-to-add entries are
+    # unchanged by the failed patch attempt.
+    status = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=outer,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert status.stdout == ""
+    # An unknown base (outer repository) is None and not cached.
+    assert sweb.get_backend().base_commit() is None
+
+
+def test_repo_top_level_reached_through_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "real_repo"
+    repo.mkdir()
+    for argv in (
+        ["git", "init"],
+        ["git", "config", "user.name", "T"],
+        ["git", "config", "user.email", "t@t"],
+    ):
+        proc = subprocess.run(argv, cwd=repo, capture_output=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+    link = tmp_path / "linked_repo"
+    link.symlink_to(repo, target_is_directory=True)
+    monkeypatch.setenv("TESTBED_PATH", str(link))
+    backend = sweb.get_backend()
+    # The symlinked path resolves: the top-level check passes.
+    assert backend.is_repo_top_level() is True
+
+
+def test_run_tests_abandoned_capture_marker(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: an abandoned capture looking complete — bytes that
+    # arrived after the grace are neither captured nor counted, so
+    # the observation must say so.
+    monkeypatch.setattr(sweb, "DRAIN_GRACE_S", 0.5)
+    script = testbed / "abandon.sh"
+    script.write_text(
+        "echo PRINTED_LINE\n"
+        "/usr/bin/python3 -c 'import time; time.sleep(3)' &\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("EVAL_SCRIPT_PATH", str(script))
+    out = run_tests()
+    assert "PRINTED_LINE" in out
+    assert out.splitlines()[-1] == (
+        "[output capture stopped early: a background process still "
+        "holds the output pipe]"
+    )
+
+
+def test_run_command_abandoned_capture_marker(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sweb, "DRAIN_GRACE_S", 0.5)
+    out = run_command(
+        "echo PRINTED_LINE; /usr/bin/python3 -c "
+        "'import time; time.sleep(3)' &",
+        ".",
+    )
+    assert "PRINTED_LINE" in out
+    assert out.splitlines()[-1] == (
+        "[output capture stopped early: a background process still "
+        "holds the output pipe]"
+    )
+
+
+def test_backend_run_large_stdin_to_non_reader_times_out(
+    testbed: Path,
+) -> None:
+    # Catches: writing stdin on the main thread BEFORE the timed wait,
+    # which deadlocks against a child that never reads.
+    backend = sweb.get_backend()
+    started = time.monotonic()
+    thread, outcome = _run_with_deadline(
+        lambda: backend.run(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            str(testbed),
+            "z" * (256 * 1024),  # larger than the pipe buffer
+            1.0,
+        )
+    )
+    assert not thread.is_alive(), "large stdin deadlocked the capture"
+    kind, value = outcome[0]
+    assert kind == "exc" and isinstance(value, sweb.CommandTimeout)
+    assert time.monotonic() - started < 5
+
+
+def test_run_command_stderr_tail_cap_marker(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: the keep-end branch of the section cap — the marker
+    # sits on its own line BEFORE the kept tail.
+    monkeypatch.setattr(sweb, "OUTPUT_CAP", 100)
+    out = run_command(
+        "printf 'error-start\\n'; i=0; while [ $i -lt 200 ]; do"
+        " printf e >&2; i=$((i+1)); done; printf '\\n' >&2",
+        ".",
+    )
+    lines = out.splitlines()
+    # stderr is 200 e's: keep the LAST 50, marker announcing the
+    # dropped 150, on its own line BEFORE the kept tail.
+    marker_index = lines.index("[truncated 150 chars]")
+    assert lines[marker_index - 1] == "STDERR:"
+    assert lines[marker_index + 1].startswith("e")
+    # stdout was under the limit: shown whole.
+    assert "error-start" in lines
 
 
 # --- tool edge cases from review (commit B) -----------------------------
@@ -2023,6 +2244,7 @@ def test_get_patch_skips_untracked_non_utf8_name(
                 injected,
                 result.stderr,
                 result.dropped_bytes,
+                result.abandoned,
             )
         return result
 
