@@ -37,6 +37,7 @@ plainly importable for direct testing.
 import ast
 import builtins
 import fnmatch
+import io
 import os
 import re
 import signal
@@ -47,7 +48,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Protocol
+from typing import IO, Protocol, cast
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -151,10 +152,16 @@ class Backend(Protocol):
       child runs in its own process group. stdin must stay small
       (pipe-buffer sized) and is written and closed before waiting —
       no tool passes stdin today. Capture is bounded: two
-      daemon reader threads drain the pipes to EOF, keeping at most
-      STREAM_CAP_BYTES per stream and counting the rest in
+      daemon reader threads drain the pipes to EOF (reading whatever
+      is available instead of blocking on a full chunk), keeping at
+      most STREAM_CAP_BYTES per stream and counting the rest in
       dropped_bytes; the timeout kills the whole tree and bounds the
-      drain (DRAIN_GRACE_S; threads still alive are abandoned).
+      drain (DRAIN_GRACE_S; threads still alive are abandoned). A
+      descendant that outlives a NORMAL exit is neither reaped nor
+      killed (an agent may legitimately background a server): its
+      output is still captured and such a call costs the drain grace;
+      the abandoned reader threads and their two descriptors are
+      reclaimed when the descendant exits.
       stdout/stderr decode as UTF-8 with errors replaced and NO
       newline translation; strict=True raises ToolError instead when
       a stream is not valid UTF-8. A timeout raises CommandTimeout
@@ -443,6 +450,13 @@ class LocalBackend:
                 pass
         raw_out = b"".join(out_buf)
         raw_err = b"".join(err_buf)
+        dropped_total = dropped_out[0] + dropped_err[0]
+        stdout = raw_out.decode("utf-8", errors="replace")
+        stderr = raw_err.decode("utf-8", errors="replace")
+        if timed_out:
+            # A timeout is the operationally important outcome: it wins
+            # over the strict encoding check.
+            raise CommandTimeout(stdout, stderr, dropped_total)
         if strict:
             for label, raw in (("stdout", raw_out), ("stderr", raw_err)):
                 try:
@@ -451,17 +465,12 @@ class LocalBackend:
                     raise ToolError(
                         f"command {label} is not valid UTF-8: {exc}"
                     ) from exc
-        result = CommandResult(
+        return CommandResult(
             exit_code=proc.returncode if proc.returncode is not None else -1,
-            stdout=raw_out.decode("utf-8", errors="replace"),
-            stderr=raw_err.decode("utf-8", errors="replace"),
-            dropped_bytes=dropped_out[0] + dropped_err[0],
+            stdout=stdout,
+            stderr=stderr,
+            dropped_bytes=dropped_total,
         )
-        if timed_out:
-            raise CommandTimeout(
-                result.stdout, result.stderr, result.dropped_bytes
-            )
-        return result
 
 
 def _drain_stream(
@@ -474,9 +483,15 @@ def _drain_stream(
     main thread joins it with a deadline and abandons it if a stray
     descendant keeps the pipe open.
     """
+    reader = cast(io.BufferedReader, pipe)  # Popen PIPE is buffered
     kept = 0
     while True:
-        chunk = pipe.read(65536)
+        # read1 returns whatever is AVAILABLE now (one raw-stream call)
+        # instead of blocking for a full 64 KiB: a descendant holding
+        # the pipe open must never trap already-arrived bytes inside
+        # this call — the main thread abandons the reader after the
+        # grace and would otherwise report an EMPTY capture.
+        chunk = reader.read1(65536)
         if not chunk:
             return
         if kept < STREAM_CAP_BYTES:
@@ -873,6 +888,22 @@ def _dropped_marker(dropped: int) -> str:
     return f"\n[{dropped} bytes of output were not captured]"
 
 
+def _cap_section(text: str, limit: int, *, keep_end: bool) -> str:
+    """Cap one report section to `limit` characters.
+
+    stdout keeps its FIRST characters; stderr keeps its LAST ones (the
+    end of a traceback is what matters). Each carries its own
+    [truncated N chars] marker — after the kept text for a head cut,
+    on its own line before the kept text for a tail cut.
+    """
+    if len(text) <= limit:
+        return text
+    dropped = len(text) - limit
+    if keep_end:
+        return f"\n[truncated {dropped} chars]\n{text[-limit:]}"
+    return f"{text[:limit]}\n[truncated {dropped} chars]"
+
+
 @mcp.tool()
 def run_tests() -> str:
     """Run the testbed's eval script; report exit code and output tail.
@@ -908,10 +939,14 @@ def run_command(command: str, workdir: str = ".") -> str:
     """Run a shell command in the testbed; exit code, stdout, stderr.
 
     workdir is confined to the testbed (relative to it). Returns
-    "Exit code: N", a blank line, then STDOUT: and STDERR: sections;
-    the whole report goes through the output cap. A timeout is a
-    normal observation ("Timed out after N s" plus the partial
-    sections), not a tool error.
+    "Exit code: N", a blank line, then STDOUT: and STDERR: sections.
+    Each section is capped at half OUTPUT_CAP — stdout keeps its first
+    characters, stderr its LAST ones, each with its own truncation
+    marker — so a long stdout can never push the error section out;
+    the exit-code line and both labels always survive, and the
+    not-captured-bytes marker stays last. A timeout is a normal
+    observation ("Timed out after N s" plus the partial sections),
+    not a tool error.
     """
     if not command:
         raise ToolError("command must not be empty")
@@ -919,6 +954,7 @@ def run_command(command: str, workdir: str = ".") -> str:
     dir_display = backend.confine(workdir)
     if not backend.is_dir(dir_display):
         raise ToolError(f"not a directory: {dir_display}")
+    limit = OUTPUT_CAP // 2
 
     def _sections(out: str, err: str) -> str:
         # The section CLOSER strips trailing line terminators (CR and
@@ -926,21 +962,28 @@ def run_command(command: str, workdir: str = ".") -> str:
         # at the end of the report.
         stripped_out = out.rstrip("\r\n")
         stripped_err = err.rstrip("\r\n")
-        return f"STDOUT:\n{stripped_out}\n\nSTDERR:\n{stripped_err}"
+        return (
+            f"STDOUT:\n"
+            f"{_cap_section(stripped_out, limit, keep_end=False)}\n\n"
+            f"STDERR:\n"
+            f"{_cap_section(stripped_err, limit, keep_end=True)}"
+        )
 
     try:
         result = backend.run_shell(command, dir_display, COMMAND_TIMEOUT_S)
     except CommandTimeout as exc:
         head = f"Timed out after {COMMAND_TIMEOUT_S:g} s"
-        body = _cap_output(f"{head}\n\n{_sections(exc.stdout, exc.stderr)}")
+        body = f"{head}\n\n{_sections(exc.stdout, exc.stderr)}"
+        # The dropped-bytes marker goes AFTER the section caps so it
+        # can never be swallowed by them.
         return body + _dropped_marker(exc.dropped_bytes)
-    body = _cap_output(
+    report = (
         f"Exit code: {result.exit_code}\n\n"
         f"{_sections(result.stdout, result.stderr)}"
     )
-    # The marker goes AFTER the character cap so it can never be
-    # swallowed by it.
-    return body + _dropped_marker(result.dropped_bytes)
+    # The dropped-bytes marker goes AFTER the section caps so it can
+    # never be swallowed by them.
+    return report + _dropped_marker(result.dropped_bytes)
 
 
 @mcp.tool()

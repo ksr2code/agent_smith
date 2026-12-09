@@ -839,7 +839,9 @@ def test_run_command_cap_marker(
     # Catches: an uncapped command report.
     monkeypatch.setattr(sweb, "OUTPUT_CAP", 10)
     out = run_command("echo aaaaaaaaaaaaaaaaaaaa", ".")
-    assert out.splitlines()[-1].startswith("[truncated ")
+    # 20 output characters, first 5 kept: the STDOUT section carries
+    # the marker with the exact dropped count.
+    assert "[truncated 15 chars]" in out.splitlines()
 
 
 def test_run_command_no_api_key_forwarded(
@@ -1287,8 +1289,11 @@ def test_backend_run_timeout_descendant_setsid_does_not_hang(
     )
     started = time.monotonic()
     try:
-        with pytest.raises(sweb.CommandTimeout):
+        with pytest.raises(sweb.CommandTimeout) as excinfo:
             backend.run(["bash", str(script)], str(testbed), None, 1.0)
+        # Strengthened: the output printed BEFORE the detach survives
+        # the bounded drain (an empty capture is the old bug).
+        assert "go" in excinfo.value.stdout
     finally:
         pid_file = testbed / "pid.txt"
         if pid_file.exists():
@@ -1382,6 +1387,64 @@ def test_backend_run_exact_cap_zero_dropped(
     )
     assert result.dropped_bytes == 0
     assert len(result.stdout) == 100_000
+
+
+# --- capture fixes (tidy round, commit A) ------------------------------
+
+
+def test_backend_run_captures_output_before_descendant_holds_pipe(
+    testbed: Path,
+) -> None:
+    backend = sweb.get_backend()
+    script = testbed / "marker.sh"
+    script.write_text(
+        "echo MARKER_BEFORE_DETACH\n"
+        "/usr/bin/python3 -c 'import time; time.sleep(2)' &\n"
+        "echo after\n",
+        encoding="utf-8",
+    )
+    result = backend.run(["bash", str(script)], str(testbed), None, 10.0)
+    # The pipe is held open by the backgrounded python: a blocking
+    # full-chunk read would strand the first bytes in its buffer and
+    # the abandoned reader would return an EMPTY output.
+    assert result.exit_code == 0
+    assert "MARKER_BEFORE_DETACH" in result.stdout
+    assert "after" in result.stdout
+
+
+def test_backend_run_timeout_wins_over_strict(testbed: Path) -> None:
+    backend = sweb.get_backend()
+    with pytest.raises(sweb.CommandTimeout):
+        backend.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; sys.stdout.buffer.write(b'a\\xffb'); "
+                    "sys.stdout.buffer.flush(); "
+                    "import time; time.sleep(5)"
+                ),
+            ],
+            str(testbed),
+            None,
+            1.0,
+            strict=True,
+        )
+
+
+def test_run_command_stderr_survives_long_stdout(
+    testbed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sweb, "OUTPUT_CAP", 100)
+    out = run_command(
+        "i=0; while [ $i -lt 500 ]; do printf x; i=$((i+1)); done;"
+        " printf '\\n'; echo TRACEBACK_LAST_LINE >&2",
+        ".",
+    )
+    lines = out.splitlines()
+    assert lines[0] == "Exit code: 0"  # the exit-code line survives
+    assert "STDOUT:" in lines and "STDERR:" in lines  # labels survive
+    assert any(line == "TRACEBACK_LAST_LINE" for line in lines)
 
 
 # --- tool edge cases from review (commit B) -----------------------------
