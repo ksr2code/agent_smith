@@ -1,67 +1,7 @@
 """Code extraction from model replies (T16, ADR-0004).
-
-Pure functions: no I/O, no network. `extract_code(text)` applies a
-priority ladder over the action formats the model fleet emits and
-normalizes every tool-call dialect to one executable line,
-`result = name(**args)`.
-
-Ladder, first match wins, matches are found inside surrounding prose:
-
-1. closed python-tagged fence (```python / ```python3 / ```py, any
-   case, optional spaces after the marker) -> ok; uniformly-indented
-   content is dedented (common prefix only, relative structure kept)
-2. unclosed python-tagged fence (reply cut mid-block, e.g. by
-   max_tokens) -> malformed; the partial code is retained and the
-   truncation is reported
-3. closed plain fence without a language tag -> ok, dedented the same
-   way. Parity rule: a tagged fence's closing line never anchors a
-   plain-fence match — the scan steps over whole tagged fences, so
-   the first genuine plain fence wins and a lone tagged fence is
-   no_block
-4. Hermes `<tool_call>` JSON object with "name" and "arguments" ->
-   ok; trailing commas OUTSIDE string literals are repaired (the
-   repair is string-aware) and every repair is reported
-5. Anthropic `<invoke>`/`<parameter>` XML (optional `antml:` prefix
-   on the tags, single- or double-quoted names) -> ok; parameter
-   values are entity-decoded (html.unescape), then string values that
-   are pure integers or floats are coerced to numbers — every
-   coercion is reported
-6. ReAct `Action:` / `Action Input:` lines -> ok when the Action
-   Input parses to a JSON object (dict); the input may span multiple
-   lines (the first JSON value wins, trailing prose is ignored); a
-   non-dict Action Input is malformed
-
-A fence is a run of three or more backticks; a fence line is a line
-that starts (after optional whitespace) with such a run, and the rest
-of the line is its info string. Only a
-fence line opens or closes a block — a marker in the middle of a
-line of code or prose never does. For python-tagged and plain blocks
-alike the closer is the first fence line at which the content before
-it lexes as complete Python (tokenize: an unterminated string or
-bracket, or an indentation error, means "not complete"); if no fence
-line does, the first fence line closes the block as before, and a
-reply with no fence line after the opening leaves the block
-unclosed. The opener's run length is not required of the closing
-line: a shorter bare fence line (e.g. three backticks) inside a
-block opened with four backticks still closes it, so a bare fence
-line cannot appear as literal code outside a string. Earlier plain
-or foreign-tagged blocks are skipped whole
-(their next fence line is their closer), so they neither hide a
-later python-tagged opening nor anchor a plain-fence match.
-
-An empty block (closed, or cut off before any content) is malformed
-with no salvageable code in every fence shape. An unclosed XML
-`<parameter>` tag is malformed naming the parameter (a parameter
-body never spans another parameter opening tag), and an unclosed
-`<invoke>` block is malformed. A call name that is not a Python
-identifier, or is a Python keyword, is malformed in every tool-call
-dialect; so are non-finite numbers (NaN/Infinity) inside the
-arguments — every dialect funnels through one shared builder that
-applies the name check, then the non-finite check, then the
-normalization, so no dialect can forget a check. Repairs are never
-silent: each repair or coercion appends a note to `explanation`.
-Fences tagged with other languages and other unrecognized shapes
-yield `no_block` (nothing to extract).
+Priority ladder over the fleet's action formats (python/plain fences,
+Hermes JSON, Anthropic XML, ReAct) -> one executable
+`result = name(**args)` line; repairs are never silent.
 """
 
 import html
@@ -77,10 +17,9 @@ from typing import Literal
 
 Status = Literal["ok", "no_block", "malformed"]
 
-# A fence line: optional leading whitespace, a run of three or more
-# backticks, then the info string (the rest of the line). The brace
-# quantifier keeps the whole run out of the info string, so a fence
-# written with four or more backticks is still recognized.
+# A fence line: optional whitespace, a run of three or more backticks,
+# then the info string. The brace quantifier keeps the whole run out
+# of the info string, so 4+-backtick fences are still recognized.
 FenceLine = tuple[int, int, str]  # (marker start, line end, info)
 _FENCE_LINE = re.compile(r"^[ \t]*`{3,}(.*)$", re.MULTILINE)
 _PY_TAG = re.compile(r"python3|python|py", re.IGNORECASE)
@@ -98,8 +37,7 @@ _XML_PARAM_OPEN = re.compile(
 )
 _XML_PARAM = re.compile(
     r"<(?:antml:)?parameter\s+name=[\"']([^\"']+)[\"']>"
-    # Tempered body: a parameter pair's body never spans another
-    # parameter opening (or closing) tag.
+    # Tempered: a parameter body never spans another parameter tag.
     r"((?:(?!</?(?:antml:)?parameter).)*?)"
     r"</(?:antml:)?parameter>",
     re.DOTALL,
@@ -112,15 +50,7 @@ _FLOAT_LITERAL = re.compile(r"[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?")
 
 @dataclass(frozen=True)
 class ExtractionResult:
-    """Outcome of extracting executable code from a model reply.
-
-    status: "ok" (code holds executable content), "no_block" (no
-    recognized block in the text), or "malformed" (a recognized block
-    is damaged; code still carries the salvageable content when there
-    is any, e.g. a cut-off fence). explanation reports repairs,
-    coercions, or the failure reason; it is None when there is nothing
-    to report.
-    """
+    """Extraction outcome; "malformed" keeps salvageable code + a note."""
 
     status: Status
     code: str | None
@@ -147,17 +77,7 @@ def extract_code(text: str) -> ExtractionResult:
 
 
 def _py_fence(text: str) -> ExtractionResult | None:
-    """Closed python fence -> ok; unclosed or empty -> malformed.
-
-    The first python-tagged fence line decides: earlier plain or
-    foreign-tagged blocks are skipped whole (their next fence line is
-    their closer), so they never hide a later python block. If the
-    block closes, its content is the code; if the reply ends without
-    a fence line, the partial content is kept as malformed (prompts
-    demand one block per step, so we never skip ahead to a later
-    fence). An empty block in either shape is malformed with no
-    salvageable code.
-    """
+    """Closed -> ok; unclosed keeps partial; empty -> malformed."""
     lines = _fence_lines(text)
     i = 0
     while i < len(lines):
@@ -195,14 +115,7 @@ def _py_fence(text: str) -> ExtractionResult | None:
 
 
 def _plain_fence(text: str) -> ExtractionResult | None:
-    """Closed plain fence -> ok; parity-checked against tagged fences.
-
-    A tagged fence's closing line never anchors a plain-fence match:
-    the scan steps over whole tagged fences (opening fence line plus
-    its closer) before looking again, so the first GENUINE plain
-    fence wins. A lone tagged fence leaves nothing for this step.
-    The closer obeys the same fence-line/lexer rule as python blocks.
-    """
+    """Closed plain fence -> ok; tagged closers never anchor a match."""
     lines = _fence_lines(text)
     i = 0
     while i < len(lines):
@@ -246,14 +159,8 @@ def _select_closer(
     lines: list[FenceLine],
     opening: int,
 ) -> FenceLine | None:
-    """Pick the closing fence line for the block opened at `opening`.
-
-    The closer is the first fence line after the opening at which the
-    content before it lexes as complete Python — a marker in the
-    middle of a code line or a string literal is never a candidate.
-    If no candidate lexes complete, the FIRST candidate closes (the
-    legacy close-on-first-fence behavior). None means the reply ends
-    without any fence line after the opening: the block is unclosed.
+    """Closing fence line: first candidate whose prior content lexes
+    complete, else the first candidate; None = unclosed.
     """
     candidates = lines[opening + 1 :]
     content_start = lines[opening][1]
@@ -264,12 +171,7 @@ def _select_closer(
 
 
 def _lexes_complete(code: str) -> bool:
-    """True when `code` tokenizes as a complete Python fragment.
-
-    Tokenization is the bar, not compilation: TokenError (unterminated
-    string or bracket) or SyntaxError (covers IndentationError and
-    TabError) means the block continues past this fence line.
-    """
+    """Tokenizes as complete Python — the bar, not compilation."""
     try:
         for _ in tokenize.generate_tokens(io.StringIO(code).readline):
             pass
@@ -394,14 +296,7 @@ def _react(text: str) -> ExtractionResult:
 
 
 def _clean_block(raw: str) -> str:
-    """Dedent (common prefix only), then strip the outer whitespace.
-
-    dedent removes only the indentation every line shares, so a fence
-    nested in a list item extracts as clean top-level code while
-    relative structure is preserved. Whitespace-only lines are
-    ignored by dedent; an inconsistent tab/space mix falls back to a
-    plain strip.
-    """
+    """Dedent (shared prefix only), then strip the outer whitespace."""
     try:
         return textwrap.dedent(raw).strip()
     except ValueError:
@@ -409,13 +304,7 @@ def _clean_block(raw: str) -> str:
 
 
 def _repair_trailing_commas(raw: str) -> str:
-    """Drop `,` before `}`/`]`, but never inside string literals.
-
-    A small scanner tracks quote state (double or single, with
-    backslash-escape awareness); commas are only removed when both the
-    comma and the following non-whitespace character sit outside any
-    string, so string content survives byte-identically.
-    """
+    """Drop `,` before `}`/`]` only outside string literals."""
     chars: list[str] = []
     i = 0
     n = len(raw)
@@ -477,12 +366,7 @@ def _reject_non_finite() -> ExtractionResult:
 
 
 def _short(value: str) -> str:
-    """Well-formed repr(), at most 40 characters, ellipsis-marked.
-
-    Truncating the repr could cut an escape sequence in half and
-    produce a misleading explanation; truncating the raw string
-    FIRST keeps the repr well-formed.
-    """
+    """Truncate the raw string before repr() so escapes stay well-formed."""
     if len(repr(value)) <= 37:
         return repr(value)
     cut = len(value)
@@ -512,12 +396,7 @@ def _call_result(
     arguments: dict[str, object],
     explanation: str | None,
 ) -> ExtractionResult:
-    """The one ok-result builder shared by every tool-call dialect.
-
-    Applies, in order: the usable-name check (identifier, not a
-    keyword), the non-finite check over the arguments, then the
-    normalization — so a dialect cannot forget a check.
-    """
+    """Shared ok-builder: name, non-finite, normalize checks in order."""
     if not _usable_name(name):
         return _reject_name(name)
     if _find_non_finite(arguments):
@@ -528,9 +407,7 @@ def _call_result(
 
 
 def _normalize_call(name: str, arguments: dict[str, object]) -> str:
-    """Render the one canonical call line shared by every dialect.
-
-    repr() keeps the rendered literal Python-correct (True/False/None,
-    escaped newlines), which json.dumps would not guarantee.
+    """Render the canonical call line: repr() keeps literals
+    Python-correct (True/False/None, escaped newlines).
     """
     return f"result = {name}(**{arguments!r})"
