@@ -40,11 +40,17 @@ Option (b) (PROJECT_PLAN §2 ADR row 0009).
 - Pinned formats: `read_file` numbers lines cat -n style; the search
   tools print `/abs/path.py:<line> <content>`, sorted by path and
   line, capped at `SEARCH_HIT_CAP` hits. `search_code` rejects
-  nested variable repetition (a cheap guard, not a complete bound —
-  the backtracking engine has no timeout) and skips lines over
-  `SEARCH_LINE_CAP`, noted at the end. Lines split on the newline
-  only (one trailing CR stripped) so numbers match Python's; parsing
-  strips one leading BOM, parsing only.
+  nested variable repetition, and likewise an ambiguous quantified
+  alternation (alternatives where one can match a prefix of the
+  other, e.g. `(a|aa)+` — exponential backtracking on a single long
+  line wedges the event loop). The guard family covers the common
+  shapes but is not complete: exotic lookahead-constructed ambiguity
+  remains possible, and a hard wall would require a killable match
+  worker process, deliberately not built — the backtracking engine
+  has no timeout, so these guards are cheap, not complete. It also
+  skips lines over `SEARCH_LINE_CAP`, noted at the end. Lines split
+  on the newline only (one trailing CR stripped) so numbers match
+  Python's; parsing strips one leading BOM, parsing only.
 - Process capture: daemon reader threads drain the pipes to EOF,
   keeping `STREAM_CAP_BYTES` per stream and counting the rest in
   `dropped_bytes`; a timeout kills the process group, bounds the

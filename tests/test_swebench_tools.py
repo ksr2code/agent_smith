@@ -2045,6 +2045,59 @@ def test_search_code_accepts_useful_patterns(testbed: Path) -> None:
     assert search_code("(a+){3}") == "No matches found"
 
 
+def test_search_code_ambiguous_alternation_raises(testbed: Path) -> None:
+    # Catches: an ambiguous quantified alternation (e.g. (a|aa)+) whose
+    # exponential backtracking hangs the engine and wedges the event loop.
+    with pytest.raises(ToolError, match="ambiguous alternation"):
+        search_code("(a|aa)+b")
+
+
+def test_search_code_ambiguous_alternation_before_iteration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: the guard depending on the testbed contents (an empty
+    # testbed must still raise — the check fires before any file read).
+    monkeypatch.setenv("TESTBED_PATH", str(tmp_path))
+    with pytest.raises(ToolError, match="ambiguous alternation"):
+        search_code("(a|aa)+b")
+
+
+def test_search_code_ambiguous_alternation_shapes(testbed: Path) -> None:
+    # Catches: the ambiguity families (equal, nested, prefix, class, empty).
+    (testbed / "code.py").write_text("a = 1\n", encoding="utf-8")
+    for pattern in (
+        "(x|(x))+",
+        "((a|aa))+",
+        "(foo|foobar)+",
+        "(foo|[a-z])+",
+        "(a|)+",
+    ):
+        with pytest.raises(ToolError, match="ambiguous alternation"):
+            search_code(pattern)
+
+
+def test_search_code_disjoint_alternation_allowed(testbed: Path) -> None:
+    # Catches: the guard rejecting safe disjoint alternations.
+    (testbed / "code.py").write_text(
+        "foobar = 1\nfoo = 2\nbar = 3\n", encoding="utf-8"
+    )
+    display = (testbed / "code.py").as_posix()
+    out = search_code("(foo|bar)+").splitlines()
+    assert f"{display}:1 foobar = 1" in out
+    assert f"{display}:2 foo = 2" in out
+    assert f"{display}:3 bar = 3" in out
+    assert "code.py" in search_code("(a|b)+")  # works: matches, no error
+    assert search_code("(ab|ac)+") == "No matches found"
+
+
+def test_search_code_linear_or_fixed_alternation_allowed(
+    testbed: Path,
+) -> None:
+    # Catches: rejecting an alternation outside a variable repeat.
+    assert search_code("(a|aa)b") == "No matches found"
+    assert search_code("(a|aa){3}") == "No matches found"
+
+
 def test_search_code_skips_long_lines_and_notes_it(testbed: Path) -> None:
     # Catches: running the regex over unbounded line lengths.
     (testbed / "long.py").write_text(

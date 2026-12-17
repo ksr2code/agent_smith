@@ -738,6 +738,12 @@ def search_code(pattern: str, file_pattern: str = "*") -> str:
             "repeat inside another); the backtracking engine has no "
             "timeout — use a simpler pattern"
         )
+    if _has_ambiguous_alternation(parsed):
+        raise ToolError(
+            "the pattern has ambiguous alternation inside a repetition "
+            "(alternatives that can match the same text, e.g. (a|aa)+); "
+            "the backtracking engine has no timeout — use a simpler pattern"
+        )
     try:
         regex = re.compile(pattern)
     except re.error as exc:
@@ -878,6 +884,63 @@ def _has_nested_repetition(parsed: Any) -> bool:
                 walk(branch, inside_variable) for branch in av[1]
             ):
                 return True
+        return False
+
+    return walk(parsed, False)
+
+
+def _has_ambiguous_alternation(parsed: Any) -> bool:
+    """True when a variable-count repeat holds an ambiguous alternation."""
+
+    def lead(sub: Any) -> tuple[str, bool]:
+        """Leading literal chars of a branch; True when uncomparable."""
+        chars: list[str] = []
+        for op, av in sub:
+            name = getattr(op, "name", "")
+            if name == "LITERAL":
+                chars.append(chr(av))
+            elif name in ("SUBPATTERN", "ATOMIC_GROUP"):
+                inner, opaque = lead(av[-1])
+                chars.extend(inner)
+                if opaque:
+                    return "".join(chars), True
+            else:
+                # IN/ANY/CATEGORY/repeat/assert/branch: cannot compare.
+                return "".join(chars), True
+        return "".join(chars), False
+
+    def walk(sub: Any, inside_variable: bool) -> bool:
+        for op, av in sub:
+            name = getattr(op, "name", "")
+            if name in _REPEAT_OPS:
+                low, high, body = av
+                if walk(body, inside_variable or low != high):
+                    return True
+            elif name in (
+                "SUBPATTERN",
+                "ATOMIC_GROUP",
+                "ASSERT",
+                "ASSERT_NOT",
+            ):
+                if walk(av[-1], inside_variable):
+                    return True
+            elif name == "BRANCH":
+                branches = av[1]
+                if inside_variable and len(branches) >= 2:
+                    leads = [lead(branch) for branch in branches]
+                    # An empty or equal lead is a prefix of the other;
+                    # an uncomparable lead counts as overlapping.
+                    for i, (a, bad_a) in enumerate(leads):
+                        for b, bad_b in leads[i + 1 :]:
+                            if (
+                                bad_a
+                                or bad_b
+                                or a.startswith(b)
+                                or b.startswith(a)
+                            ):
+                                return True
+                if any(walk(branch, inside_variable) for branch in branches):
+                    return True
         return False
 
     return walk(parsed, False)
