@@ -283,7 +283,7 @@ print(re.compile("ab").fullmatch("ab") is not None)
 def test_removed_builtin(
     sandbox: SandboxProcess, name: str, code: str
 ) -> None:
-    # A missing builtin must fail by name, not by timeout or EOF on input.
+    # Check that each removed builtin raises a NameError that names it.
     result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
     assert result.status == "error", result
     assert result.error
@@ -292,7 +292,7 @@ def test_removed_builtin(
 
 
 def test_builtin_import_denied(sandbox: SandboxProcess) -> None:
-    # Direct calls to __import__ must obey the same rules as import statements.
+    # Also deny __import__('os'), the direct-call counterpart to import os.
     result = sandbox.execute(
         "__import__('os')", task_deadline=time.monotonic() + 30
     )
