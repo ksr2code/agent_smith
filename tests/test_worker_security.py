@@ -246,6 +246,70 @@ def _assert_import_denied(result: ExecutionResult) -> None:
     ), reason
 
 
+# --- Builtins - normal use, removed names and restricted calls ------------
+
+
+def test_allowed_builtins(sandbox: SandboxProcess) -> None:
+    # Keep ordinary builtins and re.compile usable when compile is removed.
+    code = """
+import re
+numbers = [3, 1, 2]
+print(len(numbers), sum(numbers), sorted(numbers))
+print(re.compile("ab").fullmatch("ab") is not None)
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.status == "ok", result.error
+    assert result.stdout == "3 6 [1, 2, 3]\nTrue\n"
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
+        ("eval", "eval('1 + 1')"),
+        ("exec", "exec('x = 1')"),
+        ("compile", "compile('1 + 1', '<test>', 'eval')"),
+        ("input", "input()"),
+        ("vars", "vars()"),
+        # Check names without launching a debugger or interactive help.
+        ("breakpoint", "breakpoint"),
+        ("help", "help"),
+        ("exit", "exit"),
+        ("quit", "quit"),
+        ("license", "license"),
+        ("credits", "credits"),
+        ("copyright", "copyright"),
+    ],
+)
+def test_removed_builtin(
+    sandbox: SandboxProcess, name: str, code: str
+) -> None:
+    # A missing builtin must fail by name, not by timeout or EOF on input.
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.status == "error", result
+    assert result.error
+    reason = result.error.strip().splitlines()[-1]
+    assert "NameError" in reason and name in reason, reason
+
+
+def test_builtin_import_denied(sandbox: SandboxProcess) -> None:
+    # Direct calls to __import__ must obey the same rules as import statements.
+    result = sandbox.execute(
+        "__import__('os')", task_deadline=time.monotonic() + 30
+    )
+    _assert_import_denied(result)
+
+
+def test_builtin_open_denied(sandbox: SandboxProcess) -> None:
+    # Reject paths outside the allowed directories before reading any data.
+    result = sandbox.execute(
+        "open('/etc/passwd')", task_deadline=time.monotonic() + 30
+    )
+    assert result.status == "error", result
+    assert result.error
+    reason = result.error.strip().splitlines()[-1]
+    assert "PermissionError" in reason, reason
+
+
 # --- Fixture flow for test_print_output_once -----------------------------
 # Dependencies: test_print_output_once -> sandbox -> config
 #
