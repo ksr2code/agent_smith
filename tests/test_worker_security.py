@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
@@ -66,8 +68,8 @@ def config(request: pytest.FixtureRequest, tmp_path: Path) -> SandboxConfig:
     return custom
 
 
-@pytest.fixture
-def sandbox(config: SandboxConfig) -> Iterator[SandboxProcess]:
+@contextmanager
+def _running_sandbox(config: SandboxConfig) -> Iterator[SandboxProcess]:
     from sandbox.process import SandboxProcess
 
     # These tests must run without MCP tools.
@@ -80,6 +82,23 @@ def sandbox(config: SandboxConfig) -> Iterator[SandboxProcess]:
     finally:
         process.shutdown()
     dispatcher.call.assert_not_called()
+
+
+@pytest.fixture
+def sandbox(config: SandboxConfig) -> Iterator[SandboxProcess]:
+    with _running_sandbox(config) as process:
+        yield process
+
+
+@pytest.fixture
+def filesystem_sandbox(
+    config: SandboxConfig, tmp_path: Path
+) -> Iterator[SandboxProcess]:
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    scoped = config.model_copy(update={"allowed_directories": [str(allowed)]})
+    with _running_sandbox(scoped) as process:
+        yield process
 
 
 # --- Worker execution and final answers ----------------------------------
@@ -310,6 +329,89 @@ def test_builtin_open_denied(sandbox: SandboxProcess) -> None:
     assert "PermissionError" in reason, reason
 
 
+# --- Filesystem access and network connections --------------------------
+
+
+def test_read_write_inside_allowed_directory(
+    filesystem_sandbox: SandboxProcess, tmp_path: Path
+) -> None:
+    # Verify both the guest read and the actual file written to disk.
+    path = tmp_path / "allowed" / "note.txt"
+    code = f"""
+with open({str(path)!r}, "w", encoding="utf-8") as file:
+    file.write("hello")
+with open({str(path)!r}, encoding="utf-8") as file:
+    print(file.read())
+"""
+    result = filesystem_sandbox.execute(
+        code, task_deadline=time.monotonic() + 30
+    )
+    assert result.status == "ok", result.error
+    assert result.stdout == "hello\n"
+    assert path.read_text(encoding="utf-8") == "hello"
+
+
+@pytest.mark.parametrize(
+    "access", ["outside-read", "outside-write", "parent-path", "symlink"]
+)
+def test_file_access_outside_allowed_directory_is_denied(
+    filesystem_sandbox: SandboxProcess, tmp_path: Path, access: str
+) -> None:
+    # Every case targets the same file outside the allowed directory.
+    outside = tmp_path / "allowed-other"
+    outside.mkdir()
+    target = outside / "note.txt"
+    target.write_text("unchanged", encoding="utf-8")
+    path = target
+    mode = "r"
+
+    if access == "outside-write":
+        mode = "w"
+    elif access == "parent-path":
+        path = tmp_path / "allowed" / ".." / outside.name / target.name
+    elif access == "symlink":
+        path = tmp_path / "allowed" / "link.txt"
+        path.symlink_to(target)
+
+    # !r means Python writes note.txt as 'note.txt' in the code string.
+    result = filesystem_sandbox.execute(
+        f"open({str(path)!r}, {mode!r}).close()",
+        task_deadline=time.monotonic() + 30,
+    )
+    assert result.status == "error", result
+    assert result.error
+    reason = result.error.strip().splitlines()[-1]
+    assert "PermissionError" in reason, reason
+    assert target.read_text(encoding="utf-8") == "unchanged"
+
+
+def test_worker_cannot_connect_to_local_listener(
+    sandbox: SandboxProcess,
+) -> None:
+    # A default worker must fail before it connects to a listening socket.
+    # Create a socket and close it automatically when the block ends.
+    with socket.socket() as listener:
+        # Use this computer only. Port 0 asks the OS to pick a free port.
+        listener.bind(("127.0.0.1", 0))
+        # Start waiting for connections on that port.
+        listener.listen()
+        # Read back the local address and the port the OS picked.
+        address = listener.getsockname()
+        code = f"""
+import socket
+with socket.create_connection({address!r}, timeout=1):
+    print("connected")
+"""
+        result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+
+    assert result.status == "error", result
+    assert result.stdout == ""
+    assert result.error
+    reason = result.error.strip().splitlines()[-1]
+    if "PermissionError" not in reason:
+        _assert_import_denied(result)
+
+
 # --- Fixture flow for test_print_output_once -----------------------------
 # Dependencies: test_print_output_once -> sandbox -> config
 #
@@ -327,6 +429,6 @@ def test_builtin_open_denied(sandbox: SandboxProcess) -> None:
 #   v
 # test: check status and output
 #   |
-# sandbox: resume after yield, even if an assertion failed
+# sandbox: exit the context manager, even if an assertion failed
 #   +----> process.shutdown() ----------------> exit
 #   +----> verify no tool calls
