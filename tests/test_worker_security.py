@@ -1,0 +1,268 @@
+"""T06 sandbox checks through the public process API."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import TYPE_CHECKING
+from unittest.mock import Mock
+
+import pytest
+
+from models import SandboxConfig
+
+if TYPE_CHECKING:
+    from sandbox.process import ExecutionResult, SandboxProcess
+
+
+# The subject lists 16 top-level modules and four submodule rules.
+DEFAULT_ROOTS = (
+    "math",
+    "collections",
+    "itertools",
+    "re",
+    "json",
+    "typing",
+    "functools",
+    "operator",
+    "heapq",
+    "bisect",
+    "copy",
+    "string",
+    "random",
+    "datetime",
+    "array",
+    "cmath",
+)
+WILDCARDS = {"math.*", "collections.*", "typing.*", "datetime.*"}
+
+
+# --- Fixtures ------------------------------------------------------------
+
+
+@pytest.fixture
+def config(request: pytest.FixtureRequest, tmp_path: Path) -> SandboxConfig:
+    from sandbox.config import load_config
+
+    cfg = load_config(None)
+    # request.param lists rules to remove. An empty tuple keeps them all.
+    excluded = getattr(request, "param", ())
+    if not excluded:
+        return cfg
+
+    # Remove rules from a copy, then reload it through the JSON loader.
+    data = cfg.model_dump()
+    data["authorized_imports"] = [
+        name for name in cfg.authorized_imports if name not in excluded
+    ]
+    path = tmp_path / "sandbox.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    custom = load_config(path)
+    # Fail before startup if the loader silently restores a removed rule.
+    assert custom.authorized_imports == data["authorized_imports"]
+    return custom
+
+
+@pytest.fixture
+def sandbox(config: SandboxConfig) -> Iterator[SandboxProcess]:
+    from sandbox.process import SandboxProcess
+
+    # These tests must run without MCP tools.
+    dispatcher = Mock(spec_set=["call"])
+    process = SandboxProcess(config, [], dispatcher)
+    try:
+        process.start()
+        # The test uses this manager until pytest resumes cleanup below.
+        yield process
+    finally:
+        process.shutdown()
+    dispatcher.call.assert_not_called()
+
+
+# --- Worker execution and final answers ----------------------------------
+
+
+def test_print_output_once(sandbox: SandboxProcess) -> None:
+    # Catch lost output or duplication when the final result arrives.
+    result = sandbox.execute(
+        "print('hello')", task_deadline=time.monotonic() + 30
+    )
+    assert result.status == "ok"
+    assert result.stdout == "hello\n"
+
+
+def test_first_final_answer_wins(sandbox: SandboxProcess) -> None:
+    # The first answer must survive a second submission attempt.
+    code = """
+try:
+    final_answer("first")
+except BaseException:
+    pass
+final_answer("second")
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.status == "final"
+    assert result.final_answer == "first"
+
+
+# --- Check the configuration only (no worker started) --------------------
+
+
+def test_default_import_rules(config: SandboxConfig) -> None:
+    # Check all 21 rules for missing, extra or duplicate entries.
+    # The subject (p. 16) specifies 16 top-level modules and 4 wildcards.
+    # The team added _strptime so datetime.strptime can parse date strings.
+    expected = {*DEFAULT_ROOTS, *WILDCARDS, "_strptime"}
+    assert set(config.authorized_imports) == expected
+    assert len(config.authorized_imports) == len(expected)
+
+
+# --- Start the worker to verify that the import rules take effect --------
+# --- Worker check 1/3 - import all 16 modules in DEFAULT_ROOTS -----------
+
+
+@pytest.mark.parametrize("module", DEFAULT_ROOTS)
+def test_default_import(sandbox: SandboxProcess, module: str) -> None:
+    # Verify the worker can import and use each top-level module.
+    code = f"import {module}\nprint({module}.__name__)"
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.status == "ok", result.error
+    assert result.stdout == f"{module}\n"
+
+
+# --- Worker check 2/3 - change math and collections.* rules --------------
+
+
+@pytest.mark.parametrize(
+    ("config", "code", "allowed"),
+    [
+        pytest.param((), "import math", True, id="default-math"),
+        pytest.param(
+            ("math", "math.*"), "import math", False, id="removed-math"
+        ),
+        pytest.param((), "import collections.abc", True, id="wildcard"),
+        pytest.param(
+            ("collections.*",), "import collections", True, id="root-only"
+        ),
+        pytest.param(
+            ("collections.*",),
+            "import collections.abc",
+            False,
+            id="no-wildcard",
+        ),
+        pytest.param(
+            ("collections.*",),
+            "from collections import abc",
+            False,
+            id="no-wildcard-from",
+        ),
+    ],
+    # Pass the first column to the config fixture as request.param.
+    indirect=["config"],
+)
+def test_import_follows_config(
+    sandbox: SandboxProcess, code: str, allowed: bool
+) -> None:
+    # Run the same import with and without the matching rule.
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    if allowed:
+        assert result.status == "ok", result.error
+    else:
+        _assert_import_denied(result)
+
+
+# --- Worker check 3/3 - parse a date using _strptime ---------------------
+
+
+def test_strptime_compatibility(sandbox: SandboxProcess) -> None:
+    # CPython loads _strptime when datetime.strptime parses a date.
+    code = """
+from datetime import datetime
+print(datetime.strptime("2026-12-17", "%Y-%m-%d").year)
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.status == "ok", result.error
+    assert result.stdout == "2026\n"
+
+
+# --- Worker imports - allowed and denied examples ------------------------
+
+
+def test_allowed_imports(sandbox: SandboxProcess) -> None:
+    # Check a direct import, a named function and an allowed submodule.
+    code = """
+import math
+from json import loads
+import collections.abc
+print(math.isqrt(16), loads("42"), isinstance([], collections.abc.Sequence))
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.status == "ok", result.error
+    assert result.stdout == "4 42 True\n"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # Cached modules must still obey the allowlist.
+        "import os",
+        "from os import path",
+        # Deny access to network, process and interpreter APIs.
+        "import socket",
+        "import subprocess",
+        "import sys",
+        # The json rule allows the package only, not json.tool.
+        "import json.tool",
+        "from json import tool",
+        # Reject relative imports even when the target is allowed.
+        "__package__ = 'collections'\nfrom . import abc",
+    ],
+)
+def test_denied_imports(sandbox: SandboxProcess, code: str) -> None:
+    # A denied import must report an error without killing the worker.
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    _assert_import_denied(result)
+
+
+def _assert_import_denied(result: ExecutionResult) -> None:
+    # Verify that the sandbox explicitly denied the import.
+    assert result.status == "error", result
+    assert result.error
+    assert "ModuleNotFoundError" not in result.error
+    assert "no known parent package" not in result.error
+    assert "SyntaxError" not in result.error
+
+    # The last line must mention "import" or "module" and indicate denial.
+    reason = result.error.strip().splitlines()[-1]
+    assert re.search(r"import|module", reason, re.IGNORECASE), reason
+    assert re.search(
+        r"denied|blocked|forbidden|not allowed|not authorized|"
+        r"not permitted|disallowed|unauthorized|not (?:in|on) .*allowlist",
+        reason,
+        re.IGNORECASE,
+    ), reason
+
+
+# --- Fixture flow for test_print_output_once -----------------------------
+# Dependencies: test_print_output_once -> sandbox -> config
+#
+# pytest main process                           worker subprocess
+# -------------------                           -----------------
+# config: return the default settings
+#   |
+# sandbox: process.start() -------------------> start with those settings
+#   | <--------------------------------------- ready
+#   |
+# sandbox: yield process (pause the fixture)
+#   |
+# test: sandbox.execute(...) ----------------> run print('hello')
+#   | <--------------------------------------- return status and output
+#   v
+# test: check status and output
+#   |
+# sandbox: resume after yield, even if an assertion failed
+#   +----> process.shutdown() ----------------> exit
+#   +----> verify no tool calls
