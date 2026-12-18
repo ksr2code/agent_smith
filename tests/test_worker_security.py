@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import socket
+import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -188,6 +189,52 @@ except BaseException:
     assert result.final_answer == "saved"
     assert result.stdout == "caught\n"
     assert result.error is None
+
+
+# --- Resource limits and recovery ---------------------------------------
+
+
+def test_timeout_keeps_output_and_resets_state(config: SandboxConfig) -> None:
+    # The parent should stop the loop after about 6 seconds.
+    # The protocol adds 5 seconds of grace to the 1-second limit.
+    limited = config.model_copy(update={"max_execution_time_seconds": 1})
+    code = "marker = 7\nprint(marker, flush=True)\nwhile True: pass"
+    with _running_sandbox(limited) as process:
+        # Both runs share this 30-second deadline.
+        deadline = time.monotonic() + 30
+        result = process.execute(code, task_deadline=deadline)
+        assert result.status == "timeout", result.error
+        assert time.monotonic() < deadline
+        assert result.stdout == "7\n"
+        assert result.error and "variables were reset" in result.error.lower()
+
+        # The next worker must run new code without the old marker.
+        probe = """
+try:
+    print(marker)
+except NameError:
+    print("fresh")
+"""
+        recovered = process.execute(probe, task_deadline=deadline)
+        assert recovered.status == "ok", recovered.error
+        assert recovered.stdout == "fresh\n"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Test RLIMIT_AS on Linux")
+def test_memory_limit_and_recovery(config: SandboxConfig) -> None:
+    # A single oversized allocation must raise MemoryError in the worker.
+    limited = config.model_copy(update={"max_memory_mb": 256})
+    code = f"bytearray({limited.max_memory_mb + 1} * 1024 * 1024)"
+    with _running_sandbox(limited) as process:
+        deadline = time.monotonic() + 30
+        result = process.execute(code, task_deadline=deadline)
+        assert result.status == "error", result.error
+        assert result.error and "MemoryError" in result.error
+
+        # The same manager must still accept the next request.
+        recovered = process.execute("print(7)", task_deadline=deadline)
+        assert recovered.status == "ok", recovered.error
+        assert recovered.stdout == "7\n"
 
 
 # --- Check the configuration only (no worker started) --------------------
