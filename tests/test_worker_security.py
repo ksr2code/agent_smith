@@ -588,10 +588,13 @@ def count(item):
 item = Item()
 print(item.__class__.__name__, count(item))
 print(isinstance(__name__, str))
+print(__name__)
 """
     result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
     assert result.status == "ok", result.error
-    assert result.stdout == "count\nItem 3\nTrue\n"
+    output = result.stdout.splitlines()
+    assert output[:3] == ["count", "Item 3", "True"]
+    assert len(output) == 4 and output[3].strip()
 
 
 def test_public_attribute_helpers(sandbox: SandboxProcess) -> None:
@@ -806,7 +809,7 @@ string.Formatter().format('{0._count}', Item())
         # ❌ get_type_hints
         (
             "typing",
-            "def f() -> 'int':\n    return 1\ntyping.get_type_hints(f)",
+            "def f() -> 'int': return 1\ntyping.get_type_hints(f, {}, {})",
         ),
         # ❌ ForwardRef
         (
@@ -817,10 +820,35 @@ def f() -> typing.ForwardRef('int'):
 typing.get_type_hints(f)
 """,
         ),
-        # ❌ types.CodeType
+        # ❌ ForwardRef evaluation
+        ("typing", "typing.ForwardRef('int')._evaluate({}, {}, frozenset())"),
+        # ❌ Direct calls. A missing-argument TypeError must fail the test.
         ("typing", "typing.types.CodeType()"),
-        # ❌ types.FunctionType
         ("typing", "typing.types.FunctionType()"),
+        # Copy a harmless function's code and run the copy.
+        # ❌ types.CodeType
+        (
+            "typing",
+            """
+def seven():
+    return 7
+
+copied = typing.types.CodeType.replace(seven.__code__)
+print(typing.types.FunctionType(copied, {})())
+""",
+        ),
+        # Reuse the original code to test function creation on its own.
+        # ❌ types.FunctionType
+        (
+            "typing",
+            """
+def seven():
+    return 7
+
+copy_of_seven = typing.types.FunctionType(seven.__code__, {})
+print(copy_of_seven())
+""",
+        ),
     ],
 )
 def test_module_proxy_blocks_restricted_reads_and_all_writes_and_deletes(
