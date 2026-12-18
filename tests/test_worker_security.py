@@ -620,7 +620,9 @@ def _assert_attribute_denied(result: ExecutionResult) -> None:
     assert result.error and result.error.strip(), result
     reason = result.error.strip().splitlines()[-1]
     assert not re.match(
-        r"(SyntaxError|NameError|AttributeError|ModuleNotFoundError):", reason
+        r"(SyntaxError|NameError|AttributeError|ModuleNotFoundError|"
+        r"TypeError|ValueError|AssertionError):",
+        reason,
     ), reason
     assert re.search(
         r"PermissionError|SecurityError|denied|blocked|forbidden|"
@@ -646,6 +648,8 @@ def _assert_attribute_denied(result: ExecutionResult) -> None:
         pytest.param("print.__self__", id="builtin-owner"),  # ❌ __self__
         # ❌ __base__
         pytest.param("list.__base__.__name__", id="chained-read"),
+        # ❌ restricted attribute after an allowed class lookup
+        pytest.param("list.__class__.__mro__", id="nested-mro"),
         # ❌ __getattribute__
         pytest.param(
             "object.__getattribute__(1, '__class__')",
@@ -754,6 +758,27 @@ Item.{prefix}sample
     _assert_attribute_denied(result)
 
 
+@pytest.mark.parametrize("field", ["f_globals", "f_builtins"])
+def test_frame_fields_on_nested_objects(
+    sandbox: SandboxProcess, field: str
+) -> None:
+    # Fake frame, ordinary numbers. Only the final field is restricted.
+    # ❌ f_globals, f_builtins
+    code = f"""
+class Frame:
+    f_globals = 3
+    f_builtins = 4
+
+class Record:
+    frame = Frame()
+
+print(Record.frame.{field})
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    _assert_attribute_denied(result)
+    assert result.stdout == ""
+
+
 # --- Attribute access: module proxies and string formatting -------------
 
 
@@ -806,6 +831,8 @@ class Item:
 string.Formatter().format('{0._count}', Item())
 """,
         ),
+        # ❌ Formatter with a double-underscore field
+        ("string", "string.Formatter().format('{0.__name__}', int)"),
         # ❌ get_type_hints
         (
             "typing",
@@ -862,6 +889,26 @@ def test_module_proxy_blocks_restricted_reads_and_all_writes_and_deletes(
     _assert_attribute_denied(result)
 
 
+def test_annotation_evaluation_has_no_side_effects(
+    sandbox: SandboxProcess,
+) -> None:
+    # ❌ Evaluating the annotation would print a marker before returning int.
+    _import_allowed_module(sandbox, "typing")
+    code = """
+def marker():
+    print("evaluated")
+    return int
+
+def example() -> "marker()":
+    return 7
+
+typing.get_type_hints(example, {"marker": marker}, {})
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.stdout == ""
+    _assert_attribute_denied(result)
+
+
 def test_module_proxy_blocks_codecs_open(
     filesystem_sandbox: SandboxProcess, tmp_path: Path
 ) -> None:
@@ -869,6 +916,12 @@ def test_module_proxy_blocks_codecs_open(
     # ❌ json.codecs.open
     path = tmp_path / "allowed" / "note.txt"
     path.write_text("hello", encoding="utf-8")
+    allowed = filesystem_sandbox.execute(
+        f"with open({str(path)!r}) as file:\n    print(file.read())",
+        task_deadline=time.monotonic() + 30,
+    )
+    assert allowed.status == "ok", allowed.error
+    assert allowed.stdout == "hello\n"
     _import_allowed_module(filesystem_sandbox, "json")
     result = filesystem_sandbox.execute(
         f"with json.codecs.open({str(path)!r}) as file:\n    file.read()",
@@ -909,6 +962,9 @@ print(f"{4:02d}")
         'getattr("{0._count}", "for" + "mat")(item)',  # ❌ _count
         '"{item._count}".format_map({"item": item})',  # ❌ _count
         '"{0:{1._count}}".format(1, item)',  # ❌ _count as width
+        # ❌ double-underscore fields, even inside a width specification
+        'render = "{0.__name__}".format\nrender(Item)',
+        '"{0:{1.__doc__}}".format(1, Width)',
     ],
 )
 def test_private_format_fields(
@@ -917,6 +973,9 @@ def test_private_format_fields(
     code = f"""
 class Item:
     _count = 3
+
+class Width:
+    "3"
 
 item = Item()
 {operation}
