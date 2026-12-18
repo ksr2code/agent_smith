@@ -1,11 +1,15 @@
 """Tests for the MBPP run_tests tool (T11): grader-exact source
-assembly, subprocess isolation, bounded capture, orphan cleanup.
+assembly, subprocess isolation, bounded capture and abandonment,
+orphan cleanup.
 """
 
 import json
 import os
+import signal
+import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -158,3 +162,70 @@ def test_no_orphan_processes_after_exit() -> None:
         time.sleep(0.05)
     else:
         raise AssertionError(f"descendant {pid} survived the call")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="process-group check")
+def test_abandoned_capture_keeps_output_and_says_so(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: a leaked session leader wiping the already-read output.
+    monkeypatch.setattr(mcp_tools_mbpp, "DRAIN_GRACE_S", 0.3)
+    pid_file = tmp_path / "leaked.pid"
+    code = (
+        "import os, subprocess\n"
+        "child = subprocess.Popen(['sleep', '30'], start_new_session=True)\n"
+        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+        "print(child.pid, flush=True)\n"
+        "print('hello', flush=True)\n"
+    )
+    try:
+        out = json.loads(run_tests(code, []))
+    finally:
+        if pid_file.exists():
+            try:
+                os.kill(
+                    int(pid_file.read_text(encoding="utf-8")),
+                    signal.SIGKILL,
+                )
+            except (ProcessLookupError, ValueError):
+                pass
+    assert out["success"] is True
+    assert "hello" in out["output"]
+    assert out["output"].endswith(mcp_tools_mbpp._ABANDONED_MARKER)
+
+
+def test_group_killed_when_wait_interrupted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: an interrupt mid-wait orphaning the candidate process.
+    created = []
+    real_popen = subprocess.Popen
+
+    def recording_popen(*args: object, **kwargs: object) -> object:
+        proc = real_popen(*args, **kwargs)  # type: ignore[arg-type]
+        created.append(proc)
+        return proc
+
+    real_wait = subprocess.Popen.wait
+    raised = [False]
+
+    def raising_wait(self: subprocess.Popen, timeout: object = None) -> int:
+        if not raised[0]:
+            raised[0] = True
+            raise KeyboardInterrupt
+        return real_wait(self, timeout)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(subprocess.Popen, "wait", raising_wait)
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
+    survived: bool | None = None
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            run_tests("import time\ntime.sleep(30)\n", [])
+        survived = created[0].poll() is None
+    finally:
+        for proc in created:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    assert survived is False, "the candidate survived the KeyboardInterrupt"
