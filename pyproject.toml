@@ -18,10 +18,11 @@ dependencies = [
 sandbox = "sandbox.cli:main"
 
 [tool.hatch.build.targets.wheel]
-# models.py (T02, verbatim grader contract) and solution_io.py (T03)
-# are installed via py-modules; both land at the repo root (ADR-0010).
-packages = ["sandbox", "agent", "llm", "mcp_client"]
-py-modules = ["models", "solution_io"]
+# Include the packages and shared root modules in the wheel (ADR-0010).
+only-include = [
+    "sandbox", "agent", "llm", "mcp_client",
+    "models.py", "solution_io.py", "contracts.py",
+]
 
 [tool.ruff]
 line-length = 79
@@ -36,7 +37,7 @@ disallow_untyped_defs = true
 # solution_io.py is OUR typed code and must be type-checked;
 # models.py stays out (provenance verbatim copy, excluded from our
 # style surface like the moulinette itself).
-files = ["sandbox", "agent", "llm", "mcp_client", "solution_io.py"]
+files = ["sandbox", "agent", "llm", "mcp_client", "solution_io.py", "contracts.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
