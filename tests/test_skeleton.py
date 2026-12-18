@@ -1,9 +1,6 @@
-"""Smoke tests for the T01 repository skeleton (packages + template).
+"""Smoke tests for the T01 skeleton (packages + sandbox template).
 
-A real suite, not an empty one: pytest exits 5 when it collects
-nothing, and the project baseline must be a green exit-0 run. Each
-test discriminates: it fails if a package loses its docstring or the
-sandbox template drifts from the subject's default shape.
+pytest exits 5 on zero tests; the baseline must stay green.
 """
 
 import json
@@ -12,8 +9,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE_PATH = REPO_ROOT / "sandbox_template.json"
 
-# The exact allowlist: the subject's 20 default entries plus the one
-# documented addition (_strptime, see ADR-0005 when it lands).
+# The subject's exact allowlist: its 20 defaults plus _strptime.
 EXPECTED_IMPORTS = {
     "math",
     "math.*",
@@ -73,15 +69,14 @@ def test_sandbox_template_matches_subject_defaults() -> None:
         "max_execution_time_seconds",
         "max_memory_mb",
     }
-    # Exact membership, not a count: any stray, missing or replaced
-    # entry must fail (a count passes for any 21 strings). No
-    # duplicates smuggled in alongside the full set.
+    # Exact membership + no duplicates: a bare count would pass for
+    # any 21 strings.
     imports = data["authorized_imports"]
     assert set(imports) == EXPECTED_IMPORTS
     assert len(imports) == len(set(imports))
     assert data["allowed_directories"] == ["/testbed", "/tmp/agent"]
-    # Ints, not floats: JSON 30.0 parses as float and 30.0 == 30 is
-    # True, but the Pydantic model later wants int fields.
+    # Ints, not floats: JSON 30.0 == 30 is True, but the model later
+    # wants int fields.
     assert isinstance(data["max_execution_time_seconds"], int)
     assert isinstance(data["max_memory_mb"], int)
     assert data["max_execution_time_seconds"] == 30

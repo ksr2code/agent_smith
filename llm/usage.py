@@ -1,11 +1,7 @@
-"""Post-hoc usage sanity checks against the visible reply (T15).
+"""Post-hoc usage sanity check against the visible reply (T15).
 
-Providers can under-report usage or hide reasoning tokens from the
-counters while burning them server-side. Comparing the reported
-output tokens with the visible reply length catches both directions
-of divergence; the check runs once per model at real-call time and
-the outcome is recorded in ``docs/log.md`` (deferred — real calls
-are out of scope for this dispatch).
+Reported-vs-implied token divergence catches under-reporting and
+hidden reasoning; see ``sanity_check_usage``.
 """
 
 from llm.client import LLMResponse
@@ -14,21 +10,12 @@ _DIVERGENCE_RATIO = 5.0
 
 
 def sanity_check_usage(text: str, usage: LLMResponse) -> str | None:
-    """Return a note when reported output tokens diverge >5x from
-    the visible reply length, else ``None``.
-
-    The implied token count is ``len(text) / 4``. A ratio above the
-    threshold in either direction means hidden reasoning (reported
-    far above visible) or under-reporting (visible far above
-    reported); an empty reply with reported tokens is the extreme
-    hidden-reasoning signature. The note names the canonical model
-    so the real-call log can be attributed.
-    """
+    """Note when reported output tokens diverge >5x from the reply."""
     output_tokens = usage.output_tokens
     implied = len(text) / 4.0
     if implied == 0.0:
-        # Empty reply: ANY reported output token is invisible work —
-        # the extreme hidden-reasoning signature.
+        # Empty reply: any reported token is invisible work (hidden
+        # reasoning signature).
         divergent = output_tokens > 0
         ratio_text = "infinite"
     elif output_tokens == 0:

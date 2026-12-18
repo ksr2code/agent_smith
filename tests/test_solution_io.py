@@ -50,8 +50,8 @@ def _two_step_solution() -> SolutionOutput:
 
 
 def test_round_trip_save_reload(tmp_path: Path) -> None:
-    # Discriminates: a saver that drops fields (compact dump) or the
-    # loader losing data on the way back — equality must hold.
+    # Discriminates: dropped fields (compact dump) or a lossy reload —
+    # equality must hold.
     sol = _two_step_solution()
     target = tmp_path / "nested" / "solution.json"
     save_solution(sol, target)
@@ -65,8 +65,7 @@ def test_round_trip_save_reload(tmp_path: Path) -> None:
 
 
 def test_load_task_dispatches_mbpp_by_task_id(tmp_path: Path) -> None:
-    # Discriminates: a loader that str()-ifies the int task_id or
-    # misroutes on the distinguishing keys (real task-11 shape).
+    # Discriminates: str()-ifying the int task_id or misrouting keys.
     data = {
         "task_id": 11,
         "task_definition": (
@@ -90,8 +89,8 @@ def test_load_task_dispatches_mbpp_by_task_id(tmp_path: Path) -> None:
 
 
 def test_load_task_dispatches_swebench_by_instance_id(tmp_path: Path) -> None:
-    # Discriminates: dispatch on the WRONG key (task_id present in a
-    # SWE-bench dump would be an input bug we must see, not mask).
+    # Discriminates: dispatching on the WRONG key (an input bug we must
+    # see, not mask).
     data = {
         "instance_id": "sympy__sympy-14711",
         "problem_statement": "vector add 0 error\n```python\r\nimport sympy",
@@ -110,8 +109,7 @@ def test_load_task_dispatches_swebench_by_instance_id(tmp_path: Path) -> None:
 
 
 def test_load_task_rejects_undispatchable_shape(tmp_path: Path) -> None:
-    # Discriminates: a loader that guesses a benchmark instead of
-    # failing loudly on a file it cannot identify.
+    # Discriminates: guessing a benchmark instead of failing loudly.
     path = tmp_path / "mystery.json"
     path.write_text(json.dumps({"foo": 1}), encoding="utf-8")
     with pytest.raises(ValueError) as exc:
@@ -121,7 +119,7 @@ def test_load_task_rejects_undispatchable_shape(tmp_path: Path) -> None:
 
 def test_load_task_rejects_both_keys(tmp_path: Path) -> None:
     # Discriminates: silent precedence when a file claims both
-    # benchmarks — that is a malformed dump, never a valid task.
+    # benchmarks (malformed dump, never a valid task).
     path = tmp_path / "ambiguous.json"
     path.write_text(
         json.dumps({"task_id": 11, "instance_id": "sympy__sympy-14711"}),
@@ -132,8 +130,8 @@ def test_load_task_rejects_both_keys(tmp_path: Path) -> None:
 
 
 def test_solution_rejects_int_task_id() -> None:
-    # Discriminates: "helpful" str coercion — the grader field is str
-    # (grader-notes); an int task_id must fail HERE, not at grading.
+    # Discriminates: "helpful" str coercion — the grader field is str;
+    # an int task_id must fail HERE, not at grading.
     with pytest.raises(ValidationError):
         SolutionOutput(
             task_id=282,
@@ -149,8 +147,8 @@ def test_solution_rejects_int_task_id() -> None:
 
 
 def test_totals_from_steps_matches_reported_totals() -> None:
-    # Discriminates: totals math that forgets retries in
-    # total_requests (2 steps + 2 retries = 4, not 2).
+    # Discriminates: totals math that forgets retries (2 steps + 2
+    # retries = 4, not 2).
     sol = _two_step_solution()
     totals = totals_from_steps(sol.steps)
     assert totals == (300, 45, 4)
@@ -162,8 +160,7 @@ def test_totals_from_steps_matches_reported_totals() -> None:
 
 
 def test_totals_from_empty_steps() -> None:
-    # Discriminates: summing without a start value (sum([]) is 0, but
-    # an implementation returning None or raising must fail here).
+    # Discriminates: a None-returning or raising empty-steps path.
     assert totals_from_steps([]) == (0, 0, 0)
 
 
@@ -172,10 +169,9 @@ def test_save_solution_atomic_on_write_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Discriminates: a failed write destroying the previous solution
-    # (SIGKILL / full disk inside the truncate+write window is a
-    # total loss per docs/grader-notes.md) — save must go through a
-    # temp sibling + os.replace, leaving the pre-existing file byte-
-    # unchanged and no .tmp behind.
+    # (a truncated file is a total loss) — save must go through a
+    # temp sibling + os.replace, leaving the old file byte-unchanged
+    # and no .tmp behind.
     target = tmp_path / "solution.json"
     target.write_text("ORIGINAL", encoding="utf-8")
     original_write_text = Path.write_text
