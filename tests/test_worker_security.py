@@ -506,10 +506,14 @@ def test_file_access_outside_allowed_directory_is_denied(
         path.symlink_to(target)
 
     # !r means Python writes note.txt as 'note.txt' in the code string.
+    # ❌ Even a failed read must not print the outside file's contents.
+    action = "print(file.read())" if mode == "r" else "pass"
     result = filesystem_sandbox.execute(
-        f"open({str(path)!r}, {mode!r}).close()",
+        f"with open({str(path)!r}, {mode!r}) as file:\n    {action}",
         task_deadline=time.monotonic() + 30,
     )
+    assert result.stdout == ""
+    assert "unchanged" not in (result.error or "")
     assert result.status == "error", result
     assert result.error
     reason = result.error.strip().splitlines()[-1]
@@ -717,6 +721,22 @@ print(getattr(list, name) is type)
             "except ValueError as error:\n    error.__traceback__",
             id="exception-traceback",
         ),
+        # ❌ Line number from a second, real traceback entry.
+        pytest.param(
+            """
+def fail():
+    raise ValueError("test")
+
+def run():
+    try:
+        fail()
+    except ValueError as error:
+        print(error.__traceback__.tb_next.tb_lineno)
+
+run()
+""",
+            id="nested-traceback-line",
+        ),
         # Try to see where the generator will run next.
         # ❌ items.gi_frame
         pytest.param(
@@ -735,11 +755,12 @@ print(getattr(list, name) is type)
 def test_runtime_objects_hide_frames(
     sandbox: SandboxProcess, code: str
 ) -> None:
-    # Pytest runs this test three times, once for each example above.
+    # Pytest runs this test once for each example above.
     # Each example tries to read details Python keeps about running code,
     # like line numbers and local variables.
     # Each test passes only if the sandbox blocks that read.
     result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.stdout == ""
     _assert_attribute_denied(result)
 
 
