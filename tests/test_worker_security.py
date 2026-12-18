@@ -702,6 +702,61 @@ item = Item()
     _assert_attribute_denied(result)
 
 
+# --- Public exports of allowed modules ----------------------------------
+
+
+@pytest.mark.parametrize("module", (*DEFAULT_ROOTS, "_strptime"))
+def test_public_module_exports(sandbox: SandboxProcess, module: str) -> None:
+    # Each worker starts with one root. Check nested modules without
+    # calling any of the functions they expose.
+    code = f"""
+import {module} as root
+
+blocked_attributes = {{
+    "open", "fdopen", "open_code", "system", "popen", "exec", "eval",
+    "CodeType", "FunctionType", "LambdaType", "FrameType", "TracebackType",
+    "BuiltinFunctionType", "MethodType", "ModuleType",
+    "attrgetter", "methodcaller", "Formatter", "vformat", "get_field",
+    "ForwardRef", "get_type_hints",
+}}
+blocked_modules = {{
+    "sys", "os", "subprocess", "socket", "builtins", "importlib", "ctypes",
+    "pathlib", "shutil", "codecs", "io", "_io", "tempfile", "pickle",
+    "shelve", "marshal", "zipfile", "tarfile", "ssl", "http", "urllib",
+    "inspect", "site", "sysconfig", "types", "sre_compile", "stdlib_re",
+    "contextlib",
+}}
+pending = [root]
+checked = set()
+while pending:
+    current = pending.pop()
+    if current.__name__ in blocked_modules:
+        raise AssertionError("Restricted module exposed")
+    if current.__name__ in checked:
+        continue
+    checked.add(current.__name__)
+    public = [name for name in dir(current) if not name.startswith("_")]
+    if current is root and not public:
+        raise AssertionError("Empty public interface")
+    for name in public:
+        try:
+            value = getattr(current, name)
+        except PermissionError:
+            continue
+        if name in blocked_attributes:
+            raise AssertionError("Restricted export on " + current.__name__)
+        # Queue module proxies too. We still need to check what the
+        # module behind each proxy exposes, such as sys on re.enum.
+        if type(value).__name__ == "module" or type(value) is type(root):
+            pending.append(value)
+# Print the starting module name so the parent knows this run finished.
+print(root.__name__)
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.status == "ok", result.error
+    assert result.stdout == f"{module}\n"
+
+
 # --- Fixture flow for test_print_output_once -----------------------------
 # Dependencies: test_print_output_once -> sandbox -> config
 #
