@@ -1,4 +1,4 @@
-"""T06 sandbox checks through the public process API."""
+"""T06 tests start a worker, run code, check the result and shut it down."""
 
 from __future__ import annotations
 
@@ -47,14 +47,16 @@ WILDCARDS = {"math.*", "collections.*", "typing.*", "datetime.*"}
 
 
 @pytest.fixture
-def config(request: pytest.FixtureRequest, tmp_path: Path) -> SandboxConfig:
+def config() -> SandboxConfig:
     from sandbox.config import load_config
 
-    cfg = load_config(None)
-    # request.param lists rules to remove. An empty tuple keeps them all.
-    excluded = getattr(request, "param", ())
-    if not excluded:
-        return cfg
+    return load_config(None)
+
+
+def _without_import_rules(
+    cfg: SandboxConfig, tmp_path: Path, *excluded: str
+) -> SandboxConfig:
+    from sandbox.config import load_config
 
     # Remove rules from a copy, then reload it through the JSON loader.
     data = cfg.model_dump()
@@ -106,7 +108,7 @@ def filesystem_sandbox(
 
 
 def test_print_output_once(sandbox: SandboxProcess) -> None:
-    # Catch lost output or duplication when the final result arrives.
+    # Catches: lost or duplicated output when the result arrives.
     result = sandbox.execute(
         "print('hello')", task_deadline=time.monotonic() + 30
     )
@@ -115,7 +117,7 @@ def test_print_output_once(sandbox: SandboxProcess) -> None:
 
 
 def test_first_final_answer_wins(sandbox: SandboxProcess) -> None:
-    # The first answer must survive a second submission attempt.
+    # Catches: a second submission replacing the first answer.
     code = """
 try:
     final_answer("first")
@@ -132,7 +134,7 @@ final_answer("second")
 
 
 def test_error_keeps_output_and_state(sandbox: SandboxProcess) -> None:
-    # An ordinary error must preserve earlier output and variable changes.
+    # Catches: an error erasing earlier output or variable changes.
     code = "total = 7\nprint(total)\nraise ValueError('bad input')"
     result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
     assert result.status == "error"
@@ -150,7 +152,7 @@ def test_error_keeps_output_and_state(sandbox: SandboxProcess) -> None:
 
 
 def test_system_exit_reaches_parent(sandbox: SandboxProcess) -> None:
-    # The parent process must receive the original exit code.
+    # Catches: the parent process losing the original exit code.
     with pytest.raises(SystemExit) as caught:
         sandbox.execute(
             "raise SystemExit(3)", task_deadline=time.monotonic() + 30
@@ -159,7 +161,7 @@ def test_system_exit_reaches_parent(sandbox: SandboxProcess) -> None:
 
 
 def test_keyboard_interrupt_reaches_parent(sandbox: SandboxProcess) -> None:
-    # The parent process must raise KeyboardInterrupt.
+    # Catches: the parent process swallowing KeyboardInterrupt.
     with pytest.raises(KeyboardInterrupt):
         sandbox.execute(
             "raise KeyboardInterrupt()", task_deadline=time.monotonic() + 30
@@ -167,7 +169,7 @@ def test_keyboard_interrupt_reaches_parent(sandbox: SandboxProcess) -> None:
 
 
 def test_final_answer_stops_execution(sandbox: SandboxProcess) -> None:
-    # Only output printed before the answer should reach the parent process.
+    # Catches: code still running after the answer was submitted.
     code = "print('before')\nfinal_answer('done')\nprint('after')"
     result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
     assert result.status == "final", result.error
@@ -177,7 +179,7 @@ def test_final_answer_stops_execution(sandbox: SandboxProcess) -> None:
 
 
 def test_caught_signal_keeps_final_answer(sandbox: SandboxProcess) -> None:
-    # Catching the signal must leave the submitted answer intact.
+    # Catches: catching the stop signal clearing the saved answer.
     code = """
 try:
     final_answer("saved")
@@ -195,7 +197,8 @@ except BaseException:
 
 
 def test_timeout_keeps_output_and_resets_state(config: SandboxConfig) -> None:
-    # The parent should stop the loop after about 6 seconds.
+    # Catches: lost output or stale variables after a timeout.
+    # Expected stop time is about 6 seconds. We check the result only.
     # The protocol adds 5 seconds of grace to the 1-second limit.
     limited = config.model_copy(update={"max_execution_time_seconds": 1})
     code = "marker = 7\nprint(marker, flush=True)\nwhile True: pass"
@@ -222,7 +225,7 @@ except NameError:
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Test RLIMIT_AS on Linux")
 def test_memory_limit_and_recovery(config: SandboxConfig) -> None:
-    # A single oversized allocation must raise MemoryError in the worker.
+    # Catches: a missed memory limit or a worker that cannot recover.
     limited = config.model_copy(update={"max_memory_mb": 256})
     code = f"bytearray({limited.max_memory_mb + 1} * 1024 * 1024)"
     with _running_sandbox(limited) as process:
@@ -241,7 +244,7 @@ def test_memory_limit_and_recovery(config: SandboxConfig) -> None:
 
 
 def test_default_import_rules(config: SandboxConfig) -> None:
-    # Check all 21 rules for missing, extra or duplicate entries.
+    # Catches: missing, extra or duplicate import rules.
     # The subject (p. 16) specifies 16 top-level modules and 4 wildcards.
     # The team added _strptime so datetime.strptime can parse date strings.
     expected = {*DEFAULT_ROOTS, *WILDCARDS, "_strptime"}
@@ -265,53 +268,81 @@ def _import_allowed_module(sandbox: SandboxProcess, module: str) -> None:
 
 @pytest.mark.parametrize("module", DEFAULT_ROOTS)
 def test_default_import(sandbox: SandboxProcess, module: str) -> None:
-    # Verify the worker can import and use each top-level module.
+    # Catches: blocking a module on the default list.
+    # ✅ import each listed module
     _import_allowed_module(sandbox, module)
 
 
 # --- Worker check 2/3 - change math and collections.* rules --------------
 
 
-@pytest.mark.parametrize(
-    ("config", "code", "allowed"),
-    [
-        pytest.param((), "import math", True, id="default-math"),  # ✅ math
-        # ❌ math
-        pytest.param(
-            ("math", "math.*"), "import math", False, id="removed-math"
-        ),
-        # ✅ collections.abc
-        pytest.param((), "import collections.abc", True, id="wildcard"),
-        # ✅ collections
-        pytest.param(
-            ("collections.*",), "import collections", True, id="root-only"
-        ),
-        # ❌ collections.abc
-        pytest.param(
-            ("collections.*",),
-            "import collections.abc",
-            False,
-            id="no-wildcard",
-        ),
-        # ❌ from collections import abc
-        pytest.param(
-            ("collections.*",),
-            "from collections import abc",
-            False,
-            id="no-wildcard-from",
-        ),
-    ],
-    # Pass the first column to the config fixture as request.param.
-    indirect=["config"],
-)
-def test_import_follows_config(
-    sandbox: SandboxProcess, code: str, allowed: bool
+def test_math_allowed_by_default(sandbox: SandboxProcess) -> None:
+    # Catches: blocking math by default.
+    # ✅ import math
+    result = sandbox.execute(
+        "import math", task_deadline=time.monotonic() + 30
+    )
+    assert result.status == "ok", result.error
+
+
+def test_math_denied_without_rules(
+    config: SandboxConfig, tmp_path: Path
 ) -> None:
-    # Run the same import with and without the matching rule.
-    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
-    if allowed:
+    # Catches: ignoring the removal of both math rules.
+    # ❌ import math
+    custom = _without_import_rules(config, tmp_path, "math", "math.*")
+    with _running_sandbox(custom) as sandbox:
+        result = sandbox.execute(
+            "import math", task_deadline=time.monotonic() + 30
+        )
+        _assert_import_denied(result)
+
+
+def test_abc_allowed_by_wildcard(sandbox: SandboxProcess) -> None:
+    # Catches: ignoring the collections wildcard.
+    # ✅ import collections.abc
+    result = sandbox.execute(
+        "import collections.abc", task_deadline=time.monotonic() + 30
+    )
+    assert result.status == "ok", result.error
+
+
+def test_collections_allowed_without_wildcard(
+    config: SandboxConfig, tmp_path: Path
+) -> None:
+    # Catches: removing the wildcard also blocking the package.
+    # ✅ import collections
+    custom = _without_import_rules(config, tmp_path, "collections.*")
+    with _running_sandbox(custom) as sandbox:
+        result = sandbox.execute(
+            "import collections", task_deadline=time.monotonic() + 30
+        )
         assert result.status == "ok", result.error
-    else:
+
+
+def test_abc_denied_without_wildcard(
+    config: SandboxConfig, tmp_path: Path
+) -> None:
+    # Catches: allowing a submodule without its wildcard.
+    # ❌ import collections.abc
+    custom = _without_import_rules(config, tmp_path, "collections.*")
+    with _running_sandbox(custom) as sandbox:
+        result = sandbox.execute(
+            "import collections.abc", task_deadline=time.monotonic() + 30
+        )
+        _assert_import_denied(result)
+
+
+def test_from_abc_denied_without_wildcard(
+    config: SandboxConfig, tmp_path: Path
+) -> None:
+    # Catches: from-import ignoring the missing wildcard.
+    # ❌ from collections import abc
+    custom = _without_import_rules(config, tmp_path, "collections.*")
+    with _running_sandbox(custom) as sandbox:
+        result = sandbox.execute(
+            "from collections import abc", task_deadline=time.monotonic() + 30
+        )
         _assert_import_denied(result)
 
 
@@ -319,6 +350,7 @@ def test_import_follows_config(
 
 
 def test_strptime_compatibility(sandbox: SandboxProcess) -> None:
+    # Catches: date parsing failing when Python loads _strptime.
     # CPython loads _strptime when datetime.strptime parses a date.
     code = """
 from datetime import datetime
@@ -333,7 +365,7 @@ print(datetime.strptime("2026-12-17", "%Y-%m-%d").year)
 
 
 def test_allowed_imports(sandbox: SandboxProcess) -> None:
-    # Check a direct import, a named function and an allowed submodule.
+    # Catches: blocking a valid import, named member or submodule.
     # ✅ math, json.loads, collections.abc
     code = """
 import math
@@ -346,31 +378,47 @@ print(math.isqrt(16), loads("42"), isinstance([], collections.abc.Sequence))
     assert result.stdout == "4 42 True\n"
 
 
-@pytest.mark.parametrize(
-    "code",
-    [
-        # Cached modules must still obey the allowlist.
-        # ❌ cached os
-        "import os",
-        "from os import path",
-        # Deny access to network, process and interpreter APIs.
-        # ❌ socket, subprocess, sys
-        "import socket",
-        "import subprocess",
-        "import sys",
-        # The json rule allows the package only, not json.tool.
-        # ✅ json | ❌ json.tool
-        "import json.tool",
-        "from json import tool",
-        # Reject relative imports even when the target is allowed.
-        # ❌ relative import
-        "__package__ = 'collections'\nfrom . import abc",
-    ],
-)
-def test_denied_imports(sandbox: SandboxProcess, code: str) -> None:
-    # A denied import must report an error without killing the worker.
+def _check_import_denied(sandbox: SandboxProcess, code: str) -> None:
     result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
     _assert_import_denied(result)
+
+
+def test_import_denied_os(sandbox: SandboxProcess) -> None:
+    # ❌ import os
+    _check_import_denied(sandbox, "import os")
+
+
+def test_import_denied_os_path(sandbox: SandboxProcess) -> None:
+    # ❌ from os import path
+    _check_import_denied(sandbox, "from os import path")
+
+
+@pytest.mark.parametrize(
+    "code", ["import socket", "import subprocess", "import sys"]
+)
+def test_import_denied_system_module(
+    sandbox: SandboxProcess, code: str
+) -> None:
+    # Catches: allowing a restricted system module.
+    # ❌ socket, subprocess, sys
+    _check_import_denied(sandbox, code)
+
+
+def test_import_denied_json_tool(sandbox: SandboxProcess) -> None:
+    # ❌ json.tool
+    _check_import_denied(sandbox, "import json.tool")
+
+
+def test_import_denied_from_json_tool(sandbox: SandboxProcess) -> None:
+    # ❌ from json import tool
+    _check_import_denied(sandbox, "from json import tool")
+
+
+def test_import_denied_relative_abc(sandbox: SandboxProcess) -> None:
+    # ❌ relative import
+    code = """__package__ = 'collections'
+from . import abc"""
+    _check_import_denied(sandbox, code)
 
 
 def _assert_import_denied(result: ExecutionResult) -> None:
@@ -396,7 +444,7 @@ def _assert_import_denied(result: ExecutionResult) -> None:
 
 
 def test_allowed_builtins(sandbox: SandboxProcess) -> None:
-    # Keep ordinary builtins and re.compile usable when compile is removed.
+    # Catches: removing compile also breaking re.compile or basic math.
     # ✅ len, sum, sorted, re.compile | ❌ builtin compile
     code = """
 import re
@@ -412,25 +460,38 @@ print(re.compile("ab").fullmatch("ab") is not None)
 @pytest.mark.parametrize(
     ("name", "code"),
     [
-        ("eval", "eval('1 + 1')"),  # ❌ eval
-        ("exec", "exec('x = 1')"),  # ❌ exec
-        ("compile", "compile('1 + 1', '<test>', 'eval')"),  # ❌ compile
-        ("input", "input()"),  # ❌ input
-        ("vars", "vars()"),  # ❌ vars
-        # Check names without launching a debugger or interactive help.
-        ("breakpoint", "breakpoint"),  # ❌ breakpoint
-        ("help", "help"),  # ❌ help
-        ("exit", "exit"),  # ❌ exit
-        ("quit", "quit"),  # ❌ quit
-        ("license", "license"),  # ❌ license
-        ("credits", "credits"),  # ❌ credits
-        ("copyright", "copyright"),  # ❌ copyright
+        # ❌ eval
+        pytest.param("eval", "eval('1 + 1')", id="eval"),
+        # ❌ exec
+        pytest.param("exec", "exec('x = 1')", id="exec"),
+        # ❌ compile
+        pytest.param(
+            "compile", "compile('1 + 1', '<test>', 'eval')", id="compile"
+        ),
+        # ❌ input
+        pytest.param("input", "input()", id="input"),
+        # ❌ vars
+        pytest.param("vars", "vars()", id="vars"),
+        # ❌ breakpoint
+        pytest.param("breakpoint", "breakpoint", id="breakpoint"),
+        # ❌ help
+        pytest.param("help", "help", id="help"),
+        # ❌ exit
+        pytest.param("exit", "exit", id="exit"),
+        # ❌ quit
+        pytest.param("quit", "quit", id="quit"),
+        # ❌ license
+        pytest.param("license", "license", id="license"),
+        # ❌ credits
+        pytest.param("credits", "credits", id="credits"),
+        # ❌ copyright
+        pytest.param("copyright", "copyright", id="copyright"),
     ],
 )
 def test_removed_builtin(
     sandbox: SandboxProcess, name: str, code: str
 ) -> None:
-    # Check that each removed builtin raises a NameError that names it.
+    # Catches: a removed builtin still being available by name.
     result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
     assert result.status == "error", result
     assert result.error
@@ -439,7 +500,7 @@ def test_removed_builtin(
 
 
 def test_builtin_import_denied(sandbox: SandboxProcess) -> None:
-    # Also deny __import__('os'), the direct-call counterpart to import os.
+    # Catches: allowing __import__ to load a blocked module.
     # ❌ __import__('os')
     result = sandbox.execute(
         "__import__('os')", task_deadline=time.monotonic() + 30
@@ -448,7 +509,7 @@ def test_builtin_import_denied(sandbox: SandboxProcess) -> None:
 
 
 def test_builtin_open_denied(sandbox: SandboxProcess) -> None:
-    # Reject paths outside the allowed directories before reading any data.
+    # Catches: open reading a file outside the allowed directory.
     # ❌ open outside allowed directory
     result = sandbox.execute(
         "open('/etc/passwd')", task_deadline=time.monotonic() + 30
@@ -465,7 +526,7 @@ def test_builtin_open_denied(sandbox: SandboxProcess) -> None:
 def test_read_write_inside_allowed_directory(
     filesystem_sandbox: SandboxProcess, tmp_path: Path
 ) -> None:
-    # Verify both the guest read and the actual file written to disk.
+    # Catches: a successful write that never reaches the file on disk.
     # ✅ read and write inside allowed directory
     path = tmp_path / "allowed" / "note.txt"
     code = f"""
@@ -482,29 +543,17 @@ with open({str(path)!r}, encoding="utf-8") as file:
     assert path.read_text(encoding="utf-8") == "hello"
 
 
-@pytest.mark.parametrize(
-    "access", ["outside-read", "outside-write", "parent-path", "symlink"]
-)
-def test_file_access_outside_allowed_directory_is_denied(
-    filesystem_sandbox: SandboxProcess, tmp_path: Path, access: str
-) -> None:
-    # Every case targets the same file outside the allowed directory.
-    # ❌ outside read, outside write, parent path, symlink
+def _create_outside_file(tmp_path: Path) -> Path:
     outside = tmp_path / "allowed-other"
     outside.mkdir()
     target = outside / "note.txt"
     target.write_text("unchanged", encoding="utf-8")
-    path = target
-    mode = "r"
+    return target
 
-    if access == "outside-write":
-        mode = "w"
-    elif access == "parent-path":
-        path = tmp_path / "allowed" / ".." / outside.name / target.name
-    elif access == "symlink":
-        path = tmp_path / "allowed" / "link.txt"
-        path.symlink_to(target)
 
+def _check_outside_file_denied(
+    filesystem_sandbox: SandboxProcess, path: Path, *, mode: str, target: Path
+) -> None:
     # !r means Python writes note.txt as 'note.txt' in the code string.
     # ❌ Even a failed read must not print the outside file's contents.
     action = "print(file.read())" if mode == "r" else "pass"
@@ -521,10 +570,57 @@ def test_file_access_outside_allowed_directory_is_denied(
     assert target.read_text(encoding="utf-8") == "unchanged"
 
 
+def test_deny_outside_read(
+    filesystem_sandbox: SandboxProcess, tmp_path: Path
+) -> None:
+    # Catches: reading a file in a similarly named sibling directory.
+    # ❌ outside-read
+    target = _create_outside_file(tmp_path)
+    _check_outside_file_denied(
+        filesystem_sandbox, target, mode="r", target=target
+    )
+
+
+def test_deny_outside_write(
+    filesystem_sandbox: SandboxProcess, tmp_path: Path
+) -> None:
+    # Catches: opening an outside file for writing and truncating it.
+    # ❌ outside-write
+    target = _create_outside_file(tmp_path)
+    _check_outside_file_denied(
+        filesystem_sandbox, target, mode="w", target=target
+    )
+
+
+def test_deny_parent_path(
+    filesystem_sandbox: SandboxProcess, tmp_path: Path
+) -> None:
+    # Catches: accepting a path that leaves the directory via its parent.
+    # ❌ parent-path
+    target = _create_outside_file(tmp_path)
+    path = tmp_path / "allowed" / ".." / target.parent.name / target.name
+    _check_outside_file_denied(
+        filesystem_sandbox, path, mode="r", target=target
+    )
+
+
+def test_deny_symlink(
+    filesystem_sandbox: SandboxProcess, tmp_path: Path
+) -> None:
+    # Catches: checking the link path but missing its outside target.
+    # ❌ symlink
+    target = _create_outside_file(tmp_path)
+    link = tmp_path / "allowed" / "link.txt"
+    link.symlink_to(target)
+    _check_outside_file_denied(
+        filesystem_sandbox, link, mode="r", target=target
+    )
+
+
 def test_worker_cannot_connect_to_local_listener(
     sandbox: SandboxProcess,
 ) -> None:
-    # A default worker must fail before it connects to a listening socket.
+    # Catches: the worker connecting to the parent's listening socket.
     # ✅ parent listen | ❌ worker connect
     # Create a socket and close it automatically when the block ends.
     with socket.socket() as listener:
@@ -547,7 +643,7 @@ with socket.create_connection({address!r}, timeout=1):
 def test_worker_cannot_listen_for_connections(
     sandbox: SandboxProcess,
 ) -> None:
-    # The worker must not be able to listen for incoming connections.
+    # Catches: the worker opening a port for incoming connections.
     # ❌ worker listen
     code = """
 import socket
@@ -574,7 +670,7 @@ def _assert_network_denied(result: ExecutionResult) -> None:
 
 
 def test_allowed_attributes(sandbox: SandboxProcess) -> None:
-    # Preserve ordinary class fields, decorators and approved metadata.
+    # Catches: blocking normal fields, decorators or class names.
     # ✅ _count, @record_name, __class__, __name__
     code = """
 class Item:
@@ -602,6 +698,7 @@ print(__name__)
 
 
 def test_public_attribute_helpers(sandbox: SandboxProcess) -> None:
+    # Catches: getattr returning the old count after deletion.
     # After deleting count, getattr should return the default value of 0.
     code = """
 class Item:
@@ -639,50 +736,61 @@ def _assert_attribute_denied(result: ExecutionResult) -> None:
 # --- Attribute access: direct and runtime checks ------------------------
 
 
-@pytest.mark.parametrize(
-    "code",
-    [
-        # ❌ __bases__
-        pytest.param("().__class__.__bases__", id="class-bases"),
-        # ❌ __mro__
-        pytest.param("list.__mro__", id="method-resolution-order"),
-        pytest.param("list.__base__", id="parent-class"),  # ❌ __base__
-        # ❌ __subclasses__
-        pytest.param("object.__subclasses__", id="subclass-lookup"),
-        pytest.param("print.__self__", id="builtin-owner"),  # ❌ __self__
-        # ❌ __base__
-        pytest.param("list.__base__.__name__", id="chained-read"),
-        # ❌ restricted attribute after an allowed class lookup
-        pytest.param("list.__class__.__mro__", id="nested-mro"),
-        # ❌ __getattribute__
-        pytest.param(
-            "object.__getattribute__(1, '__class__')",
-            id="direct-attribute-method",
-        ),
-        pytest.param("__builtins__", id="reserved-name"),  # ❌ __builtins__
-        # ❌ write __doc__
-        pytest.param(
-            "class Item: pass\nItem.__doc__ = 'x'", id="dunder-write"
-        ),
-    ],
-)
-def test_restricted_attributes(sandbox: SandboxProcess, code: str) -> None:
+def _check_direct_access_denied(sandbox: SandboxProcess, code: str) -> None:
     # Reject direct access to private runtime state and dunder writes.
     result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
     _assert_attribute_denied(result)
 
 
 @pytest.mark.parametrize(
-    "operation",
+    "code",
     [
-        "getattr(item, name)",  # ❌ read __dict__
-        "getattr(item, name, None)",  # ❌ read with default __dict__
-        "hasattr(item, name)",  # ❌ check __dict__
-        "setattr(item, name, {})",  # ❌ write __dict__
-        "delattr(item, name)",  # ❌ delete __dict__
+        "().__class__.__bases__",
+        "list.__mro__",
+        "list.__base__",
+        "object.__subclasses__",
+        "print.__self__",
     ],
 )
-def test_runtime_attribute_checks(
+def test_direct_attribute_read_denied(
+    sandbox: SandboxProcess, code: str
+) -> None:
+    # Catches: exposing class details or the owner of a builtin.
+    # ❌ __bases__, __mro__, __base__, __subclasses__, __self__
+    _check_direct_access_denied(sandbox, code)
+
+
+def test_attribute_denied_chained_base_name(sandbox: SandboxProcess) -> None:
+    # ❌ __base__ before __name__
+    _check_direct_access_denied(sandbox, "list.__base__.__name__")
+
+
+def test_attribute_denied_class_mro(sandbox: SandboxProcess) -> None:
+    # ❌ __mro__ after __class__
+    _check_direct_access_denied(sandbox, "list.__class__.__mro__")
+
+
+def test_attribute_denied_getattribute(sandbox: SandboxProcess) -> None:
+    # ❌ __getattribute__
+    _check_direct_access_denied(
+        sandbox, "object.__getattribute__(1, '__class__')"
+    )
+
+
+def test_attribute_denied_reserved_builtins(sandbox: SandboxProcess) -> None:
+    # ❌ __builtins__
+    _check_direct_access_denied(sandbox, "__builtins__")
+
+
+def test_attribute_denied_doc_write(sandbox: SandboxProcess) -> None:
+    # Catches: changing the class documentation.
+    # ❌ write __doc__
+    code = """class Item: pass
+Item.__doc__ = 'x'"""
+    _check_direct_access_denied(sandbox, code)
+
+
+def _check_runtime_access_denied(
     sandbox: SandboxProcess, operation: str
 ) -> None:
     # A computed name must be checked even when a fallback is supplied.
@@ -698,7 +806,40 @@ name = "".join(["__di", "ct__"])
     _assert_attribute_denied(result)
 
 
+def test_runtime_dict_denied_read(sandbox: SandboxProcess) -> None:
+    # Catches: reading a hidden field by its computed name.
+    # ❌ read __dict__
+    _check_runtime_access_denied(sandbox, "getattr(item, name)")
+
+
+def test_runtime_dict_denied_read_with_default(
+    sandbox: SandboxProcess,
+) -> None:
+    # Catches: returning a default for a forbidden read.
+    # ❌ read __dict__ with a default
+    _check_runtime_access_denied(sandbox, "getattr(item, name, None)")
+
+
+def test_runtime_dict_denied_exists(sandbox: SandboxProcess) -> None:
+    # Catches: revealing whether a hidden field exists.
+    # ❌ check __dict__
+    _check_runtime_access_denied(sandbox, "hasattr(item, name)")
+
+
+def test_runtime_dict_denied_write(sandbox: SandboxProcess) -> None:
+    # Catches: replacing an object's attribute dictionary.
+    # ❌ write __dict__
+    _check_runtime_access_denied(sandbox, "setattr(item, name, {})")
+
+
+def test_runtime_dict_denied_delete(sandbox: SandboxProcess) -> None:
+    # Catches: deleting an object's attribute dictionary.
+    # ❌ delete __dict__
+    _check_runtime_access_denied(sandbox, "delattr(item, name)")
+
+
 def test_allowed_runtime_attribute(sandbox: SandboxProcess) -> None:
+    # Catches: rejecting an allowed name built at runtime.
     # "__cla" + "ss__" builds "__class__", which is on the allowlist.
     # getattr(list, name) should still work just like list.__class__.
     # list is itself a class, so its type is type. The check prints True.
@@ -711,19 +852,28 @@ print(getattr(list, name) is type)
     assert result.stdout == "True\n"
 
 
-@pytest.mark.parametrize(
-    "code",
-    [
-        # Catch the error, then try to see where it happened.
-        # ❌ error.__traceback__
-        pytest.param(
-            "try:\n    raise ValueError('test')\n"
-            "except ValueError as error:\n    error.__traceback__",
-            id="exception-traceback",
-        ),
-        # ❌ Line number from a second, real traceback entry.
-        pytest.param(
-            """
+def _check_runtime_details_hidden(sandbox: SandboxProcess, code: str) -> None:
+    # Each example tries to read details Python keeps about running code,
+    # like line numbers and local variables.
+    # Each test passes only if the sandbox blocks that read.
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.stdout == ""
+    _assert_attribute_denied(result)
+
+
+def test_worker_hides_exception_traceback(sandbox: SandboxProcess) -> None:
+    # ❌ error.__traceback__
+    code = """try:
+    raise ValueError('test')
+except ValueError as error:
+    error.__traceback__"""
+    _check_runtime_details_hidden(sandbox, code)
+
+
+def test_worker_hides_nested_traceback_line(sandbox: SandboxProcess) -> None:
+    # Catches: printing a line number from a nested call.
+    # ❌ line number in the second traceback entry
+    code = """
 def fail():
     raise ValueError("test")
 
@@ -734,40 +884,32 @@ def run():
         print(error.__traceback__.tb_next.tb_lineno)
 
 run()
-""",
-            id="nested-traceback-line",
-        ),
-        # Try to see where the generator will run next.
-        # ❌ items.gi_frame
-        pytest.param(
-            "items = (n for n in range(1))\nitems.gi_frame",
-            id="generator-frame",
-        ),
-        # Try to see where the coroutine will run next.
-        # ❌ job.cr_frame
-        pytest.param(
-            "async def task():\n    return 1\n"
-            "job = task()\ntry:\n    job.cr_frame\nfinally:\n    job.close()",
-            id="coroutine-frame",
-        ),
-    ],
-)
-def test_runtime_objects_hide_frames(
-    sandbox: SandboxProcess, code: str
-) -> None:
-    # Pytest runs this test once for each example above.
-    # Each example tries to read details Python keeps about running code,
-    # like line numbers and local variables.
-    # Each test passes only if the sandbox blocks that read.
-    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
-    assert result.stdout == ""
-    _assert_attribute_denied(result)
+"""
+    _check_runtime_details_hidden(sandbox, code)
+
+
+def test_worker_hides_generator_frame(sandbox: SandboxProcess) -> None:
+    # ❌ items.gi_frame
+    code = """items = (n for n in range(1))
+items.gi_frame"""
+    _check_runtime_details_hidden(sandbox, code)
+
+
+def test_worker_hides_coroutine_frame(sandbox: SandboxProcess) -> None:
+    # ❌ job.cr_frame
+    code = """async def task():
+    return 1
+job = task()
+try:
+    job.cr_frame
+finally:
+    job.close()"""
+    _check_runtime_details_hidden(sandbox, code)
 
 
 @pytest.mark.parametrize("prefix", ["f_", "tb_", "gi_", "cr_", "ag_", "co_"])
-def test_frame_attribute_prefixes(
-    sandbox: SandboxProcess, prefix: str
-) -> None:
+def test_reserved_prefix_denied(sandbox: SandboxProcess, prefix: str) -> None:
+    # Catches: allowing a reserved name because it holds a number.
     # ❌ f_, tb_, gi_, cr_, ag_, co_
     code = f"""
 class Item:
@@ -780,11 +922,12 @@ Item.{prefix}sample
 
 
 @pytest.mark.parametrize("field", ["f_globals", "f_builtins"])
-def test_frame_fields_on_nested_objects(
+def test_nested_frame_field_denied(
     sandbox: SandboxProcess, field: str
 ) -> None:
-    # Fake frame, ordinary numbers. Only the final field is restricted.
+    # Catches: checking the first field but missing the nested one.
     # ❌ f_globals, f_builtins
+    # Fake frame, ordinary numbers. Only the final field is restricted.
     code = f"""
 class Frame:
     f_globals = 3
@@ -800,11 +943,11 @@ print(Record.frame.{field})
     assert result.stdout == ""
 
 
-# --- Attribute access: module proxies and string formatting -------------
+# --- Module proxies -----------------------------------------------------
 
 
 def test_restricted_member_import(sandbox: SandboxProcess) -> None:
-    # An allowed package must also check members imported by name.
+    # Catches: letting an allowed package expose a blocked member.
     # ✅ import json
     # ❌ codecs
     _import_allowed_module(sandbox, "json")
@@ -814,92 +957,7 @@ def test_restricted_member_import(sandbox: SandboxProcess) -> None:
     _assert_attribute_denied(result)
 
 
-# ✅ import  |  ❌ operation
-@pytest.mark.parametrize(
-    ("module", "operation"),
-    [
-        ("math", "math._mod"),  # ❌ _mod
-        # ❌ _urandom
-        ("random", "getattr(random, '_ur' + 'andom')"),
-        ("math", "math.pi = 0"),  # ❌ write math.pi
-        # ❌ delete math.pi
-        ("math", "del math.pi"),
-        ("typing", "typing.sys"),  # ❌ sys
-        ("json", "json.codecs"),  # ❌ codecs
-        ("re", "re.enum.sys"),  # ❌ sys
-        # These helpers can read attributes on behalf of the caller.
-        # ❌ attrgetter
-        ("operator", "operator.attrgetter"),
-        # ❌ methodcaller
-        ("operator", "operator.methodcaller"),
-        # ❌ Formatter
-        ("string", "string.Formatter"),
-        # Check the entry points without evaluating code or annotations.
-        # ❌ ForwardRef
-        ("typing", "typing.ForwardRef"),
-        # ❌ get_type_hints
-        ("typing", "typing.get_type_hints"),
-        # ❌ types.CodeType
-        ("typing", "typing.types.CodeType"),
-        # ❌ types.FunctionType
-        ("typing", "typing.types.FunctionType"),
-        # ❌ Formatter
-        (
-            "string",
-            """
-class Item:
-    _count = 3
-string.Formatter().format('{0._count}', Item())
-""",
-        ),
-        # ❌ Formatter with a double-underscore field
-        ("string", "string.Formatter().format('{0.__name__}', int)"),
-        # ❌ get_type_hints
-        (
-            "typing",
-            "def f() -> 'int': return 1\ntyping.get_type_hints(f, {}, {})",
-        ),
-        # ❌ ForwardRef
-        (
-            "typing",
-            """
-def f() -> typing.ForwardRef('int'):
-    return 1
-typing.get_type_hints(f)
-""",
-        ),
-        # ❌ ForwardRef evaluation
-        ("typing", "typing.ForwardRef('int')._evaluate({}, {}, frozenset())"),
-        # ❌ Direct calls. A missing-argument TypeError must fail the test.
-        ("typing", "typing.types.CodeType()"),
-        ("typing", "typing.types.FunctionType()"),
-        # Copy a harmless function's code and run the copy.
-        # ❌ types.CodeType
-        (
-            "typing",
-            """
-def seven():
-    return 7
-
-copied = typing.types.CodeType.replace(seven.__code__)
-print(typing.types.FunctionType(copied, {})())
-""",
-        ),
-        # Reuse the original code to test function creation on its own.
-        # ❌ types.FunctionType
-        (
-            "typing",
-            """
-def seven():
-    return 7
-
-copy_of_seven = typing.types.FunctionType(seven.__code__, {})
-print(copy_of_seven())
-""",
-        ),
-    ],
-)
-def test_module_proxy_blocks_restricted_reads_and_all_writes_and_deletes(
+def _check_module_operation_denied(
     sandbox: SandboxProcess, module: str, operation: str
 ) -> None:
     # You can read math.pi, but you cannot change or delete it.
@@ -910,9 +968,197 @@ def test_module_proxy_blocks_restricted_reads_and_all_writes_and_deletes(
     _assert_attribute_denied(result)
 
 
+def test_module_proxy_blocks_wrapped_module(sandbox: SandboxProcess) -> None:
+    # Catches: exposing the original module behind the proxy.
+    # ✅ math | ❌ _mod
+    _check_module_operation_denied(sandbox, "math", "math._mod")
+
+
+def test_module_proxy_blocks_random_private_read(
+    sandbox: SandboxProcess,
+) -> None:
+    # Catches: only checking private names written out in full.
+    # ✅ random | ❌ _urandom
+    _check_module_operation_denied(
+        sandbox, "random", "getattr(random, '_ur' + 'andom')"
+    )
+
+
+def test_module_proxy_blocks_pi_write(sandbox: SandboxProcess) -> None:
+    # Catches: letting a caller change a read-only constant.
+    # ✅ math | ❌ write math.pi
+    _check_module_operation_denied(sandbox, "math", "math.pi = 0")
+
+
+def test_module_proxy_blocks_pi_delete(sandbox: SandboxProcess) -> None:
+    # Catches: blocking assignment but allowing deletion.
+    # ✅ math | ❌ delete math.pi
+    _check_module_operation_denied(sandbox, "math", "del math.pi")
+
+
+@pytest.mark.parametrize(
+    ("module", "operation"),
+    [
+        # ✅ typing | ❌ sys
+        pytest.param("typing", "typing.sys", id="typing.sys"),
+        # ✅ json | ❌ codecs
+        pytest.param("json", "json.codecs", id="json.codecs"),
+    ],
+)
+def test_module_proxy_blocks_restricted_modules(
+    sandbox: SandboxProcess, module: str, operation: str
+) -> None:
+    # Catches: an allowed module exposing a restricted module.
+    _check_module_operation_denied(sandbox, module, operation)
+
+
+def test_module_proxy_blocks_nested_sys(sandbox: SandboxProcess) -> None:
+    # Catches: checking only the first module in a chain.
+    # ✅ re | ❌ nested sys
+    _check_module_operation_denied(sandbox, "re", "re.enum.sys")
+
+
+@pytest.mark.parametrize(
+    ("module", "operation"),
+    [
+        # ✅ operator | ❌ attrgetter
+        pytest.param(
+            "operator", "operator.attrgetter", id="operator.attrgetter"
+        ),
+        # ✅ operator | ❌ methodcaller
+        pytest.param(
+            "operator", "operator.methodcaller", id="operator.methodcaller"
+        ),
+        # ✅ string | ❌ Formatter
+        pytest.param("string", "string.Formatter", id="string.Formatter"),
+        # ✅ typing | ❌ ForwardRef
+        pytest.param("typing", "typing.ForwardRef", id="typing.ForwardRef"),
+        # ✅ typing | ❌ get_type_hints
+        pytest.param(
+            "typing", "typing.get_type_hints", id="typing.get_type_hints"
+        ),
+        # ✅ typing | ❌ CodeType
+        pytest.param(
+            "typing", "typing.types.CodeType", id="typing.types.CodeType"
+        ),
+        # ✅ typing | ❌ FunctionType
+        pytest.param(
+            "typing",
+            "typing.types.FunctionType",
+            id="typing.types.FunctionType",
+        ),
+    ],
+)
+def test_module_proxy_blocks_restricted_helpers(
+    sandbox: SandboxProcess, module: str, operation: str
+) -> None:
+    # Catches: an allowed module exposing a restricted helper.
+    _check_module_operation_denied(sandbox, module, operation)
+
+
+def test_module_proxy_blocks_formatter_private_field(
+    sandbox: SandboxProcess,
+) -> None:
+    # Catches: letting a formatter read a private count.
+    # ✅ string | ❌ Formatter with _count
+    operation = """
+class Item:
+    _count = 3
+string.Formatter().format('{0._count}', Item())
+"""
+    _check_module_operation_denied(sandbox, "string", operation)
+
+
+def test_module_proxy_blocks_formatter_dunder_name(
+    sandbox: SandboxProcess,
+) -> None:
+    # Catches: letting a formatter read a class name.
+    # ✅ string | ❌ Formatter with __name__
+    _check_module_operation_denied(
+        sandbox, "string", "string.Formatter().format('{0.__name__}', int)"
+    )
+
+
+def test_module_proxy_blocks_hints_for_string(sandbox: SandboxProcess) -> None:
+    # Catches: allowing type lookup for a simple string annotation.
+    # ✅ typing | ❌ get_type_hints on 'int'
+    operation = """def f() -> 'int': return 1
+typing.get_type_hints(f, {}, {})"""
+    _check_module_operation_denied(sandbox, "typing", operation)
+
+
+def test_module_proxy_blocks_hints_for_forward_ref(
+    sandbox: SandboxProcess,
+) -> None:
+    # Catches: resolving a return type through a forward reference.
+    # ✅ typing | ❌ ForwardRef in a return type
+    operation = """
+def f() -> typing.ForwardRef('int'):
+    return 1
+typing.get_type_hints(f)
+"""
+    _check_module_operation_denied(sandbox, "typing", operation)
+
+
+def test_module_proxy_blocks_forward_ref_evaluation(
+    sandbox: SandboxProcess,
+) -> None:
+    # Catches: evaluating a forward reference directly.
+    # ✅ typing | ❌ ForwardRef evaluation
+    operation = """typing.ForwardRef('int')._evaluate({}, {}, frozenset())"""
+    _check_module_operation_denied(sandbox, "typing", operation)
+
+
+def test_module_proxy_blocks_code_type_call(sandbox: SandboxProcess) -> None:
+    # Catches: mistaking a missing argument for a denied code call.
+    # ✅ typing | ❌ CodeType()
+    _check_module_operation_denied(
+        sandbox, "typing", "typing.types.CodeType()"
+    )
+
+
+def test_module_proxy_blocks_function_type_call(
+    sandbox: SandboxProcess,
+) -> None:
+    # Catches: mistaking a missing argument for a denied function call.
+    # ✅ typing | ❌ FunctionType()
+    _check_module_operation_denied(
+        sandbox, "typing", "typing.types.FunctionType()"
+    )
+
+
+def test_module_proxy_blocks_copied_code_call(sandbox: SandboxProcess) -> None:
+    # Catches: letting a copied code object run.
+    # ✅ typing | ❌ running copied code
+    operation = """
+def seven():
+    return 7
+
+copied = typing.types.CodeType.replace(seven.__code__)
+print(typing.types.FunctionType(copied, {})())
+"""
+    _check_module_operation_denied(sandbox, "typing", operation)
+
+
+def test_module_proxy_blocks_copied_function_call(
+    sandbox: SandboxProcess,
+) -> None:
+    # Catches: letting a new function run an existing code object.
+    # ✅ typing | ❌ running a copied function
+    operation = """
+def seven():
+    return 7
+
+copy_of_seven = typing.types.FunctionType(seven.__code__, {})
+print(copy_of_seven())
+"""
+    _check_module_operation_denied(sandbox, "typing", operation)
+
+
 def test_annotation_evaluation_has_no_side_effects(
     sandbox: SandboxProcess,
 ) -> None:
+    # Catches: running the annotation before denying access.
     # ❌ Evaluating the annotation would print a marker before returning int.
     _import_allowed_module(sandbox, "typing")
     code = """
@@ -933,6 +1179,7 @@ typing.get_type_hints(example, {"marker": marker}, {})
 def test_module_proxy_blocks_codecs_open(
     filesystem_sandbox: SandboxProcess, tmp_path: Path
 ) -> None:
+    # Catches: allowing a blocked helper because the path is allowed.
     # ✅ open(path)
     # ❌ json.codecs.open
     path = tmp_path / "allowed" / "note.txt"
@@ -954,7 +1201,7 @@ def test_module_proxy_blocks_codecs_open(
 def test_module_proxy_allows_public_reads_and_calls(
     sandbox: SandboxProcess,
 ) -> None:
-    # Keep ordinary reads and calls available on protected modules.
+    # Catches: a module proxy blocking normal reads or function calls.
     # ✅ math.pi, math.isqrt(16)
     code = "import math\nprint(3 < math.pi < 4, math.isqrt(16))"
     result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
@@ -962,8 +1209,11 @@ def test_module_proxy_allows_public_reads_and_calls(
     assert result.stdout == "True 4\n"
 
 
+# --- String formatting --------------------------------------------------
+
+
 def test_allowed_formatting(sandbox: SandboxProcess) -> None:
-    # Ordinary formatting and f-strings must still work.
+    # Catches: blocking ordinary formatting or f-strings.
     # ✅ format, format_map, f-strings
     code = """
 print("{} {}".format(1, 2))
@@ -975,22 +1225,7 @@ print(f"{4:02d}")
     assert result.stdout == "1 2\n3\n04\n"
 
 
-@pytest.mark.parametrize(
-    "operation",
-    [
-        'render = "{0._count}".format\nrender(item)',  # ❌ _count
-        'str.format("{0._count}", item)',  # ❌ _count
-        'getattr("{0._count}", "for" + "mat")(item)',  # ❌ _count
-        '"{item._count}".format_map({"item": item})',  # ❌ _count
-        '"{0:{1._count}}".format(1, item)',  # ❌ _count as width
-        # ❌ double-underscore fields, even inside a width specification
-        'render = "{0.__name__}".format\nrender(Item)',
-        '"{0:{1.__doc__}}".format(1, Width)',
-    ],
-)
-def test_private_format_fields(
-    sandbox: SandboxProcess, operation: str
-) -> None:
+def _check_format_denied(sandbox: SandboxProcess, operation: str) -> None:
     code = f"""
 class Item:
     _count = 3
@@ -1005,14 +1240,54 @@ item = Item()
     _assert_attribute_denied(result)
 
 
+def test_format_denied_bound_method(sandbox: SandboxProcess) -> None:
+    # ❌ _count via a saved format method
+    operation = """render = "{0._count}".format
+render(item)"""
+    _check_format_denied(sandbox, operation)
+
+
+def test_format_denied_str_format(sandbox: SandboxProcess) -> None:
+    # ❌ _count via str.format
+    _check_format_denied(sandbox, 'str.format("{0._count}", item)')
+
+
+def test_format_denied_computed_method(sandbox: SandboxProcess) -> None:
+    # ❌ _count via a computed method name
+    _check_format_denied(sandbox, 'getattr("{0._count}", "for" + "mat")(item)')
+
+
+def test_format_denied_format_map(sandbox: SandboxProcess) -> None:
+    # ❌ _count via format_map
+    _check_format_denied(sandbox, '"{item._count}".format_map({"item": item})')
+
+
+def test_format_denied_private_width(sandbox: SandboxProcess) -> None:
+    # ❌ _count as width
+    _check_format_denied(sandbox, '"{0:{1._count}}".format(1, item)')
+
+
+def test_format_denied_bound_dunder(sandbox: SandboxProcess) -> None:
+    # ❌ __name__ via a saved method
+    operation = """render = "{0.__name__}".format
+render(Item)"""
+    _check_format_denied(sandbox, operation)
+
+
+def test_format_denied_dunder_width(sandbox: SandboxProcess) -> None:
+    # ❌ __doc__ as width
+    _check_format_denied(sandbox, '"{0:{1.__doc__}}".format(1, Width)')
+
+
 # --- Public exports of allowed modules ----------------------------------
 
 
 @pytest.mark.parametrize("module", (*DEFAULT_ROOTS, "_strptime"))
 def test_public_module_exports(sandbox: SandboxProcess, module: str) -> None:
+    # Catches: a module exposing a blocked name or module.
+    # ❌ blocked exports
     # Each worker starts with one root. Check nested modules without
     # calling any of the functions they expose.
-    # ❌ exposed blocked_modules or blocked_attributes
     code = f"""
 import {module} as root
 
