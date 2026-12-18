@@ -1,5 +1,5 @@
 # ADR-0009: SWE-bench tool environment
-- Status: Proposed
+- Status: Accepted — ratified via PR #6 review comments (both members), 2026-12-18
 - Date: 2026-12-07
 - Deciders: A + B (pre-aligned in PROJECT_PLAN §2, committed 95c6169)
 
