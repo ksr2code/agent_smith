@@ -127,6 +127,69 @@ final_answer("second")
     assert result.final_answer == "first"
 
 
+# --- Execution results and flow control ----------------------------------
+
+
+def test_error_keeps_output_and_state(sandbox: SandboxProcess) -> None:
+    # An ordinary error must preserve earlier output and variable changes.
+    code = "total = 7\nprint(total)\nraise ValueError('bad input')"
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.status == "error"
+    assert result.error and "ValueError" in result.error
+    assert "bad input" in result.error
+    assert result.stdout == "7\n"
+    assert result.final_answer is None
+
+    next_result = sandbox.execute(
+        "print(total + 1)", task_deadline=time.monotonic() + 30
+    )
+    assert next_result.status == "ok", next_result.error
+    assert next_result.stdout == "8\n"
+    assert next_result.error is None
+
+
+def test_system_exit_reaches_parent(sandbox: SandboxProcess) -> None:
+    # The parent process must receive the original exit code.
+    with pytest.raises(SystemExit) as caught:
+        sandbox.execute(
+            "raise SystemExit(3)", task_deadline=time.monotonic() + 30
+        )
+    assert caught.value.code == 3
+
+
+def test_keyboard_interrupt_reaches_parent(sandbox: SandboxProcess) -> None:
+    # The parent process must raise KeyboardInterrupt.
+    with pytest.raises(KeyboardInterrupt):
+        sandbox.execute(
+            "raise KeyboardInterrupt()", task_deadline=time.monotonic() + 30
+        )
+
+
+def test_final_answer_stops_execution(sandbox: SandboxProcess) -> None:
+    # Only output printed before the answer should reach the parent process.
+    code = "print('before')\nfinal_answer('done')\nprint('after')"
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.status == "final", result.error
+    assert result.final_answer == "done"
+    assert result.stdout == "before\n"
+    assert result.error is None
+
+
+def test_caught_signal_keeps_final_answer(sandbox: SandboxProcess) -> None:
+    # Catching the signal must leave the submitted answer intact.
+    code = """
+try:
+    final_answer("saved")
+except BaseException:
+    print("caught")
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.status == "final", result.error
+    assert result.final_answer == "saved"
+    assert result.stdout == "caught\n"
+    assert result.error is None
+
+
 # --- Check the configuration only (no worker started) --------------------
 
 
