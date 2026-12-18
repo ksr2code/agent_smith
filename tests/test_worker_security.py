@@ -412,6 +412,186 @@ with socket.create_connection({address!r}, timeout=1):
         _assert_import_denied(result)
 
 
+# --- Attribute access: ordinary objects and approved names ---------------
+
+
+def test_allowed_attributes(sandbox: SandboxProcess) -> None:
+    # Preserve ordinary class fields, decorators and approved metadata.
+    code = """
+class Item:
+    def __init__(self):
+        self._count = 3
+
+def record_name(func):
+    print(func.__name__)
+    return func
+
+@record_name
+def count(item):
+    return item._count
+
+item = Item()
+print(item.__class__.__name__, count(item))
+print(isinstance(__name__, str))
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.status == "ok", result.error
+    assert result.stdout == "count\nItem 3\nTrue\n"
+
+
+def test_public_attribute_helpers(sandbox: SandboxProcess) -> None:
+    # After deleting count, getattr should return the default value of 0.
+    code = """
+class Item:
+    pass
+
+item = Item()
+setattr(item, "count", 3)
+print(hasattr(item, "count"), getattr(item, "count"))
+delattr(item, "count")
+print(hasattr(item, "count"), getattr(item, "count", 0))
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.status == "ok", result.error
+    assert result.stdout == "True 3\nFalse 0\n"
+
+
+def _assert_attribute_denied(result: ExecutionResult) -> None:
+    # A syntax error or an unrelated exception cannot prove enforcement.
+    assert result.status == "error", result
+    assert result.error and result.error.strip(), result
+    reason = result.error.strip().splitlines()[-1]
+    assert re.search(
+        r"PermissionError|SecurityError|denied|blocked|forbidden|"
+        r"not allowed|not permitted|disallowed|unauthorized|restricted",
+        reason,
+        re.IGNORECASE,
+    ), reason
+
+
+# --- Attribute access: direct and runtime checks ------------------------
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        pytest.param("().__class__.__bases__", id="class-bases"),
+        pytest.param("list.__mro__", id="method-resolution-order"),
+        pytest.param("list.__base__", id="parent-class"),
+        pytest.param("object.__subclasses__", id="subclass-lookup"),
+        pytest.param("print.__self__", id="builtin-owner"),
+        pytest.param("__builtins__", id="reserved-name"),
+        pytest.param(
+            "class Item: pass\nItem.__doc__ = 'x'", id="dunder-write"
+        ),
+    ],
+)
+def test_restricted_attributes(sandbox: SandboxProcess, code: str) -> None:
+    # Reject direct access to private runtime state and dunder writes.
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    _assert_attribute_denied(result)
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "getattr(item, name)",
+        "getattr(item, name, None)",
+        "hasattr(item, name)",
+        "setattr(item, name, {})",
+        "delattr(item, name)",
+    ],
+)
+def test_runtime_attribute_checks(
+    sandbox: SandboxProcess, operation: str
+) -> None:
+    # A computed name must be checked even when a fallback is supplied.
+    code = f"""
+class Item:
+    pass
+
+item = Item()
+name = "".join(["__di", "ct__"])
+{operation}
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    _assert_attribute_denied(result)
+
+
+@pytest.mark.parametrize("prefix", ["f_", "tb_", "gi_", "cr_", "ag_", "co_"])
+def test_frame_attribute_prefixes(
+    sandbox: SandboxProcess, prefix: str
+) -> None:
+    code = f"""
+class Item:
+    {prefix}sample = 1
+
+Item.{prefix}sample
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    _assert_attribute_denied(result)
+
+
+# --- Attribute access: module proxies and string formatting -------------
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import math\nmath._mod",  # Deny reading the proxy's module.
+        "import random\ngetattr(random, '_ur' + 'andom')",  # Deny this read.
+        "import math\nmath.pi = 0",  # Deny changing math.pi.
+        "import math\ndel math.pi",  # Deny deleting math.pi.
+        "import typing\ntyping.sys",  # Deny reading sys from typing.
+        "import json\njson.codecs",  # Deny reading codecs from json.
+        "import re\nre.enum.sys",  # Deny reading sys via a nested module.
+    ],
+)
+def test_module_attribute_policy(sandbox: SandboxProcess, code: str) -> None:
+    # The proxy must hide its own module and restricted attributes.
+    # You can read allowed attributes like math.pi, but cannot change or delete them.
+    # An allowed module must never give you a blocked module, even through
+    # another module. This covers typing.sys, json.codecs and re.enum.sys.
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    _assert_attribute_denied(result)
+
+
+def test_allowed_formatting(sandbox: SandboxProcess) -> None:
+    # Ordinary formatting and f-strings must still work.
+    code = """
+print("{} {}".format(1, 2))
+print("{count}".format_map({"count": 3}))
+print(f"{4:02d}")
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.status == "ok", result.error
+    assert result.stdout == "1 2\n3\n04\n"
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        'render = "{0._count}".format\nrender(item)',
+        'str.format("{0._count}", item)',
+        'getattr("{0._count}", "for" + "mat")(item)',
+        '"{item._count}".format_map({"item": item})',
+        '"{0:{1._count}}".format(1, item)',
+    ],
+)
+def test_private_format_fields(
+    sandbox: SandboxProcess, operation: str
+) -> None:
+    code = f"""
+class Item:
+    _count = 3
+
+item = Item()
+{operation}
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    _assert_attribute_denied(result)
+
+
 # --- Fixture flow for test_print_output_once -----------------------------
 # Dependencies: test_print_output_once -> sandbox -> config
 #
