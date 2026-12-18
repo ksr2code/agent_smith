@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -51,11 +52,22 @@ def test_empty_code_fails_like_grader() -> None:
 def test_hanging_code_times_out(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Catches: an infinite loop wedging the tool call forever.
+    # Catches: a timeout that never kills the leader or wedges the call.
     monkeypatch.setattr(mcp_tools_mbpp, "TEST_TIMEOUT_S", 0.5)
+    created = []
+    real_popen = subprocess.Popen
+
+    def recording_popen(*args: object, **kwargs: object) -> object:
+        proc = real_popen(*args, **kwargs)  # type: ignore[arg-type]
+        created.append(proc)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
     out = json.loads(run_tests("while True:\n    pass\n", []))
     assert out["success"] is False
     assert out["output"].startswith("timed out")
+    assert created, "no Popen recorded"
+    assert created[0].poll() is not None
 
 
 def test_imports_run_between_code_and_tests() -> None:
@@ -79,8 +91,9 @@ def test_source_assembly_is_grader_exact() -> None:
 def test_child_env_drops_api_keys(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Catches: API keys leaking into the candidate's environment.
+    # Catches: a case-sensitive filter leaking lowercase-named keys.
     monkeypatch.setenv("MY_API_KEY", "secret-value")
+    monkeypatch.setenv("provider_api_key", "x")
     monkeypatch.setenv("MBPP_CONTROL_VAR", "keep")
     code = (
         "import os\n"
@@ -229,3 +242,33 @@ def test_group_killed_when_wait_interrupted(
                 proc.kill()
                 proc.wait()
     assert survived is False, "the candidate survived the KeyboardInterrupt"
+
+
+def test_group_killed_when_thread_start_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: a failed reader start orphaning the candidate process.
+    created = []
+    real_popen = subprocess.Popen
+
+    def recording_popen(*args: object, **kwargs: object) -> object:
+        proc = real_popen(*args, **kwargs)  # type: ignore[arg-type]
+        created.append(proc)
+        return proc
+
+    def broken_start(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", broken_start)
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
+    survived: bool | None = None
+    try:
+        with pytest.raises(RuntimeError):
+            run_tests("import time\ntime.sleep(30)\n", [])
+        survived = created[0].poll() is None
+    finally:
+        for proc in created:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    assert survived is False, "the candidate survived a failed reader start"

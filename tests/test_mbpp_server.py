@@ -88,17 +88,22 @@ def _serve_mbpp_http() -> tuple[str, object]:
         for route in app.routes
         if getattr(route, "path", "").endswith("mcp")
     )
-    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + SECONDS
-    while not server.started and time.monotonic() < deadline:
-        time.sleep(0.05)
-    if not server.started:
-        raise RuntimeError("uvicorn did not start within 10s")
-    port = server.servers[0].sockets[0].getsockname()[1]
-    return f"http://127.0.0.1:{port}{path}", server
+    for _attempt in range(2):
+        config = uvicorn.Config(
+            app, host="127.0.0.1", port=0, log_level="warning"
+        )
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + SECONDS
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if server.started and server.servers and server.servers[0].sockets:
+            port = server.servers[0].sockets[0].getsockname()[1]
+            return f"http://127.0.0.1:{port}{path}", server
+        server.should_exit = True
+        thread.join(timeout=5)
+    raise RuntimeError("uvicorn did not start within two attempts")
 
 
 async def _use_http(url: str) -> str:

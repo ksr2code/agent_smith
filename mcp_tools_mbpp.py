@@ -32,7 +32,8 @@ def run_tests(
     test_imports: list[str] | None = None,
 ) -> str:
     """Run candidate code plus its tests in a subprocess; returns JSON
-    {"success": bool, "output": str}.
+    {"success": bool, "output": str}. A 10 s limit applies; output keeps
+    the last 2000 characters.
     """
     full = _assemble(code, test_imports, test_list)
     tail = bytearray()
@@ -49,16 +50,17 @@ def run_tests(
             )
         except OSError as exc:
             raise ToolError(f"cannot spawn the interpreter: {exc}") from exc
-        stream = cast(io.BufferedReader, proc.stdout)
-        reader = threading.Thread(
-            target=_keep_tail, args=(stream, tail), daemon=True
-        )
-        reader.start()
-        timed_out = False
         try:
-            proc.wait(timeout=TEST_TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            timed_out = True
+            stream = cast(io.BufferedReader, proc.stdout)
+            reader = threading.Thread(
+                target=_keep_tail, args=(stream, tail), daemon=True
+            )
+            reader.start()
+            timed_out = False
+            try:
+                proc.wait(timeout=TEST_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                timed_out = True
         finally:
             # The group dies on BOTH paths: a clean exit can still leave
             # grandchildren (the orphan rule).
@@ -104,11 +106,11 @@ def _keep_tail(pipe: io.BufferedReader, tail: bytearray) -> None:
 
 
 def _kill_group(proc: subprocess.Popen[Any]) -> None:
-    """SIGKILL the child's process group; reap the child, bounded."""
+    """Kill the child's process group (descendants included); reap."""
     try:
         os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
     try:
         proc.wait(timeout=DRAIN_GRACE_S)
     except subprocess.TimeoutExpired:
