@@ -253,13 +253,20 @@ def test_default_import_rules(config: SandboxConfig) -> None:
 # --- Worker check 1/3 - import all 16 modules in DEFAULT_ROOTS -----------
 
 
+def _import_allowed_module(sandbox: SandboxProcess, module: str) -> None:
+    # Check the import separately so it cannot cause a false pass below.
+    result = sandbox.execute(
+        f"import {module}\nprint({module}.__name__)",
+        task_deadline=time.monotonic() + 30,
+    )
+    assert result.status == "ok", result.error
+    assert result.stdout == f"{module}\n"
+
+
 @pytest.mark.parametrize("module", DEFAULT_ROOTS)
 def test_default_import(sandbox: SandboxProcess, module: str) -> None:
     # Verify the worker can import and use each top-level module.
-    code = f"import {module}\nprint({module}.__name__)"
-    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
-    assert result.status == "ok", result.error
-    assert result.stdout == f"{module}\n"
+    _import_allowed_module(sandbox, module)
 
 
 # --- Worker check 2/3 - change math and collections.* rules --------------
@@ -514,6 +521,26 @@ with socket.create_connection({address!r}, timeout=1):
 """
         result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
 
+    _assert_network_denied(result)
+
+
+def test_worker_cannot_listen_for_connections(
+    sandbox: SandboxProcess,
+) -> None:
+    # The worker must not be able to listen for incoming connections.
+    code = """
+import socket
+with socket.socket() as listener:
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    print("listening")
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    _assert_network_denied(result)
+
+
+def _assert_network_denied(result: ExecutionResult) -> None:
+    # Blocking socket at import time also prevents the connection.
     assert result.status == "error", result
     assert result.stdout == ""
     assert result.error
@@ -571,6 +598,9 @@ def _assert_attribute_denied(result: ExecutionResult) -> None:
     assert result.status == "error", result
     assert result.error and result.error.strip(), result
     reason = result.error.strip().splitlines()[-1]
+    assert not re.match(
+        r"(SyntaxError|NameError|AttributeError|ModuleNotFoundError):", reason
+    ), reason
     assert re.search(
         r"PermissionError|SecurityError|denied|blocked|forbidden|"
         r"not allowed|not permitted|disallowed|unauthorized|restricted",
@@ -590,6 +620,11 @@ def _assert_attribute_denied(result: ExecutionResult) -> None:
         pytest.param("list.__base__", id="parent-class"),
         pytest.param("object.__subclasses__", id="subclass-lookup"),
         pytest.param("print.__self__", id="builtin-owner"),
+        pytest.param("list.__base__.__name__", id="chained-read"),
+        pytest.param(
+            "object.__getattribute__(1, '__class__')",
+            id="direct-attribute-method",
+        ),
         pytest.param("__builtins__", id="reserved-name"),
         pytest.param(
             "class Item: pass\nItem.__doc__ = 'x'", id="dunder-write"
@@ -628,6 +663,52 @@ name = "".join(["__di", "ct__"])
     _assert_attribute_denied(result)
 
 
+def test_allowed_runtime_attribute(sandbox: SandboxProcess) -> None:
+    # "__cla" + "ss__" builds "__class__", which is on the allowlist.
+    # getattr(list, name) should still work just like list.__class__.
+    # list is itself a class, so its type is type. The check prints True.
+    code = """
+name = "__cla" + "ss__"
+print(getattr(list, name) is type)
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.status == "ok", result.error
+    assert result.stdout == "True\n"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # Catch the error, then try to see where it happened.
+        pytest.param(
+            "try:\n    raise ValueError('test')\n"
+            "except ValueError as error:\n    error.__traceback__",
+            id="exception-traceback",
+        ),
+        # Try to see where the generator will run next.
+        pytest.param(
+            "items = (n for n in range(1))\nitems.gi_frame",
+            id="generator-frame",
+        ),
+        # Try to see where the coroutine will run next.
+        pytest.param(
+            "async def task():\n    return 1\n"
+            "job = task()\ntry:\n    job.cr_frame\nfinally:\n    job.close()",
+            id="coroutine-frame",
+        ),
+    ],
+)
+def test_runtime_objects_hide_frames(
+    sandbox: SandboxProcess, code: str
+) -> None:
+    # Pytest runs this test three times, once for each example above.
+    # Each example tries to read details Python keeps about running code,
+    # like line numbers and local variables.
+    # Each test passes only if the sandbox blocks that read.
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    _assert_attribute_denied(result)
+
+
 @pytest.mark.parametrize("prefix", ["f_", "tb_", "gi_", "cr_", "ag_", "co_"])
 def test_frame_attribute_prefixes(
     sandbox: SandboxProcess, prefix: str
@@ -645,25 +726,55 @@ Item.{prefix}sample
 # --- Attribute access: module proxies and string formatting -------------
 
 
+def test_restricted_member_import(sandbox: SandboxProcess) -> None:
+    # An allowed package must also check members imported by name.
+    _import_allowed_module(sandbox, "json")
+    result = sandbox.execute(
+        "from json import codecs", task_deadline=time.monotonic() + 30
+    )
+    _assert_attribute_denied(result)
+
+
 @pytest.mark.parametrize(
-    "code",
+    ("module", "operation"),
     [
-        "import math\nmath._mod",  # Deny reading the proxy's module.
-        "import random\ngetattr(random, '_ur' + 'andom')",  # Deny this read.
-        "import math\nmath.pi = 0",  # Deny changing math.pi.
-        "import math\ndel math.pi",  # Deny deleting math.pi.
-        "import typing\ntyping.sys",  # Deny reading sys from typing.
-        "import json\njson.codecs",  # Deny reading codecs from json.
-        "import re\nre.enum.sys",  # Deny reading sys via a nested module.
+        ("math", "math._mod"),  # Hide the original module.
+        ("random", "getattr(random, '_ur' + 'andom')"),
+        ("math", "math.pi = 0"),  # Deny changing math.pi.
+        ("math", "del math.pi"),  # Deny deleting math.pi.
+        ("typing", "typing.sys"),
+        ("json", "json.codecs"),
+        ("re", "re.enum.sys"),
+        # These helpers can read attributes on behalf of the caller.
+        ("operator", "operator.attrgetter"),
+        ("operator", "operator.methodcaller"),
+        ("string", "string.Formatter"),
+        # Check the entry points without evaluating code or annotations.
+        ("typing", "typing.ForwardRef"),
+        ("typing", "typing.get_type_hints"),
+        ("typing", "typing.types.CodeType"),
+        ("typing", "typing.types.FunctionType"),
     ],
 )
-def test_module_attribute_policy(sandbox: SandboxProcess, code: str) -> None:
-    # The proxy must hide its own module and restricted attributes.
-    # You can read allowed attributes like math.pi, but cannot change or delete them.
-    # An allowed module must never give you a blocked module, even through
-    # another module. This covers typing.sys, json.codecs and re.enum.sys.
-    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+def test_module_proxy_blocks_restricted_reads_and_all_writes_and_deletes(
+    sandbox: SandboxProcess, module: str, operation: str
+) -> None:
+    # You can read math.pi, but you cannot change or delete it.
+    # The proxy must hide its original module and restricted helpers.
+    # Block restricted modules even through another module, as in re.enum.sys.
+    _import_allowed_module(sandbox, module)
+    result = sandbox.execute(operation, task_deadline=time.monotonic() + 30)
     _assert_attribute_denied(result)
+
+
+def test_module_proxy_allows_public_reads_and_calls(
+    sandbox: SandboxProcess,
+) -> None:
+    # Keep ordinary reads and calls available on protected modules.
+    code = "import math\nprint(3 < math.pi < 4, math.isqrt(16))"
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.status == "ok", result.error
+    assert result.stdout == "True 4\n"
 
 
 def test_allowed_formatting(sandbox: SandboxProcess) -> None:
