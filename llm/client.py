@@ -1,54 +1,18 @@
-"""OpenAI-compatible LLM client with key rotation, provider
-fallback, and honest usage accounting (T15; ADR-0006).
-
-The wire format is the OpenAI chat-completions shape, which every
-provider we target speaks; providers differ only in endpoint, key
-environment variables, and model naming. ``models_json`` maps our
-CANONICAL model names to per-provider aliases so a fallback switch
-never changes ``LLMResponse.model_name`` mid-run (the grader warns
-on multiple model names per run). ``api_url`` is the provider's
-OpenAI-compatible BASE url; the chat endpoint is
-``{api_url}/chat/completions``.
-
-``models_json`` schema (this IS the root ``models.json``)::
+"""OpenAI-compatible LLM client: key rotation, provider fallback,
+honest usage accounting (T15; ADR-0006). ``api_url`` is the BASE
+url; the chat endpoint is ``{api_url}/chat/completions``. Schema of
+``models_json`` (this IS root ``models.json``; per-model fallback
+order = the entry's ``providers`` insertion order)::
 
     {
-      "providers": [                        # declared endpoints
-        {
-          "name": "groq",
-          "api_url": "https://api.groq.com/openai/v1",
-          "keys_env": ["GROQ_API_KEY", "GROQ_API_KEY_2"]
-        }
-      ],
-      "models": [                           # canonical -> alias per provider
-        {
-          "canonical": "gpt-oss-120b",
-          "providers": {"groq": "openai/gpt-oss-120b"}
-        }
-      ],
-      "limits": {...}                       # pass-through (T18+ reads)
+      "providers": [
+        {"name": "groq", "api_url": "https://api.groq.com/openai/v1",
+         "keys_env": ["GROQ_API_KEY", "GROQ_API_KEY_2"]}],
+      "models": [
+        {"canonical": "gpt-oss-120b",
+         "providers": {"groq": "openai/gpt-oss-120b"}}],
+      "limits": {...}              # pass-through (T18+ reads)
     }
-
-For each canonical model, providers are tried in the order listed in
-that model's ``providers`` object: the first is primary, the rest
-are fallbacks — a provider's position in the top-level
-``providers`` list does not set per-model precedence.
-
-Usage accounting is honest: counts come from the provider's
-top-level ``prompt_tokens``/``completion_tokens`` verbatim (detail
-fields are subsets and are never added on top). When the whole
-usage block is absent, both counts are estimated at chars/4 and
-flagged ``estimated``; when individual counts are missing (absent
-or ``None``), only those are estimated and listed in
-``usage_raw["estimated_fields"]`` — a present count (even a
-literal 0) is reported unchanged, so genuine under-reporting stays
-visible to ``sanity_check_usage``.
-
-Key values are resolved from the environment at construction; a
-``.env`` file in the working directory is parsed with the standard
-library only (``KEY=VALUE`` lines, ``#`` comments, quotes stripped)
-and the real environment wins over the file. Key values are never
-logged: they appear only in the Authorization header.
 """
 
 import json
@@ -78,21 +42,11 @@ _MAX_BACKOFF_RETRIES = 5
 
 
 class LLMError(RuntimeError):
-    """Non-retryable provider failure (or total exhaustion).
-
-    The message carries the provider's own error text so failures are
-    diagnosable; it never contains key material.
-    """
+    """Non-retryable failure; message carries provider text, never keys."""
 
 
 class LLMDeadlineExceeded(LLMError):
-    """The caller's task deadline expired mid-call — budget death,
-    not provider exhaustion, so callers can tell the two apart.
-
-    Raised at a decision point between attempts; an attempt already
-    in flight when the deadline hits dies as a transport error and
-    the next decision point converts it.
-    """
+    """Deadline expiry mid-call — budget death, not provider exhaustion."""
 
 
 class _HTTPError(Exception):
@@ -106,17 +60,7 @@ class _HTTPError(Exception):
 
 @dataclass(frozen=True)
 class LLMResponse:
-    """One successful completion plus honest accounting.
-
-    ``model_name`` is always the CANONICAL name from the caller, even
-    when the answer came from a fallback provider; ``api_url`` records
-    the endpoint actually used. ``usage_raw`` is the provider's usage
-    block verbatim; when the whole block is absent it carries the
-    estimate marker, and when individual counts are missing (absent
-    or ``None``) it gains ``estimated_fields`` listing which counts
-    were estimated at chars/4 — present counts (even a literal 0)
-    stay verbatim.
-    """
+    """One completion + honest usage; ``model_name`` stays canonical."""
 
     text: str
     input_tokens: int
@@ -138,10 +82,7 @@ class _Provider:
 
 
 def _parse_env_file(path: Path) -> dict[str, str]:
-    """Stdlib-only .env parsing: KEY=VALUE lines, quotes stripped.
-    (Kept simple on purpose: the value is split on the FIRST '=' and
-    only whole surrounding quotes are stripped. An optional leading
-    'export ' is accepted; inline comments are not supported.)"""
+    """Stdlib-only .env parsing: KEY=VALUE, quotes stripped, 'export ' ok."""
     values: dict[str, str] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
@@ -173,13 +114,7 @@ def _provider_error_message(response: httpx.Response) -> str:
 
 
 def _content_text(content: Any) -> str:
-    """Text from an OpenAI-style message content field.
-
-    A string passes through as-is; None is empty; a list of parts
-    (multimodal / reasoning shapes) contributes only its dict parts
-    with type == "text", each value str()'d and joined; any other
-    shape is empty — never a Python repr no extractor could parse.
-    """
+    """Reply text; non-text content parts are ignored, never repr'd."""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -195,9 +130,7 @@ def _content_text(content: Any) -> str:
 
 
 def _as_int(value: Any, field: str, provider_name: str) -> int:
-    """Coerce one reported usage count; garbage is a diagnosable
-    protocol error, never a silent zero and never a raw ValueError
-    escaping into caller code."""
+    """Coerce a usage count; garbage is a diagnosable LLMError, not a zero."""
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -208,14 +141,7 @@ def _as_int(value: Any, field: str, provider_name: str) -> int:
 
 
 class LLMClient:
-    """Rotation + fallback front end over one HTTP transport.
-
-    ``transport`` accepts any httpx transport (tests use
-    ``MockTransport``); ``sleep`` replaces ``time.sleep`` so tests
-    record waits instead of performing them; pacing spaces consecutive
-    requests by ``min_request_interval_s`` (free tiers throttle per
-    minute — a 10-step task must not throttle itself).
-    """
+    """Rotation + fallback front end over one HTTP transport."""
 
     def __init__(
         self,
@@ -359,17 +285,10 @@ class LLMClient:
     ) -> LLMResponse:
         """One completion; rotation and fallback are internal.
 
-        ``model`` is the canonical name; the provider-specific alias
-        is chosen per endpoint and never surfaces in the response.
-
-        ``deadline`` is an absolute ``time.monotonic()`` timestamp
-        bounding the call: waits and each attempt's HTTP timeout are
-        capped to the time remaining, and no new attempt starts once
-        it has passed — the call raises ``LLMDeadlineExceeded``
-        instead of retrying past the budget. ``None`` keeps the
-        unbounded default. The caller (T18) computes the task
-        deadline once per task and passes the same timestamp to
-        every ``generate`` call.
+        ``deadline`` is an absolute ``time.monotonic()`` bound: waits
+        and each attempt's HTTP timeout cap to the remaining budget;
+        past it the call raises ``LLMDeadlineExceeded`` (T18 passes
+        one timestamp per task). ``None`` keeps the unbounded default.
         """
         chain = self._chain_for(model)
         if not chain:
@@ -396,8 +315,7 @@ class LLMClient:
         )
 
     def _capped_sleep(self, seconds: float, deadline: float | None) -> None:
-        """One wait: full when no deadline is set, else capped to the
-        time remaining (never negative — ``time.sleep`` would raise)."""
+        """One wait, capped to the remaining deadline (never negative)."""
         if deadline is None:
             self._sleep(seconds)
             return
@@ -405,11 +323,9 @@ class LLMClient:
         self._sleep(max(0.0, min(seconds, remaining)))
 
     def _attempt_timeout(self, deadline: float | None) -> httpx.Timeout:
-        """Per-attempt HTTP timeout: the standing config, or each
-        stage capped to the time left before ``deadline`` (a 110 s
-        read must not outlive a 120 s task budget). A remainder that
-        slipped non-positive past the pre-attempt gates is a deadline
-        failure, not a zero-second request."""
+        """Per-attempt HTTP timeout: standing config, or each stage
+        capped to the remaining deadline (an expired remainder raises).
+        """
         if deadline is None:
             return self.timeout
         remaining = deadline - self._clock()
@@ -504,12 +420,10 @@ class LLMClient:
                     ):
                         # OpenRouter :free endpoints transiently return
                         # 400 "Provider returned error" for upstream
-                        # failures; identical payloads succeed on
-                        # retry — retry with backoff, capped like
-                        # 5xx. The match is a case-insensitive
-                        # substring so one wording change upstream
-                        # cannot disable the retry. Any other 400 is
-                        # a real request error and fails fast.
+                        # failures; retry with backoff capped like 5xx.
+                        # Case-insensitive substring: one wording change
+                        # upstream cannot disable the retry. Any other
+                        # 400 is a real request error and fails fast.
                         last_rate_limited = False
                         last_failure = "transient provider error (HTTP 400)"
                         backoff_stage += 1
@@ -551,9 +465,9 @@ class LLMClient:
                 and last_rate_limited
                 and not reset_used
             ):
-                # Rate windows are per-minute: reopen the ring, wait
-                # one backoff, and retry once more — a single request;
-                # if that fails too, the exhaustion is final.
+                # Rate windows are per-minute: reopen the ring, wait one
+                # backoff, and retry once more — a single request; if that
+                # fails too, the exhaustion is final.
                 reset_used = True
                 backoff_stage = 0
                 ring.reset()
@@ -704,10 +618,9 @@ class LLMClient:
         usage = payload.get("usage")
         if isinstance(usage, dict) and usage:
             # Top-level counts only: detail fields (reasoning, cache)
-            # are subsets of these and must never be added on top.
-            # A MISSING count (key absent or None) is estimated at
-            # chars/4 and named in estimated_fields; a PRESENT count
-            # — including a literal 0 — is kept verbatim, so genuine
+            # are subsets and are never added on top. A MISSING count
+            # is estimated at chars/4 and named in estimated_fields; a
+            # PRESENT count (even a literal 0) stays verbatim, so
             # under-reporting stays visible to sanity_check_usage.
             usage_raw: dict[str, Any] = dict(usage)
             estimated: list[str] = []

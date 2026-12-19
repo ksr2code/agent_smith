@@ -1,9 +1,5 @@
-"""Tests for the T15 LLM client: KeyRing rotation, provider
-fallback with the canonical-name invariant, pacing, and honest
-usage parsing (reasoning subsets never added; estimate fallback).
-
-All HTTP is scripted with httpx.MockTransport; sleeps are recorded,
-never performed; key values are dummies injected via monkeypatch.
+"""Tests for the T15 LLM client (ADR-0006): rotation, fallback,
+pacing, honest usage parsing. MockTransport + recorded sleeps only.
 """
 
 import json
@@ -65,12 +61,7 @@ def _models_a() -> dict:
 
 
 class _Scripted:
-    """MockTransport backend scripting one outcome per request.
-
-    Outcomes: ("json", code, body) or ("error", exception). Records
-    the Authorization header and parsed body of every request, and
-    every sleep call.
-    """
+    """Scripted outcomes per request; records auth headers, bodies, sleeps."""
 
     def __init__(self) -> None:
         self.script: list[tuple] = []
@@ -137,9 +128,7 @@ def _client(
 
 
 class _FakeClock:
-    """Injectable monotonic clock: tests advance it manually, so
-    wall-clock pacing is deterministic (a recorded sleep does NOT
-    advance it — the test says how much time passed)."""
+    """Manual monotonic clock: recorded sleeps do NOT advance it."""
 
     def __init__(self) -> None:
         self.now = 1000.0
@@ -157,10 +146,8 @@ _MESSAGES = [{"role": "user", "content": "hello"}]
 def test_chat_endpoint_is_base_plus_suffix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: posting to the base url — provider api_url is
-    # the OpenAI-compatible BASE; the chat endpoint must be
-    # {base}/chat/completions (groq 404s with 'POST /openai/v1'
-    # otherwise).
+    # Discriminates: posting to the bare base url (endpoint must append
+    # /chat/completions).
     seen: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -180,9 +167,8 @@ def test_chat_endpoint_is_base_plus_suffix(
 
 
 def test_success_parse(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Discriminates: a parser that drops finish_reason, invents
-    # retries, loses the raw usage block, or reports the provider
-    # alias instead of the canonical model name.
+    # Discriminates: dropped fields, invented retries, usage_raw lost,
+    # or the provider alias reported as model_name.
     usage = {"prompt_tokens": 100, "completion_tokens": 50}
     scripted = _Scripted()
     scripted.add(200, _reply(usage=usage))
@@ -207,8 +193,7 @@ def test_success_parse(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_429_rotates_to_next_key_immediately(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: retrying the same throttled key (must rotate) or
-    # sleeping on rotation (rotation IS the backoff — immediate).
+    # Discriminates: retrying the throttled key or sleeping on rotation.
     scripted = _Scripted()
     scripted.add(429, {"error": {"message": "rate limited"}})
     scripted.add(200, _reply())
@@ -227,10 +212,8 @@ def test_429_rotates_to_next_key_immediately(
 def test_all_keys_429_falls_through_to_next_provider(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: a client that stays on the exhausted provider or
-    # leaks the provider alias into model_name (the grader warns on
-    # multiple model names per run). api_url must record the actual
-    # endpoint used.
+    # Discriminates: staying on the exhausted provider or leaking the
+    # alias into model_name; api_url must be the endpoint actually used.
     scripted = _Scripted()
     scripted.add(429, {"error": {"message": "rate limited"}})
     scripted.add(429, {"error": {"message": "rate limited"}})
@@ -258,8 +241,7 @@ def test_all_keys_429_falls_through_to_next_provider(
 def test_last_provider_rate_limited_resets_and_retries_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: giving up when every key is exhausted although
-    # per-minute windows reopen — reset + backoff + one more try.
+    # Discriminates: giving up although per-minute windows reopen.
     scripted = _Scripted()
     scripted.add(429, {"error": {"message": "rate limited"}})
     scripted.add(429, {"error": {"message": "rate limited"}})
@@ -297,8 +279,7 @@ def test_reset_retry_exhausted_raises_llm_error(
 def test_auth_rejection_exhausts_key_permanently(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: reusing a 401'd key on the next generate call —
-    # auth failures must mark the key exhausted permanently.
+    # Discriminates: reusing a 401'd key on the next generate call.
     scripted = _Scripted()
     clock = _FakeClock()
     scripted.add(401, {"error": {"message": "bad key"}})
@@ -353,8 +334,7 @@ def test_other_auth_rejections_exhaust_key(
 def test_server_error_backs_off_same_key_exponentially(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: rotating keys on a 5xx (the key is innocent —
-    # the server is down) or a flat retry interval (must be 1s, 2s).
+    # Discriminates: rotating keys on a 5xx or a flat retry interval.
     scripted = _Scripted()
     scripted.add(500, {"error": {"message": "overloaded"}})
     scripted.add(500, {"error": {"message": "overloaded"}})
@@ -392,9 +372,8 @@ def test_transport_error_backs_off_same_key(
 def test_transient_openrouter_400_retries_then_succeeds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: failing fast on a transient upstream 400 — the
-    # identical payload succeeds on retry, so it must back off on
-    # the same key instead of raising.
+    # Discriminates: failing fast on a transient upstream 400 (the
+    # identical payload succeeds on retry).
     scripted = _Scripted()
     scripted.add(400, {"error": {"message": "Provider returned error"}})
     scripted.add(200, _reply())
@@ -412,9 +391,8 @@ def test_transient_openrouter_400_retries_then_succeeds(
 
 
 def test_real_400_fails_fast(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Discriminates: retrying a GENUINE payload error — a real 400
-    # must raise immediately with the provider's message, no sleeps,
-    # no second attempt.
+    # Discriminates: retrying a genuine payload error — must raise at
+    # once, no sleeps, no second attempt.
     scripted = _Scripted()
     scripted.add(400, {"error": {"message": "invalid model"}})
     client = _client(
@@ -432,9 +410,8 @@ def test_real_400_fails_fast(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_transient_openrouter_400_ladder_yields_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: an endless transient-400 stream wedging one key
-    # — the exponential ladder runs, the cap yields the key, and the
-    # ring's second key serves the success.
+    # Discriminates: an endless transient-400 stream wedging one key —
+    # the cap yields it and the ring's second key serves the success.
     scripted = _Scripted()
     for _ in range(6):
         scripted.add(400, {"error": {"message": "Provider returned error"}})
@@ -455,8 +432,7 @@ def test_transient_openrouter_400_ladder_yields_key(
 def test_persistent_server_errors_yield_the_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: an infinite 5xx retry loop — after the backoff
-    # cap the key must be yielded and the chain move on.
+    # Discriminates: an infinite 5xx retry loop — the cap yields the key.
     scripted = _Scripted()
     for _ in range(6):
         scripted.add(500, {"error": {"message": "down"}})
@@ -493,8 +469,7 @@ def test_other_4xx_raises_llm_error_with_provider_message(
 def test_malformed_choices_payload_raises_llm_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: a 200 whose choices[0] is not an object crashing
-    # with AttributeError instead of a diagnosable LLMError.
+    # Discriminates: a non-object choices[0] crashing with AttributeError.
     scripted = _Scripted()
     scripted.add(200, {"choices": ["garbage"]})
     client = _client(
@@ -511,10 +486,8 @@ def test_root_models_json_schema_is_loadable(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    # Discriminates: a malformed root models.json breaking startup —
-    # the real config file must parse into providers and alias maps.
-    # chdir away from any developer .env so keys are genuinely
-    # unresolved (deterministic zero-key warnings + error path).
+    # Discriminates: a malformed root models.json breaking startup.
+    # chdir away from any developer .env so keys are truly unset.
     monkeypatch.chdir(tmp_path)
     root_config = Path(__file__).resolve().parent.parent / "models.json"
     with pytest.warns(UserWarning):
@@ -535,10 +508,8 @@ def test_root_models_json_schema_is_loadable(
 
 
 def test_root_models_json_limits_are_subject_contract() -> None:
-    # Discriminates: placeholder or tuning values drifting into the
-    # limits block — these are the subject's contract numbers, read
-    # verbatim by T18/T19, so the blocks are pinned field-exact
-    # (an extra or missing key breaks the equality either way).
+    # Discriminates: placeholder values drifting into the contract
+    # limits blocks (pinned field-exact; T18/T19 read them verbatim).
     config = json.loads(
         (Path(__file__).resolve().parent.parent / "models.json").read_text(
             encoding="utf-8"
@@ -562,8 +533,7 @@ def test_models_json_loaded_from_file_path(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    # Discriminates: the str/Path loading branch of models_json —
-    # only ever exercised dict fixtures before.
+    # Discriminates: the str/Path loading branch of models_json.
     models_file = tmp_path / "models.json"
     models_file.write_text(json.dumps(_models_ab()), encoding="utf-8")
     scripted = _Scripted()
@@ -617,7 +587,7 @@ def test_reasoning_tokens_are_never_added(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Discriminates: summing reasoning-token detail fields into the
-    # top-level counts — details are subsets of completion_tokens.
+    # top-level counts (details are subsets of completion_tokens).
     usage = {
         "prompt_tokens": 100,
         "completion_tokens": 50,
@@ -656,8 +626,8 @@ def test_null_content_is_empty_string(
 def test_missing_usage_is_estimated_and_marked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: zeros silently swallowed as real usage — the
-    # estimate must be chars/4 AND flagged in usage_raw.
+    # Discriminates: zeros silently swallowed as real usage (must be
+    # chars/4 AND flagged in usage_raw).
     scripted = _Scripted()
     scripted.add(200, _reply(content="abcdefgh"))  # no usage block
     client = _client(
@@ -676,8 +646,7 @@ def test_empty_usage_dict_takes_whole_estimate_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Discriminates: an empty usage dict slipping into the partial
-    # path — no counts exist to keep, so it must behave exactly like
-    # an absent block (full estimate + the `estimated` marker).
+    # path (it must behave exactly like an absent block).
     scripted = _Scripted()
     scripted.add(200, _reply(content="abcdefgh", usage={}))
     client = _client(
@@ -699,10 +668,9 @@ def test_empty_usage_dict_takes_whole_estimate_path(
 def test_partial_usage_missing_prompt_tokens_is_estimated_and_flagged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: a usage block present but missing prompt_tokens
-    # silently yielding a 0 input count — the missing count must be
-    # estimated at chars/4 and named in estimated_fields, while the
-    # present completion count stays verbatim.
+    # Discriminates: a usage block missing prompt_tokens silently
+    # yielding a 0 input count (must be estimated + flagged; present
+    # counts stay verbatim).
     usage = {"completion_tokens": 50}
     scripted = _Scripted()
     scripted.add(200, _reply(content="abcdefgh", usage=usage))
@@ -725,8 +693,7 @@ def test_partial_usage_missing_completion_tokens_is_estimated_and_flagged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Discriminates: the mirror case — missing completion_tokens
-    # estimated from the visible text while the prompt count stays
-    # verbatim.
+    # estimated while the prompt count stays verbatim.
     usage = {"prompt_tokens": 100}
     scripted = _Scripted()
     scripted.add(200, _reply(content="abcdefgh", usage=usage))
@@ -749,9 +716,8 @@ def test_partial_usage_present_values_stay_verbatim(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Discriminates: estimating over a PRESENT count — a literal 0
-    # with visible text is genuine under-reporting that the sanity
-    # check must keep catching, so present values (even a numeric
-    # string) are int()'d and reported unchanged, with no flag.
+    # with visible text is genuine under-reporting the sanity check
+    # must keep catching.
     usage = {"prompt_tokens": 0, "completion_tokens": "12"}
     scripted = _Scripted()
     scripted.add(200, _reply(content="abcdefgh", usage=usage))
@@ -766,17 +732,15 @@ def test_partial_usage_present_values_stay_verbatim(
     assert resp.output_tokens == 12
     assert "estimated_fields" not in resp.usage_raw
     assert resp.usage_raw == {"prompt_tokens": 0, "completion_tokens": "12"}
-    # A reported 0 with visible text still fires the divergence note —
-    # genuine under-reporting stays catchable.
+    # A reported 0 with visible text still fires the divergence note.
     assert sanity_check_usage(resp.text, resp) is not None
 
 
 def test_partial_usage_explicit_none_counts_are_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: treating an explicit null count as present —
-    # some providers report null; None is MISSING, so both counts
-    # get estimated and flagged in order.
+    # Discriminates: treating an explicit null count as present (None
+    # is MISSING — both counts estimated and flagged).
     usage = {"prompt_tokens": None, "completion_tokens": None}
     scripted = _Scripted()
     scripted.add(200, _reply(content="abcdefgh", usage=usage))
@@ -805,10 +769,9 @@ def test_garbage_usage_count_raises_llm_error(
     bad_value: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: an unparseable count value escaping int() as a
-    # raw ValueError (and, before the estimate refactor, silently
-    # zeroing as falsy garbage) — garbage counts must be a
-    # diagnosable LLMError naming the provider and the field.
+    # Discriminates: an unparseable count escaping as a raw ValueError
+    # (or silently zeroing) — must be an LLMError naming provider +
+    # field.
     usage = {"prompt_tokens": 7, "completion_tokens": 9}
     usage[bad_field] = bad_value
     scripted = _Scripted()
@@ -828,9 +791,7 @@ def test_garbage_usage_count_raises_llm_error(
 def test_pacing_between_generate_calls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: hammering the free tier — consecutive requests
-    # must space at least min_request_interval_s apart (recorded,
-    # never real-slept). First-ever call never sleeps.
+    # Discriminates: hammering the free tier; first call never sleeps.
     scripted = _Scripted()
     clock = _FakeClock()
     scripted.add(200, _reply())
@@ -851,9 +812,7 @@ def test_pacing_between_generate_calls(
 def test_pacing_sleeps_only_the_remainder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: a full-interval sleep on top of elapsed wall
-    # time — only interval minus elapsed may be slept, and a call
-    # long after the last request must not sleep at all.
+    # Discriminates: a full-interval sleep on top of elapsed wall time.
     scripted = _Scripted()
     clock = _FakeClock()
     scripted.add(200, _reply())
@@ -878,10 +837,8 @@ def test_pacing_sleeps_only_the_remainder(
 def test_past_deadline_raises_before_any_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: a call starting after the budget already ran out
-    # firing HTTP anyway — the pre-attempt check must refuse before
-    # the first request, with zero transport calls, and stay in the
-    # LLMError family callers already handle.
+    # Discriminates: firing HTTP after the budget already ran out (the
+    # pre-attempt check must refuse before the first request).
     scripted = _Scripted()
     scripted.add(200, _reply())  # must never be consumed
     clock = _FakeClock()
@@ -902,9 +859,8 @@ def test_past_deadline_raises_before_any_request(
 def test_entry_pacing_sleep_capped_to_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: the entry pacing sleep ignoring a deadline — a
-    # 4 s pace against a 1.5 s remainder must sleep 1.5 s, not blow
-    # the budget before the call's first request.
+    # Discriminates: the entry pacing sleep ignoring a deadline (a 4 s
+    # pace against a 1.5 s remainder must sleep 1.5 s).
     scripted = _Scripted()
     clock = _FakeClock()
     scripted.add(200, _reply())
@@ -925,7 +881,7 @@ def test_entry_pacing_past_deadline_raises_before_sleeping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Discriminates: sleeping the full pacing interval after the
-    # budget expired — remaining <= 0 must raise before any sleep.
+    # budget expired (remaining <= 0 must raise before any sleep).
     scripted = _Scripted()
     clock = _FakeClock()
     scripted.add(200, _reply())
@@ -946,8 +902,8 @@ def test_entry_pacing_past_deadline_raises_before_sleeping(
 def test_backoff_sleep_capped_to_deadline_remaining(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: a 5xx backoff step sleeping its full ladder
-    # value past the deadline — the wait must cap to the remainder.
+    # Discriminates: a 5xx backoff step sleeping its full ladder value
+    # past the deadline (must cap to the remainder).
     scripted = _Scripted()
     clock = _FakeClock()
     scripted.add(500, {"error": {"message": "overloaded"}})
@@ -967,10 +923,9 @@ def test_backoff_sleep_capped_to_deadline_remaining(
 def test_reset_retry_capped_and_refused_at_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: the last-provider reset path — its wait caps to
-    # the remaining budget and its final pre-attempt check refuses
-    # the request once that budget is gone (the capped sleep itself
-    # can be what exhausts it, so the check is not redundant).
+    # Discriminates: the reset path ignoring the deadline — its wait
+    # caps to the remaining budget and the final pre-attempt check
+    # refuses the request once that budget is gone.
     scripted = _Scripted()
     clock = _FakeClock()
     for _ in range(3):
@@ -997,11 +952,9 @@ def test_reset_retry_capped_and_refused_at_deadline(
 def test_readtimeout_at_deadline_raises_deadline_exceeded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: the in-flight capped request dying with a
-    # ReadTimeout exactly at the deadline and the ladder retrying —
-    # the next decision point must convert the transport error into
-    # LLMDeadlineExceeded instead of looping, and the wait between
-    # must never go negative (real time.sleep would raise).
+    # Discriminates: an in-flight capped request dying with ReadTimeout
+    # at the deadline and the ladder retrying — the next decision point
+    # must convert it (and the wait must never go negative).
     scripted = _Scripted()
     clock = _FakeClock()
     reads = 0
@@ -1031,9 +984,8 @@ def test_readtimeout_at_deadline_raises_deadline_exceeded(
 def test_attempt_timeout_helper_math(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: the per-attempt timeout ignoring the deadline —
-    # it must be the standing 110/10 config when no deadline is set,
-    # and min(config stage, remaining) per stage when one is.
+    # Discriminates: the attempt timeout ignoring the deadline (must
+    # be the standing 110/10 config, or min(stage, remaining)).
     scripted = _Scripted()
     clock = _FakeClock()
     client = _client(
@@ -1058,10 +1010,9 @@ def test_attempt_timeout_helper_math(
 def test_attempt_timeout_past_deadline_raises_immediately(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: the timeout helper building a zero/negative
-    # httpx.Timeout when the budget ran out inside the pre-gate →
-    # HTTP-call window — it must raise LLMDeadlineExceeded there
-    # (inside _post's try, so pacing still records the exchange).
+    # Discriminates: a zero/negative httpx.Timeout when the budget ran
+    # out in the gate->HTTP window (must raise LLMDeadlineExceeded
+    # inside _post's try, so pacing still records the exchange).
     scripted = _Scripted()
     clock = _FakeClock()
     client = _client(
@@ -1079,10 +1030,8 @@ def test_model_entry_order_sets_primary_and_backup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Discriminates: chain order taken from the top-level providers
-    # list instead of the model entry's own providers mapping — the
-    # owner declares per model which provider is primary (listed
-    # first), even when the providers list names it later. The 429
-    # exhausts the primary; the backup must serve the fallback.
+    # list instead of the model entry's own providers mapping (first
+    # listed there = primary).
     models = {
         "providers": [
             {
@@ -1123,8 +1072,7 @@ def test_model_entry_order_sets_primary_and_backup(
         },
     )
     resp = client.generate(_MESSAGES, "zephyr")
-    # Both primary keys 429 (primary_later is exhausted) before the
-    # backup provider serves the fallback.
+    # Both primary keys 429 before the backup provider serves.
     assert scripted.auths == [
         "Bearer sk-a1",
         "Bearer sk-a2",
@@ -1137,10 +1085,9 @@ def test_model_entry_order_sets_primary_and_backup(
 def test_zero_key_provider_warns_and_error_names_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: a provider whose env vars are all unset failing
-    # with a generic "last failure: unknown" — construction must warn
-    # naming the env-var NAMES (never values), and the final error
-    # must say no keys were resolved, not pretend a request failed.
+    # Discriminates: a zero-key provider failing with a generic "last
+    # failure: unknown" — construction must warn with env-var NAMES,
+    # never values.
     scripted = _Scripted()
     with pytest.warns(UserWarning) as caught:
         client = LLMClient(
@@ -1163,9 +1110,8 @@ def test_zero_key_provider_warns_and_error_names_it(
 def test_rate_limited_keys_reopen_on_next_generate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: a 429-exhausted key staying benched forever —
-    # per-minute windows reopen, so the next generate() call must
-    # serve the same key again.
+    # Discriminates: a 429-exhausted key staying benched forever
+    # (per-minute windows reopen on the next generate() call).
     scripted = _Scripted()
     scripted.add(429, {"error": {"message": "rate limited"}})
     scripted.add(429, {"error": {"message": "rate limited"}})
@@ -1192,9 +1138,8 @@ def test_rate_limited_keys_reopen_on_next_generate(
 def test_auth_exhausted_keys_never_rejoin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: the reopen sweeping auth-rejected keys back in —
-    # a 401'd key must stay out across generate() calls, and the
-    # error must say the keys are exhausted (not "unknown").
+    # Discriminates: the reopen sweeping auth-rejected keys back in
+    # (a 401'd key stays out; the error must not say "unknown").
     scripted = _Scripted()
     scripted.add(401, {"error": {"message": "bad key"}})
     client = _client(
@@ -1218,8 +1163,7 @@ def test_env_file_loaded_with_real_env_precedence(
     tmp_path: Path,
 ) -> None:
     # Discriminates: file values overriding the process environment
-    # (real environment must win) and a missing env var silently
-    # dropping a key.
+    # (real environment must win) or a missing var dropping a key.
     env_file = tmp_path / ".env"
     env_file.write_text(
         'T15_KEY_A1=file-a1\n# comment line\nT15_KEY_B1="file-b1"\n',
@@ -1241,8 +1185,7 @@ def test_env_file_loaded_with_real_env_precedence(
 
 
 def test_timeout_constants(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Discriminates: httpx's 5 s default read timeout, which starves
-    # slow reasoning models.
+    # Discriminates: httpx's 5 s default read timeout creeping back.
     scripted = _Scripted()
     scripted.add(200, _reply())
     client = _client(
@@ -1290,7 +1233,7 @@ def test_keyring_exhaustion_returns_none() -> None:
 
 def test_keyring_reset_reopens_only_rate_limited() -> None:
     # Discriminates: reset() sweeping permanently retired keys back
-    # in — rate windows reopen, auth rejections never do.
+    # in (rate windows reopen; auth rejections never do).
     ring = KeyRing(["k1", "k2"])
     ring.mark_exhausted("k1")  # rate-limited (default)
     ring.mark_exhausted("k2", permanent=True)  # auth-rejected
@@ -1310,8 +1253,7 @@ def test_keyring_repr_never_contains_key_material() -> None:
 def test_sanity_check_usage_flags_divergence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Hidden reasoning: 5000 tokens reported, ~250 implied by the
-    # visible text (>5x) — must produce a note.
+    # Hidden reasoning: 5000 reported vs ~250 implied (>5x) — a note.
     scripted = _Scripted()
     usage = {"prompt_tokens": 10, "completion_tokens": 5000}
     scripted.add(200, _reply(content="a" * 1000, usage=usage))
@@ -1331,8 +1273,7 @@ def test_sanity_check_usage_empty_text_with_reported_tokens(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Discriminates: the empty-reply boundary — ANY reported output
-    # tokens with zero visible text is the hidden-reasoning
-    # signature, not just large counts.
+    # token with zero visible text is the hidden-reasoning signature.
     scripted = _Scripted()
     usage = {"prompt_tokens": 10, "completion_tokens": 3}
     scripted.add(200, _reply(content="", usage=usage))
@@ -1365,8 +1306,8 @@ def test_sanity_check_usage_quiet_when_aligned(
 
 
 def test_duplicate_provider_name_rejected() -> None:
-    # Discriminates: a models.json typo reusing a provider name
-    # silently dropping that provider's keys (last-wins dict write).
+    # Discriminates: a duplicate provider name silently dropping that
+    # provider's keys (last-wins dict write).
     models = {
         "providers": [
             {"name": "prov_a", "api_url": "https://a", "keys_env": []},
@@ -1379,8 +1320,8 @@ def test_duplicate_provider_name_rejected() -> None:
 
 
 def test_duplicate_canonical_model_rejected() -> None:
-    # Discriminates: two entries claiming the same canonical model
-    # silently keeping only the last alias mapping.
+    # Discriminates: two entries claiming the same canonical model,
+    # only the last alias mapping surviving.
     models = {
         "providers": [
             {"name": "prov_a", "api_url": "https://a", "keys_env": []},
@@ -1395,8 +1336,7 @@ def test_duplicate_canonical_model_rejected() -> None:
 
 
 def test_env_file_accepts_export_prefix(tmp_path: Path) -> None:
-    # Discriminates: the standard shell form "export KEY=VALUE" in a
-    # developer .env silently not resolving.
+    # Discriminates: the shell form "export KEY=VALUE" not resolving.
     env_file = tmp_path / ".env"
     env_file.write_text(
         "export T15_KEY_EXPORTED=sk-exported\n", encoding="utf-8"
@@ -1408,10 +1348,8 @@ def test_env_file_accepts_export_prefix(tmp_path: Path) -> None:
 def test_decoding_error_retried_like_transport_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: httpx.DecodingError NOT being a TransportError
-    # subclass (verified: issubclass(...) is False in this httpx) —
-    # a truncated/undecodable body must still be retried like any
-    # transport failure instead of crashing the call.
+    # Discriminates: DecodingError not being a TransportError subclass
+    # (verified in this httpx) — a truncated body must still retry.
     scripted = _Scripted()
     scripted.add_error(httpx.DecodingError("truncated body"))
     scripted.add(200, _reply())
@@ -1430,9 +1368,8 @@ def test_decoding_error_retried_like_transport_error(
 def test_transient_400_gate_is_substring_case_insensitive(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: the exact-match gate disabling the retry on one
-    # wording change — a variant message ("Provider returned error:
-    # upstream timeout") must still be retried with the same backoff.
+    # Discriminates: an exact-match 400 gate disabled by one wording
+    # change upstream (a variant message must still retry).
     scripted = _Scripted()
     scripted.add(
         400,
@@ -1455,9 +1392,8 @@ def test_transient_400_gate_is_substring_case_insensitive(
 def test_provider_error_message_bounded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: the JSON error branch rendering an unbounded
-    # provider message into the raised LLMError while the text
-    # fallback truncates at 200 — both must truncate alike.
+    # Discriminates: an unbounded provider message in the raised
+    # LLMError while the text fallback truncates at 200.
     scripted = _Scripted()
     scripted.add(400, {"error": {"message": "x" * 300}})
     client = _client(
@@ -1471,9 +1407,8 @@ def test_provider_error_message_bounded(
 def test_pre_request_deadline_raise_leaves_next_call_unpaced(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: a deadline-exceeded raise from _attempt_timeout
-    # BEFORE any HTTP going out counting as a request — the phantom
-    # request must not force a pacing sleep on the next call.
+    # Discriminates: a deadline-exceeded raise BEFORE any HTTP going
+    # out counting as a request (the phantom pace must not happen).
     scripted = _Scripted()
     scripted.add(200, _reply())  # consumed by the second call only
     readings = iter([1000.0, 2000.0])
@@ -1500,7 +1435,7 @@ def test_content_list_of_parts_joins_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Discriminates: str() over a multimodal content list — a Python
-    # repr no extractor can parse. Only text parts are joined.
+    # repr no extractor can parse (only text parts are joined).
     scripted = _Scripted()
     body = {
         "choices": [
@@ -1532,8 +1467,8 @@ def test_content_list_of_parts_joins_text(
 def test_content_list_without_text_parts_is_empty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: a list with no text parts yielding the list
-    # repr as the reply text — the text must be empty instead.
+    # Discriminates: a list with no text parts yielding a list repr
+    # as the reply text (must be empty instead).
     scripted = _Scripted()
     body = {
         "choices": [

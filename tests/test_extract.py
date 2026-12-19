@@ -1,9 +1,6 @@
-"""Tests for the T16 code extractor (agent/extract.py, ADR-0004).
+"""Tests for the T16 code extractor (ADR-0004).
 
-One real-looking sample per action dialect plus the ladder edges the
-plan pins down: unclosed fence (reply cut mid-block), Hermes
-trailing-comma repair, XML numeric coercion, ReAct dict input, empty
-text, fences inside prose, first-fence-wins, and unparseable JSON.
+One real-looking sample per dialect plus the pinned ladder edges.
 """
 
 import ast
@@ -671,8 +668,7 @@ def test_four_backtick_fence_with_three_in_string() -> None:
 
 
 def test_four_backtick_fence_closes_at_shorter_bare_fence() -> None:
-    # Documented limit: a bare three-backtick line inside a block
-    # opened with four backticks still closes it.
+    # Documented limit: a bare 3-backtick line closes a 4-backtick block.
     reply = "````python\nx = 1\n```\ny = 2\n````\n"
     result = extract_code(reply)
     assert result.status == "ok"
