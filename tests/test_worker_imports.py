@@ -72,6 +72,7 @@ def test_wildcard_requires_a_submodule_of_its_root(name: str) -> None:
 def test_finder_checks_before_loading(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # monkeypatch restores Python's search paths and finders after the test.
     # 1. Create a real package and put its folder on Python's search path.
     package = tmp_path / "import_gate_fixture"
     package.mkdir()

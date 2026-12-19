@@ -10,6 +10,8 @@ from importlib.machinery import ModuleSpec
 from types import ModuleType
 
 
+# MetaPathFinder is Python's finder interface. Once in sys.meta_path,
+# this gate gets a find_spec() call whenever Python asks it to find a module.
 class ImportGate(MetaPathFinder):
     """Check user imports and module loads in the worker."""
 
