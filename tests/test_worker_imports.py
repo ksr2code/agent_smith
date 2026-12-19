@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from sandbox.module_proxy import SafeModuleProxy
 from sandbox.worker import ImportGate
 
 
@@ -49,14 +50,17 @@ def test_from_import_accepts_an_ordinary_member() -> None:
     # ✅ deque: class covered by the parent rule.
     gate = ImportGate(["collections"])
     module = gate.checked_import("collections", fromlist=("deque",))
-    assert module is collections
+    assert type(module) is SafeModuleProxy
+    assert module.deque is collections.deque
 
 
 def test_wildcard_allows_submodule() -> None:
     # collections.* permits abc through both import forms.
     gate = ImportGate(["collections", "collections.*"])
-    assert gate.checked_import("collections", fromlist=("abc",)) is collections
-    assert gate.checked_import("collections.abc") is collections
+    parent = gate.checked_import("collections", fromlist=("abc",))
+    direct = gate.checked_import("collections.abc")
+    assert type(parent.abc) is SafeModuleProxy
+    assert parent.abc.__name__ == direct.abc.__name__ == "collections.abc"
 
 
 @pytest.mark.parametrize("name", ["collections", "collections_other.abc"])

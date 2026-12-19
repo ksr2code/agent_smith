@@ -9,6 +9,8 @@ from importlib.abc import MetaPathFinder
 from importlib.machinery import ModuleSpec
 from types import ModuleType
 
+from sandbox.module_proxy import SafeModuleProxy
+
 
 # MetaPathFinder is Python's finder interface. Once in sys.meta_path,
 # this gate gets a find_spec() call whenever Python asks it to find a module.
@@ -35,7 +37,7 @@ class ImportGate(MetaPathFinder):
         locals: dict[str, object] | None = None,
         fromlist: Sequence[str] | None = (),
         level: int = 0,
-    ) -> ModuleType:
+    ) -> SafeModuleProxy:
         """Check the request before Python can return a cached module."""
         if level != 0:
             raise ImportError("relative import denied")
@@ -49,7 +51,7 @@ class ImportGate(MetaPathFinder):
                 qualified = f"{name}.{member}"
                 if isinstance(sys.modules.get(qualified), ModuleType):
                     self._require_allowed(qualified)
-        return module
+        return SafeModuleProxy(module)
 
     def find_spec(
         self,
