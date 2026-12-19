@@ -191,3 +191,40 @@ def test_error_with_nothing_else() -> None:
     # Catches: an empty failed result rendering as an empty string.
     out = format_tool_result(_result(error=True))
     assert out == "[TOOL ERROR] {}"
+
+
+def test_negative_cap_returns_empty() -> None:
+    # Catches: a negative cap returning more than it allows.
+    out = format_tool_result(
+        _result(TextContent(type="text", text="abc")), cap=-1
+    )
+    assert out == ""
+
+
+def test_zero_cap_returns_empty() -> None:
+    # Catches: a zero cap emitting content or crashing.
+    out = format_tool_result(
+        _result(TextContent(type="text", text="abc")), cap=0
+    )
+    assert out == ""
+
+
+def test_deep_structured_never_raises() -> None:
+    # Catches: RecursionError escaping the never-raises guard.
+    deep: dict = {}
+    node = deep
+    for _ in range(2000):
+        node["n"] = {}
+        node = node["n"]
+    assert format_tool_result(_result(structured=deep)) == "{}"
+
+
+def test_error_mark_survives_truncation() -> None:
+    # Catches: truncation dropping the error mark or the note.
+    huge = "e" * 50_000
+    out = format_tool_result(
+        _result(TextContent(type="text", text=huge), error=True)
+    )
+    assert out.startswith("[TOOL ERROR] ")
+    assert len(out) <= 8_000
+    assert out.rpartition("\n")[2].startswith("[truncated ")

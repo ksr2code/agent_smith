@@ -35,16 +35,16 @@ def _dump_structured(structured: dict[str, Any] | None) -> str:
     """JSON of the structured content, or {} when it will not dump."""
     try:
         return json.dumps(structured or {})
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return "{}"
 
 
 def _truncated(body: str, cap: int) -> str:
-    """Head of ``body`` plus a note, the whole result within ``cap``."""
+    """Head + within-cap note; tiny caps cannot keep an error mark."""
     kept = cap - 1 - len(_TRUNC_NOTE.format(0))
     while kept >= 1:
         note = _TRUNC_NOTE.format(len(body) - kept)
         if kept + 1 + len(note) <= cap:
             return body[:kept] + "\n" + note
         kept -= 1
-    return _TRUNC_NOTE.format(len(body))[:cap]
+    return _TRUNC_NOTE.format(len(body))[: max(cap, 0)]
