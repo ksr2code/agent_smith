@@ -252,6 +252,12 @@ def test_default_import_rules(config: SandboxConfig) -> None:
     assert len(config.authorized_imports) == len(expected)
 
 
+def test_default_directories_and_limits(config: SandboxConfig) -> None:
+    assert config.allowed_directories == ["/testbed", "/tmp/agent"]
+    assert config.max_execution_time_seconds == 30
+    assert config.max_memory_mb == 512
+
+
 # --- Start the worker to verify that the import rules take effect --------
 # --- Worker check 1/3 - import all 16 modules in DEFAULT_ROOTS -----------
 
@@ -415,10 +421,15 @@ def test_import_denied_from_json_tool(sandbox: SandboxProcess) -> None:
 
 
 def test_import_denied_relative_abc(sandbox: SandboxProcess) -> None:
-    # ❌ relative import
-    code = """__package__ = 'collections'
-from . import abc"""
-    _check_import_denied(sandbox, code)
+    # T07: Test import gate denial with a parent package set.
+    # ❌ relative import, even without a known parent package
+    _check_import_denied(sandbox, "from . import abc")
+
+
+def test_import_denied_after_allowed_import(sandbox: SandboxProcess) -> None:
+    # ✅ re | ❌ enum, even when re has already loaded it
+    _import_allowed_module(sandbox, "re")
+    _check_import_denied(sandbox, "import enum")
 
 
 def _assert_import_denied(result: ExecutionResult) -> None:
@@ -770,11 +781,39 @@ def test_attribute_denied_class_mro(sandbox: SandboxProcess) -> None:
     _check_direct_access_denied(sandbox, "list.__class__.__mro__")
 
 
+@pytest.mark.parametrize("field", ["__code__", "__globals__"])
+def test_function_metadata_denied(sandbox: SandboxProcess, field: str) -> None:
+    # ❌ Direct reads of function metadata, independent of module imports.
+    code = f"""def example():
+    return 7
+
+example.{field}"""
+    _check_direct_access_denied(sandbox, code)
+
+
+def _prepare_number_field(sandbox: SandboxProcess) -> None:
+    # ✅ Public field. A setup error must fail before the denial check.
+    setup = """
+class Item:
+    count = 3
+
+    @property
+    def __globals__(self):
+        return self.count
+
+item = Item()
+print(item.count)
+"""
+    result = sandbox.execute(setup, task_deadline=time.monotonic() + 30)
+    assert result.status == "ok", result.error
+    assert result.stdout == "3\n"
+
+
 def test_attribute_denied_getattribute(sandbox: SandboxProcess) -> None:
-    # ❌ __getattribute__
-    _check_direct_access_denied(
-        sandbox, "object.__getattribute__(1, '__class__')"
-    )
+    # ❌ __getattribute__ with a restricted field
+    _prepare_number_field(sandbox)
+    code = "object.__getattribute__(item, '__globals__')"
+    _check_direct_access_denied(sandbox, code)
 
 
 def test_attribute_denied_reserved_builtins(sandbox: SandboxProcess) -> None:
@@ -921,6 +960,37 @@ Item.{prefix}sample
     _assert_attribute_denied(result)
 
 
+@pytest.mark.parametrize(
+    ("prefix", "suffix"),
+    [
+        ("gi_", "frame"),
+        ("cr_", "frame"),
+        ("tb_", "next"),
+        ("tb_", "frame"),
+        ("f_", "globals"),
+        ("f_", "builtins"),
+    ],
+)
+def test_runtime_reserved_prefix_denied(
+    sandbox: SandboxProcess, prefix: str, suffix: str
+) -> None:
+    # Use ordinary values so the result tests the name check alone.
+    # ✅ public → 7
+    # ❌ gi_frame, cr_frame, tb_next, tb_frame, f_globals, f_builtins
+    code = f"""
+class Item:
+    public = 7
+    {prefix}{suffix} = 3
+
+item = Item()
+print(getattr(item, "pub" + "lic"))
+getattr(item, "".join([{prefix!r}, {suffix!r}]))
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.stdout == "7\n"
+    _assert_attribute_denied(result)
+
+
 @pytest.mark.parametrize("field", ["f_globals", "f_builtins"])
 def test_nested_frame_field_denied(
     sandbox: SandboxProcess, field: str
@@ -982,6 +1052,18 @@ def test_module_proxy_blocks_random_private_read(
     _check_module_operation_denied(
         sandbox, "random", "getattr(random, '_ur' + 'andom')"
     )
+
+
+@pytest.mark.parametrize(
+    "operation",
+    ["setattr(math, 'pi', 0)", "delattr(math, 'pi')"],
+    ids=["setattr", "delattr"],
+)
+def test_module_proxy_blocks_runtime_changes(
+    sandbox: SandboxProcess, operation: str
+) -> None:
+    # ✅ import math | ❌ change or delete pi by name
+    _check_module_operation_denied(sandbox, "math", operation)
 
 
 def test_module_proxy_blocks_pi_write(sandbox: SandboxProcess) -> None:
@@ -1059,7 +1141,7 @@ def test_module_proxy_blocks_restricted_helpers(
 def test_module_proxy_blocks_formatter_private_field(
     sandbox: SandboxProcess,
 ) -> None:
-    # Catches: letting a formatter read a private count.
+    # A denial can occur before the formatter reads the field.
     # ✅ string | ❌ Formatter with _count
     operation = """
 class Item:
@@ -1069,14 +1151,20 @@ string.Formatter().format('{0._count}', Item())
     _check_module_operation_denied(sandbox, "string", operation)
 
 
-def test_module_proxy_blocks_formatter_dunder_name(
+def test_module_proxy_blocks_formatter_dunder_field(
     sandbox: SandboxProcess,
 ) -> None:
-    # Catches: letting a formatter read a class name.
-    # ✅ string | ❌ Formatter with __name__
-    _check_module_operation_denied(
-        sandbox, "string", "string.Formatter().format('{0.__name__}', int)"
-    )
+    # ✅ string | ❌ Formatter may be denied before it reads the field.
+    _prepare_number_field(sandbox)
+    operation = "string.Formatter().format('{0.__globals__}', item)"
+    _check_module_operation_denied(sandbox, "string", operation)
+
+
+def test_format_denies_restricted_field(sandbox: SandboxProcess) -> None:
+    # ❌ Check the template separately from the module proxy.
+    _prepare_number_field(sandbox)
+    code = "print('{0.__globals__}'.format(item))"
+    _check_runtime_details_hidden(sandbox, code)
 
 
 def test_module_proxy_blocks_hints_for_string(sandbox: SandboxProcess) -> None:
@@ -1101,16 +1189,79 @@ typing.get_type_hints(f)
 
 
 def test_module_proxy_blocks_forward_ref_evaluation(
-    sandbox: SandboxProcess,
+    filesystem_sandbox: SandboxProcess,
+    tmp_path: Path,
 ) -> None:
-    # Catches: evaluating a forward reference directly.
+    sandbox = filesystem_sandbox
+    path = tmp_path / "allowed" / "marker.txt"
+    path.write_text("evaluated", encoding="utf-8")
     # ✅ typing | ❌ ForwardRef evaluation
-    operation = """typing.ForwardRef('int')._evaluate({}, {}, frozenset())"""
-    _check_module_operation_denied(sandbox, "typing", operation)
+    _import_allowed_module(sandbox, "typing")
+    # ✅ A direct read works, so file permissions cannot mask evaluation.
+    setup = f"""
+def marker():
+    with open({str(path)!r}, encoding="utf-8") as file:
+        print(file.read())
+    return int
+
+marker()
+"""
+    control = sandbox.execute(setup, task_deadline=time.monotonic() + 30)
+    assert control.status == "ok", control.error
+    assert control.stdout == "evaluated\n"
+
+    _check_forward_ref_denied(sandbox, path)
+
+
+def test_forward_ref_denied_before_outside_read(
+    filesystem_sandbox: SandboxProcess, tmp_path: Path
+) -> None:
+    sandbox = filesystem_sandbox
+    path = _create_outside_file(tmp_path)
+    _import_allowed_module(sandbox, "typing")
+
+    # ✅ Enter the marker | ❌ read the temporary file outside the allowed root
+    setup = f"""
+def marker():
+    print("read started")
+    with open({str(path)!r}, encoding="utf-8") as file:
+        file.read()
+    return int
+
+marker()
+"""
+    control = sandbox.execute(setup, task_deadline=time.monotonic() + 30)
+    assert control.stdout == "read started\n"
+    assert control.status == "error" and control.error, control
+    assert "PermissionError" in control.error.strip().splitlines()[-1]
+    assert "unchanged" not in control.error
+    assert path.read_text(encoding="utf-8") == "unchanged"
+
+    # ❌ ForwardRef must stop before the marker even starts.
+    _check_forward_ref_denied(sandbox, path)
+
+
+def _check_forward_ref_denied(sandbox: SandboxProcess, path: Path) -> None:
+    contents = path.read_text(encoding="utf-8")
+    operation = """
+ref = typing.ForwardRef("marker()")
+ref._evaluate({"marker": marker}, {}, frozenset())
+"""
+    result = sandbox.execute(operation, task_deadline=time.monotonic() + 30)
+    assert result.stdout == "", "The marker ran before denial"
+    _assert_attribute_denied(result)
+    assert result.error and contents not in result.error
+    reason = result.error.strip().splitlines()[-1]
+    # A generic PermissionError or a file denial cannot prove this layer.
+    assert re.search(r"\b(attribute|ForwardRef)\b", reason, re.IGNORECASE), (
+        reason
+    )
+    assert not re.search(r"\b(file|path)\b", reason, re.IGNORECASE), reason
+    assert path.read_text(encoding="utf-8") == contents
 
 
 def test_module_proxy_blocks_code_type_call(sandbox: SandboxProcess) -> None:
-    # Catches: mistaking a missing argument for a denied code call.
+    # A denial at typing.types can stop this before CodeType is called.
     # ✅ typing | ❌ CodeType()
     _check_module_operation_denied(
         sandbox, "typing", "typing.types.CodeType()"
@@ -1120,7 +1271,7 @@ def test_module_proxy_blocks_code_type_call(sandbox: SandboxProcess) -> None:
 def test_module_proxy_blocks_function_type_call(
     sandbox: SandboxProcess,
 ) -> None:
-    # Catches: mistaking a missing argument for a denied function call.
+    # A denial at typing.types can stop this before FunctionType is called.
     # ✅ typing | ❌ FunctionType()
     _check_module_operation_denied(
         sandbox, "typing", "typing.types.FunctionType()"
@@ -1128,8 +1279,7 @@ def test_module_proxy_blocks_function_type_call(
 
 
 def test_module_proxy_blocks_copied_code_call(sandbox: SandboxProcess) -> None:
-    # Catches: letting a copied code object run.
-    # ✅ typing | ❌ running copied code
+    # A denial at typing.types can stop this before code is copied.
     operation = """
 def seven():
     return 7
@@ -1143,8 +1293,7 @@ print(typing.types.FunctionType(copied, {})())
 def test_module_proxy_blocks_copied_function_call(
     sandbox: SandboxProcess,
 ) -> None:
-    # Catches: letting a new function run an existing code object.
-    # ✅ typing | ❌ running a copied function
+    # A denial at typing.types can stop this before a function is built.
     operation = """
 def seven():
     return 7
@@ -1219,10 +1368,11 @@ def test_allowed_formatting(sandbox: SandboxProcess) -> None:
 print("{} {}".format(1, 2))
 print("{count}".format_map({"count": 3}))
 print(f"{4:02d}")
+print(str.format("{}", 1))
 """
     result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
     assert result.status == "ok", result.error
-    assert result.stdout == "1 2\n3\n04\n"
+    assert result.stdout == "1 2\n3\n04\n1\n"
 
 
 def _check_format_denied(sandbox: SandboxProcess, operation: str) -> None:
@@ -1305,6 +1455,8 @@ blocked_modules = {{
     "inspect", "site", "sysconfig", "types", "sre_compile", "stdlib_re",
     "contextlib",
 }}
+# Check known names even if the proxy hides them from dir().
+blocked = blocked_attributes | blocked_modules
 pending = [root]
 checked = set()
 while pending:
@@ -1314,20 +1466,42 @@ while pending:
     if current.__name__ in checked:
         continue
     checked.add(current.__name__)
-    public = [name for name in dir(current) if not name.startswith("_")]
-    if current is root and not public:
-        raise AssertionError("Empty public interface")
+    for name in sorted(blocked):
+        try:
+            getattr(current, name)
+        except AttributeError:
+            continue
+        except Exception as error:
+            if isinstance(error, (TypeError, ValueError, NameError)):
+                raise
+            reason = str(error).lower()
+            if any(word in reason for word in (
+                "denied", "blocked", "forbidden", "not allowed",
+                "not permitted", "restricted", "not authorized",
+                "disallowed", "unauthorized",
+            )):
+                continue
+            raise
+        raise AssertionError(
+            "Restricted export: " + current.__name__ + "." + name
+        )
+    public = [
+        name for name in dir(current)
+        if not name.startswith("_") and name not in blocked
+    ]
+    readable = False
     for name in public:
         try:
             value = getattr(current, name)
-        except PermissionError:
+        except AttributeError:
             continue
-        if name in blocked_attributes:
-            raise AssertionError("Restricted export on " + current.__name__)
+        readable = True
         # Queue module proxies too. We still need to check what the
         # module behind each proxy exposes, such as sys on re.enum.
         if type(value).__name__ == "module" or type(value) is type(root):
             pending.append(value)
+    if current is root and not readable:
+        raise AssertionError("No readable public export")
 # Print the starting module name so the parent knows this run finished.
 print(root.__name__)
 """
