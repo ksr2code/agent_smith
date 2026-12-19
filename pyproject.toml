@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling", "editables>=0.3"]
 build-backend = "hatchling.build"
 
 [project]
@@ -18,10 +18,27 @@ dependencies = [
 sandbox = "sandbox.cli:main"
 
 [tool.hatch.build.targets.wheel]
-# Include the packages and shared root modules in the wheel (ADR-0010).
+# The four packages and the four root modules (models.py T02 verbatim
+# grader contract, solution_io.py T03, mcp_tools_swebench.py T10, contracts.py T07 —
+# ADR-0010) are selected with only-include, so the built wheel carries
+# all eight at their top-level locations. The EDITABLE install then
+# exposes them from the REPOSITORY FILES via the .pth path entries it
+# writes — no module is copied into site-packages, so an edit is
+# visible to the next test run with no re-sync. Two dead ends that
+# must not come back: a `py-modules` key (setuptools spelling) is
+# silently ignored by hatchling's built wheel, and `force-include`
+# files are COPIED into editable installs, where the stale copies
+# shadowed the repository (tests/test_root_modules_importable.py
+# fails loudly if that ever returns).
 only-include = [
-    "sandbox", "agent", "llm", "mcp_client",
-    "models.py", "solution_io.py", "contracts.py",
+    "sandbox",
+    "agent",
+    "llm",
+    "mcp_client",
+    "models.py",
+    "solution_io.py",
+    "mcp_tools_swebench.py",
+    "contracts.py",
 ]
 
 [tool.ruff]
@@ -37,7 +54,7 @@ disallow_untyped_defs = true
 # solution_io.py is OUR typed code and must be type-checked;
 # models.py stays out (provenance verbatim copy, excluded from our
 # style surface like the moulinette itself).
-files = ["sandbox", "agent", "llm", "mcp_client", "solution_io.py", "contracts.py"]
+files = ["sandbox", "agent", "llm", "mcp_client", "solution_io.py", "mcp_tools_swebench.py", "contracts.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

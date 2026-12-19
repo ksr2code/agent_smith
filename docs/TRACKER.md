@@ -34,7 +34,7 @@ under "Milestones and gates" — that section stays authoritative.)
 | T03 | Models + solution IO | A | done | merged (9550a84); totals formula source-verified vs example grader |
 | T04 | Worker protocol spec + ADR-0001/0002 | A | done | merged (e9d1646, c95ea5c); docs/protocol.md v1 — both-member review pending (see M0) |
 | T05 | MCP SDK pin on 3.10 | A | done | merged (ac4e610, 8a9d9c7); mcp 1.30.0, both transports as committed tests |
-| T06 | Security battery, written first (red) | B | in-progress | Review on `feat/sys-security-battery`. `make sandbox-tests-linux` collected 146 tests, all blocked by missing `sandbox.config`. Keep off main until green. |
+| T06 | Security battery, written first (red) | B | in-progress | [PR #7](https://github.com/ksr2code/agent_smith/pull/7) in review on `feat/sys-security-battery`. `make sandbox-tests-linux` collected 160 tests, all blocked at setup by missing `sandbox.config`. Parent-package case pending T07 import gate review. Keep off main until green. |
 | T07 | Worker core + attribute policy | B | todo | — |
 | T08 | SandboxProcess (parent side) | B | todo | — |
 | T09 | Sandbox REPL CLI | B | todo | — |

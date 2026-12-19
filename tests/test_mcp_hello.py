@@ -1,11 +1,6 @@
-"""Transport smoke tests for the mcp SDK pin (T05) on Python 3.10.
+"""mcp SDK transport smoke tests (T05) on fixtures/hello_server.py.
 
-Both transports run against tests/fixtures/hello_server.py with no
-internet access: stdio spawns the fixture as a subprocess; streamable
-HTTP serves the same fixture app on an ephemeral localhost port in a
-background thread. Every await is wrapped in a timeout (session-level
-read_timeout_seconds plus asyncio.wait_for) so a hang fails the test
-instead of stalling the suite.
+Every await is timeout-wrapped so a hang fails the test, never stalls.
 """
 
 import asyncio
@@ -53,21 +48,16 @@ async def _hello_over_stdio(errlog: TextIO) -> str:
 
 
 def test_stdio_transport_add() -> None:
-    # Discriminates: a broken SDK pin / wrong Python (the whole point
-    # of T05) — any import, init or protocol failure lands here.
+    # Discriminates: a broken SDK pin / wrong Python (the point of T05).
     with open(os.devnull, "w", encoding="utf-8") as errlog:
         assert asyncio.run(_hello_over_stdio(errlog)) == "3"
 
 
 def _serve_hello_http() -> tuple[str, object]:
-    """Serve the fixture's streamable-HTTP app on an ephemeral port.
-
-    Runs uvicorn in a daemon thread; returns (url, server) so the
-    caller can shut the server down. Import the fixture by file path
-    — tests/fixtures has no __init__.py by design.
-    """
+    """Serve the fixture's HTTP app on an ephemeral port (daemon thread)."""
     import uvicorn
 
+    # Imported by file path: tests/fixtures has no __init__.py by design.
     spec = importlib.util.spec_from_file_location("hello_server", FIXTURE_PATH)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
@@ -110,7 +100,7 @@ async def _hello_over_http(url: str) -> str:
 
 def test_streamable_http_transport_add() -> None:
     # Discriminates: the HTTP transport regressing independently of
-    # stdio (T12's connect_http path depends on it working on 3.10).
+    # stdio (T12's connect_http path depends on it).
     url, server = _serve_hello_http()
     try:
         assert asyncio.run(_hello_over_http(url)) == "3"
