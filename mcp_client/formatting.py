@@ -22,7 +22,7 @@ def format_tool_result(
         else:
             parts.append(f"[{block.type}]")
     body = "\n".join(parts)
-    if not body:
+    if not any(parts):
         body = _dump_structured(result.structuredContent)
     if result.isError and not body.startswith(_ERROR_TAG):
         body = _ERROR_PREFIX + body

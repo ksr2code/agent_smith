@@ -120,6 +120,30 @@ def test_empty_body_falls_back_to_structured() -> None:
         _result(TextContent(type="text", text=""), structured={"x": 1}),
         cap=None,
     ) == json.dumps({"x": 1})
+    two_empty = _result(
+        TextContent(type="text", text=""),
+        TextContent(type="text", text=""),
+        structured={"x": 1},
+    )
+    assert format_tool_result(two_empty, cap=None) == json.dumps({"x": 1})
+    assert format_tool_result(
+        _result(
+            TextContent(type="text", text=""),
+            TextContent(type="text", text=""),
+            structured={"x": 1},
+            error=True,
+        ),
+        cap=None,
+    ) == "[TOOL ERROR] " + json.dumps({"x": 1})
+
+
+def test_whitespace_only_block_is_kept() -> None:
+    # Catches: a tool's whitespace answer replaced by structured data.
+    out = format_tool_result(
+        _result(TextContent(type="text", text=" "), structured={"x": 1}),
+        cap=None,
+    )
+    assert out == " "
 
 
 def test_default_cap_keeps_head_inside_cap() -> None:
