@@ -5,6 +5,8 @@ import os
 import resource
 import sys
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import redirect_stdout
+from dataclasses import asdict, dataclass
 from importlib.abc import MetaPathFinder
 from importlib.machinery import ModuleSpec
 from types import ModuleType
@@ -17,9 +19,18 @@ from sandbox.attributes import (
     checked_getattr,
     checked_hasattr,
     checked_setattr,
+    compile_checked,
 )
 from sandbox.module_proxy import SafeModuleProxy
 from sandbox.security import REMOVED_BUILTINS
+from sandbox.worker_protocol import (
+    Execute,
+    Init,
+    ProtocolError,
+    ToolCalls,
+    receive,
+    send,
+)
 
 
 # MetaPathFinder is Python's finder interface. Once in sys.meta_path,
@@ -182,3 +193,155 @@ def apply_resource_limits(config: SandboxConfig) -> None:
     _set_limit(
         resource.RLIMIT_CPU, used + config.max_execution_time_seconds + 60
     )
+
+
+# --- Run one code submission in the worker subprocess -------------------
+# Local tests also use _execute through run_code.
+
+OUTPUT_CAP = 10_000
+
+
+@dataclass
+class ExecutionResult:
+    status: str
+    stdout: str
+    error: str | None = None
+    final_answer: str | None = None
+    exit_code: int | str | None = None
+
+
+class _Tee:
+    """Capture print() output up to OUTPUT_CAP."""
+
+    def __init__(self, stream: Callable[[str], None] | None) -> None:
+        # main() passes a lambda that calls send() for each output chunk.
+        self.stream = stream
+        self.text = ""
+        self.total = 0
+
+    def write(self, text: str) -> int:
+        self.total += len(text)
+        part = text[: OUTPUT_CAP - len(self.text)]
+        if part:
+            self.text += part
+            if self.stream:
+                self.stream(part)
+        return len(text)
+
+    def flush(self) -> None:
+        """send() already flushes the pipe."""
+
+    def output(self) -> str:
+        if self.total <= OUTPUT_CAP:
+            return self.text
+        # The note itself displaces characters. Include them in the count.
+        kept = OUTPUT_CAP
+        while True:
+            note = f"\n[truncated {self.total - kept} chars]"
+            if kept + len(note) == OUTPUT_CAP:
+                return self.text[:kept] + note
+            kept = OUTPUT_CAP - len(note)
+
+
+def _execute(
+    code: str,
+    scope: dict[str, Any],
+    stream: Callable[[str], None] | None = None,
+) -> ExecutionResult:
+    """Run one entry and preserve the caller's variables for the next one."""
+    output = _Tee(stream)
+    result = ExecutionResult("ok", "")
+    # While this code runs, print(7) writes to _Tee.
+    with redirect_stdout(output):
+        try:
+            compiled = compile_checked(code)
+            exec(compiled, scope)  # noqa: S102
+        except FinalAnswerSignal:
+            pass
+        except ProtocolError:
+            # For example, a reply to tool call 2 arrives while waiting for 1.
+            raise
+        except KeyboardInterrupt:
+            result.status = "keyboard_interrupt"
+        except SystemExit as exc:
+            result.status = "system_exit"
+            result.exit_code = (
+                exc.code
+                if isinstance(exc.code, (int, str, type(None)))
+                else str(exc.code)
+            )
+        # If the code runs 1 / 0, return the error and accept the next entry.
+        except BaseException as exc:  # noqa: BLE001
+            result.status = "error"
+            result.error = f"{type(exc).__name__}: {exc}"
+        finally:
+            answer = take_final_answer()
+    result.stdout = output.output()
+    # An empty string still counts as a submitted answer.
+    if answer is not None:
+        return ExecutionResult("final", result.stdout, final_answer=answer)
+    return result
+
+
+def run_code(
+    code: str, cfg: SandboxConfig, tools: dict[str, Callable[..., Any]]
+) -> ExecutionResult:
+    """Run a single local example with a fresh scope and supplied tools."""
+    scope: dict[str, Any] = {**tools, "__name__": "__main__"}
+    install_restrictions(scope, cfg, ImportGate(cfg.authorized_imports))
+    result = _execute(code, scope)
+    if result.status == "keyboard_interrupt":
+        raise KeyboardInterrupt
+    if result.status == "system_exit":
+        raise SystemExit(result.exit_code)
+    return result
+
+
+# --- Sandbox worker subprocess: receive requests from the parent -------
+# --- Execute code and send results back to the parent -------------------
+
+
+def main() -> None:
+    """Read the parent's JSON messages from stdin and send replies to stdout.
+
+    Initialize from the first message and reply with ready. For each exec
+    message, reuse the same scope, stream print output, and send the final
+    result. Exit the loop when the parent sends shutdown.
+    """
+    # Check that the first message has the expected init fields and types.
+    init = Init.model_validate(receive())
+    cfg = init.settings()  # Fill in defaults and validate the settings.
+    apply_resource_limits(cfg)  # Set CPU and supported memory limits.
+
+    # Check allowed import names even when a module is already cached.
+    gate = ImportGate(cfg.authorized_imports)
+    gate.install_finder()  # Also check new lookups before loading modules.
+
+    # Build functions that forward MCP tool calls to the parent.
+    calls = ToolCalls()
+    scope: dict[str, Any] = {"__name__": "__main__", **calls.build(init.tools)}
+    # Add checked builtins and the internal attribute helper to this scope.
+    install_restrictions(scope, cfg, gate)
+    send("ready")  # Tell the parent that the worker can accept code.
+    while True:
+        message = receive()
+        if message == {"v": 1, "type": "shutdown"}:
+            return
+        entry = Execute.model_validate(message)
+        calls.exec_id = entry.exec_id
+        apply_resource_limits(cfg)
+        result = _execute(
+            entry.code,
+            scope,
+            lambda text: send("stdout", exec_id=calls.exec_id, text=text),
+        )
+        if calls.failed:
+            raise ProtocolError("tool channel failed")
+        fields = asdict(result)
+        if result.status != "system_exit":
+            del fields["exit_code"]
+        send("result", exec_id=entry.exec_id, **fields)
+
+
+if __name__ == "__main__":
+    main()
