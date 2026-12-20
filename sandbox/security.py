@@ -58,7 +58,8 @@ DUNDER_ALLOWLIST: Final = frozenset(
     }
 )
 
-# T07 L335 | Block attributes that expose execution details.
+# T07 L335 | Block prefixes used by frames and tracebacks (f_, tb_),
+# generators and coroutines (gi_, cr_, ag_), and code objects (co_).
 FRAME_PREFIXES: Final = ("f_", "tb_", "gi_", "cr_", "ag_", "co_")
 
 # T07 L336-341 | Block these modules and aliases on allowed modules too.
