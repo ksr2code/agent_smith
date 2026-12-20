@@ -36,6 +36,9 @@ def run_tests(
     the last 2000 characters.
     """
     full = _assemble(code, test_imports, test_list)
+    if "\x00" in full:
+        message = "ValueError: source code string cannot contain null bytes"
+        return json.dumps({"success": False, "output": message})
     tail = bytearray()
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as workdir:
         try:

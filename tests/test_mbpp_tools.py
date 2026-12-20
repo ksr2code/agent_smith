@@ -42,6 +42,20 @@ def test_syntax_error_fails() -> None:
     assert "SyntaxError" in out["output"]
 
 
+def test_embedded_nul_fails_like_invalid_source() -> None:
+    # Catches: a NUL byte escaping the tool as a transport error.
+    expected = {
+        "success": False,
+        "output": "ValueError: source code string cannot contain null bytes",
+    }
+    for kwargs in (
+        {"code": "x = 1\x00", "test_list": []},
+        {"code": "x = 1\n", "test_list": ["assert x == 1\x00"]},
+    ):
+        out = json.loads(run_tests(**kwargs))
+        assert out == expected
+
+
 def test_empty_code_fails_like_grader() -> None:
     # Catches: empty code short-circuiting instead of running the tests.
     out = json.loads(run_tests("", ["assert f() == 1"]))

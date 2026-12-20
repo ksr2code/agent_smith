@@ -76,6 +76,18 @@ def test_stdio_run_tests_call() -> None:
     assert json.loads(str(result.content[0].text)) == EXPECTED_TEXT
 
 
+def test_stdio_embedded_nul_is_a_failed_test() -> None:
+    # Catches: invalid candidate source surfacing as a tool error.
+    args = {"code": "x = 1" + chr(0), "test_list": []}
+    with open(os.devnull, "w", encoding="utf-8") as errlog:
+        result = asyncio.run(_call_stdio(errlog, "run_tests", args))
+    assert not result.isError
+    assert json.loads(str(result.content[0].text)) == {
+        "success": False,
+        "output": "ValueError: source code string cannot contain null bytes",
+    }
+
+
 def _serve_mbpp_http() -> tuple[str, object]:
     """Serve the module's streamable-HTTP app on an ephemeral port."""
     import uvicorn
