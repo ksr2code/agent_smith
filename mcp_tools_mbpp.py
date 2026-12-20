@@ -33,7 +33,8 @@ def run_tests(
 ) -> str:
     """Run candidate code plus its tests in a subprocess; returns JSON
     {"success": bool, "output": str}. A 10 s limit applies; output keeps
-    the last 2000 characters.
+    the last 2000 characters of captured text, plus a timeout line or
+    a capture note when either occurs.
     """
     full = _assemble(code, test_imports, test_list)
     if "\x00" in full:
