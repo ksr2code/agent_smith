@@ -169,9 +169,28 @@ def test_unbounded_printer_is_bounded(
     assert len(out["output"]) <= len(prefix) + 1 + 2000
 
 
+def _proc_state(pid: int) -> str | None:
+    """State letter from /proc, None once the process is gone."""
+    try:
+        with open(f"/proc/{pid}/status", encoding="ascii") as status:
+            for line in status:
+                if line.startswith("State:"):
+                    return line.split()[1][0]
+    except FileNotFoundError:
+        return None
+    return ""
+
+
+def _alive(pid: int) -> bool:
+    """True while pid is live; a zombie counts as gone."""
+    state = _proc_state(pid)
+    return state is not None and state != "Z"
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="process-group check")
 def test_no_orphan_processes_after_exit() -> None:
     # Catches: a candidate's descendants surviving the call.
+    assert _alive(os.getpid()), "/proc is unreadable"
     code = (
         "import subprocess\n"
         "p = subprocess.Popen(['sleep', '30'])\n"
@@ -179,16 +198,50 @@ def test_no_orphan_processes_after_exit() -> None:
     )
     out = json.loads(run_tests(code, []))
     assert out["success"] is True
-    pid = int(out["output"].strip())
+    pid = int(out["output"].splitlines()[0])
     deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            break
+    while time.monotonic() < deadline and _alive(pid):
         time.sleep(0.05)
-    else:
-        raise AssertionError(f"descendant {pid} survived the call")
+    assert not _alive(pid), f"descendant {pid} survived the call"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc check")
+def test_zombie_is_not_a_survivor() -> None:
+    # Catches: an exited, unreaped process reported as a survivor.
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    try:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and _proc_state(pid) != "Z":
+            time.sleep(0.01)
+        assert _proc_state(pid) == "Z"
+        assert not _alive(pid)
+    finally:
+        os.waitpid(pid, 0)
+
+
+@pytest.mark.parametrize(
+    "code", ["print('done')\n", "while True:\n    pass\n"]
+)
+def test_candidate_is_reaped_after_the_call(
+    monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    # Catches: the server leaving its own child unreaped.
+    monkeypatch.setattr(mcp_tools_mbpp, "TEST_TIMEOUT_S", 0.5)
+    created: list[subprocess.Popen[bytes]] = []
+    real_popen = subprocess.Popen
+
+    def recording_popen(*args: object, **kwargs: object) -> object:
+        proc = real_popen(*args, **kwargs)  # type: ignore[arg-type]
+        created.append(proc)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
+    json.loads(run_tests(code, []))
+    assert len(created) == 1
+    with pytest.raises(ChildProcessError):
+        os.waitpid(created[0].pid, os.WNOHANG)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="process-group check")
