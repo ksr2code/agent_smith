@@ -1,4 +1,4 @@
-"""Start and stop the worker from the parent process."""
+"""Test the worker lifecycle and execution from the parent process."""
 
 import os
 import signal
@@ -7,25 +7,29 @@ import sys
 import threading
 import time
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
-from contracts import ToolInfo
+from contracts import ToolArguments, ToolInfo, ToolReply
 from sandbox import process
 from sandbox.config import load_config
 from sandbox.process import SandboxError, SandboxProcess
 
 
-def test_start_and_shutdown() -> None:
-    # Verify a real worker starts, is reused, and shuts down cleanly.
-    tool = ToolInfo(
+def _read_item_tool() -> ToolInfo:
+    return ToolInfo(
         name="read-item",
         python_name="read_item",
         description="Read an item.",
         input_schema={},
         parameter_order=("x",),
     )
+
+
+def test_start_and_shutdown() -> None:
+    # Verify a real worker starts, is reused, and shuts down cleanly.
+    tool = _read_item_tool()
     # Create the worker manager in the parent, with a mock tool dispatcher.
     parent = SandboxProcess(load_config(None), [tool], Mock())
     try:
@@ -282,5 +286,141 @@ def test_expired_deadline() -> None:
         with pytest.raises(SandboxError, match="task deadline expired"):
             parent.execute("pass", task_deadline=time.monotonic() - 1)
         assert parent._proc is None
+    finally:
+        parent.shutdown()
+
+
+def _tool_parent(dispatch: Mock) -> SandboxProcess:
+    """Give a real worker one tool with a one-second execution limit."""
+    # Copy the default config and override only the execution time.
+    # The parent adds five seconds of grace, for six seconds in total.
+    cfg = load_config(None).model_copy(
+        update={"max_execution_time_seconds": 1}
+    )
+    tool = _read_item_tool()
+    return SandboxProcess(cfg, [tool], dispatch)
+
+
+def test_tool_calls() -> None:
+    # Each call must use the original name and receive its own reply.
+    dispatch = Mock()
+    dispatch.call.side_effect = [
+        ToolReply(is_error=False, text="first"),
+        ToolReply(is_error=False, text="second"),
+    ]
+    parent = _tool_parent(dispatch)
+    deadline = time.monotonic() + 30
+    try:
+        result = parent.execute(
+            "print(read_item(1), read_item(x=2))", task_deadline=deadline
+        )
+        assert result.status == "ok" and result.stdout == "first second\n"
+        assert dispatch.call.call_args_list == [
+            call(
+                "read-item", ToolArguments(values={"x": 1}), deadline=deadline
+            ),
+            call(
+                "read-item", ToolArguments(values={"x": 2}), deadline=deadline
+            ),
+        ]
+    finally:
+        parent.shutdown()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ToolReply(is_error=True, text="missing"),
+        ToolReply(is_error=True, text="[TOOL ERROR] missing"),
+        ValueError("missing"),
+    ],
+)
+def test_tool_failure(failure: ToolReply | Exception) -> None:
+    # A failed tool reports one prefix and leaves the worker usable.
+    dispatch = Mock()
+    dispatch.call.side_effect = [failure]
+    parent = _tool_parent(dispatch)
+    deadline = time.monotonic() + 30
+    try:
+        result = parent.execute("n = 7; read_item(n)", task_deadline=deadline)
+        assert result.status == "error"
+        assert result.error == "RuntimeError: [TOOL ERROR] missing"
+        assert (
+            parent.execute("print(n)", task_deadline=deadline).stdout == "7\n"
+        )
+    finally:
+        parent.shutdown()
+
+
+def test_slow_tool() -> None:
+    # The 8-second tool wait is excluded from the execution budget.
+    # It counts toward the 30-second task budget and finishes in time.
+    # The worker should receive the tool reply and finish successfully.
+    def slow_call(*args: Any, **kwargs: Any) -> ToolReply:
+        time.sleep(8)
+        return ToolReply(is_error=False, text="done")
+
+    dispatch = Mock()
+    dispatch.call.side_effect = slow_call
+    parent = _tool_parent(dispatch)
+    try:
+        result = parent.execute(
+            "print(read_item(1))", task_deadline=time.monotonic() + 30
+        )
+        assert result.status == "ok" and result.stdout == "done\n"
+    finally:
+        parent.shutdown()
+
+
+def test_tool_time_counts_toward_task_deadline() -> None:
+    # The 1.1-second tool wait is also excluded from the execution budget.
+    # It exceeds the 1-second task budget, so execution should time out.
+    # The worker should not receive the late reply or print its text.
+    def late_call(*args: Any, **kwargs: Any) -> ToolReply:
+        time.sleep(1.1)
+        return ToolReply(is_error=False, text="late")
+
+    dispatch = Mock()
+    dispatch.call.side_effect = late_call
+    parent = _tool_parent(dispatch)
+    try:
+        parent.start()
+        result = parent.execute(
+            "print(1); print(read_item(2))", task_deadline=time.monotonic() + 1
+        )
+        dispatch.call.assert_called_once()
+        assert result.status == "timeout" and result.stdout == "1\n"
+        assert result.error and "task deadline" in result.error
+        assert parent._proc is None
+    finally:
+        parent.shutdown()
+
+
+def test_duplicate_tool_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Repeating a call ID must never run the same tool twice.
+    code = """
+# Parent -> worker: receive init.
+input()
+# Worker -> parent: report ready.
+print('{"v":1,"type":"ready"}', flush=True)
+# Parent -> worker: receive exec with code="pass".
+input()
+request = '{"v":1,"type":"tool_call","exec_id":1,"call_id":1,' \\
+          '"name":"read-item","arguments":{"x":1}}'
+# Worker -> parent: send tool_call with call_id=1.
+print(request, flush=True)
+# Parent -> worker: receive tool_result with text="done".
+input()
+# Worker -> parent: resend call_id=1 for the same exec. Expect rejection.
+print(request, flush=True)
+"""
+    monkeypatch.setattr(process, "_COMMAND", [sys.executable, "-c", code])
+    dispatch = Mock()
+    dispatch.call.return_value = ToolReply(is_error=False, text="done")
+    parent = _tool_parent(dispatch)
+    try:
+        with pytest.raises(SandboxError, match="duplicate tool call ID"):
+            parent.execute("pass", task_deadline=time.monotonic() + 30)
+        dispatch.call.assert_called_once()
     finally:
         parent.shutdown()

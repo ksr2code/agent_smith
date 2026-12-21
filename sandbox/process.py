@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from contracts import ToolDispatcher, ToolInfo
+from contracts import ToolArguments, ToolDispatcher, ToolInfo, ToolReply
 from models import SandboxConfig
 
 _COMMAND = [sys.executable, "-m", "sandbox.worker"]
@@ -230,6 +230,7 @@ class SandboxProcess:
         limit = now + self._cfg.max_execution_time_seconds + 5
         deadline = min(limit, task_deadline)
         output = ""
+        call_ids: set[int] = set()
         try:
             self._send(deadline, "exec", exec_id=self._exec_id, code=code)
             while True:
@@ -252,6 +253,23 @@ class SandboxProcess:
                     if not isinstance(text, str):
                         raise SandboxError("invalid stdout message")
                     output += text[: _OUTPUT_CAP - len(output)]
+                elif message["type"] == "tool_call":
+                    # Pause the execution timer while the parent runs the tool.
+                    started = time.monotonic()
+                    if started >= deadline:
+                        raise TimeoutError
+                    reply = self._call_tool(message, call_ids, task_deadline)
+                    limit += time.monotonic() - started
+                    # Tool time still counts against the whole task.
+                    deadline = min(limit, task_deadline)
+                    self._send(
+                        deadline,
+                        "tool_result",
+                        exec_id=self._exec_id,
+                        call_id=message["call_id"],
+                        is_error=reply.is_error,
+                        text=reply.text,
+                    )
                 elif message["type"] == "result":
                     # Worker: print() -> _Tee.write() -> accumulated text
                     # -> result.stdout -> send("result") -> parent.
@@ -272,6 +290,36 @@ class SandboxProcess:
         except (SandboxError, OSError) as exc:
             self._stop()
             raise SandboxError(str(exc), output) from exc
+
+    def _call_tool(
+        self, message: dict[str, Any], call_ids: set[int], task_deadline: float
+    ) -> ToolReply:
+        """Validate one worker request and call the parent dispatcher."""
+        call_id = message.get("call_id")
+        name = message.get("name")
+        if type(call_id) is not int or call_id in call_ids:
+            raise SandboxError("invalid or duplicate tool call ID")
+        if not isinstance(name, str) or not any(
+            tool.name == name for tool in self._tools
+        ):
+            raise SandboxError("unknown tool name")
+        try:
+            arguments = ToolArguments(values=message["arguments"])
+        except (KeyError, ValueError) as exc:
+            raise SandboxError("invalid tool arguments") from exc
+        call_ids.add(call_id)
+
+        # Dispatch with the original tool name and the absolute task deadline.
+        try:
+            reply = self._dispatch.call(
+                name, arguments, deadline=task_deadline
+            )
+        except Exception as exc:  # noqa: BLE001
+            # Report any dispatcher failure as a tool error to the worker.
+            reply = ToolReply(is_error=True, text=str(exc))
+        if reply.is_error and not reply.text.startswith("[TOOL ERROR]"):
+            return ToolReply(is_error=True, text="[TOOL ERROR] " + reply.text)
+        return reply
 
     def _decode_event(self, line: bytes) -> dict[str, Any]:
         """Check the protocol version and execution ID before using a reply."""
