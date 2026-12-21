@@ -242,7 +242,7 @@ class SandboxProcess:
                 line = self._inbox.get(timeout=remaining)
                 # The reader enqueues b"" when it finishes reading.
                 if not line:
-                    raise SandboxError("worker closed before result")
+                    raise BrokenPipeError("worker closed before result")
 
                 message = self._decode_event(line)
                 if message["exec_id"] < self._exec_id:
@@ -286,6 +286,21 @@ class SandboxProcess:
             )
             return ExecutionResult(
                 "timeout", output, error=reason + ": variables were reset"
+            )
+        except BrokenPipeError as exc:
+            # EOF can arrive just before the OS reports the worker's exit.
+            # Check before _stop() sends signals to a possibly live worker.
+            assert self._proc is not None
+            try:
+                self._proc.wait(
+                    timeout=min(0.1, max(0, deadline - time.monotonic()))
+                )
+            except subprocess.TimeoutExpired:
+                raise SandboxError(str(exc), output) from exc
+            finally:
+                self._stop()
+            return ExecutionResult(
+                "killed", output, error="worker exited: variables were reset"
             )
         except (SandboxError, OSError) as exc:
             self._stop()

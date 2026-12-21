@@ -424,3 +424,79 @@ print(request, flush=True)
         dispatch.call.assert_called_once()
     finally:
         parent.shutdown()
+
+
+def _worker_until_result(last_step: str) -> list[str]:
+    """Stream one output message, then simulate a failure before result."""
+    code = """
+import os
+import time
+input()
+print('{"v":1,"type":"ready"}', flush=True)
+input()
+print('{"v":1,"type":"stdout","exec_id":1,"text":"before"}', flush=True)
+"""
+    return [sys.executable, "-c", code + last_step]
+
+
+def test_worker_death(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Preserve streamed output and run only the next entry on a fresh worker.
+    parent = SandboxProcess(load_config(None), [], Mock())
+    deadline = time.monotonic() + 30
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                process, "_COMMAND", _worker_until_result("os._exit(7)")
+            )
+            result = parent.execute("pass", task_deadline=deadline)
+        # os._exit(7) ends the worker with exit code 7 before any result.
+        # The parent reports "killed" and keeps the streamed "before" output.
+        assert result.status == "killed" and result.stdout == "before"
+        # Exiting the worker discards the variables in its memory.
+        assert result.error and "variables were reset" in result.error
+        # The parent's reader thread is cleaned up separately.
+        assert parent._proc is None and parent._reader is None
+        recovered = parent.execute("print(42)", task_deadline=deadline)
+        assert recovered.status == "ok" and recovered.stdout == "42\n"
+    finally:
+        parent.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("last_step", "reason"),
+    [
+        ("os.close(1)\ntime.sleep(20)", "worker closed before result"),
+        ("os.write(1, b'{')\nos._exit(7)", "incomplete worker message"),
+        ("print('{', flush=True)\nos._exit(7)", "invalid worker message"),
+    ],
+)
+def test_invalid_worker_stream(
+    monkeypatch: pytest.MonkeyPatch, last_step: str, reason: str
+) -> None:
+    # A live worker closing stdout or a corrupt reply is a protocol failure.
+    monkeypatch.setattr(process, "_COMMAND", _worker_until_result(last_step))
+    parent = SandboxProcess(load_config(None), [], Mock())
+    try:
+        with pytest.raises(SandboxError, match=reason) as exc:
+            parent.execute("pass", task_deadline=time.monotonic() + 30)
+        assert exc.value.stdout == "before"
+        assert parent._proc is None
+    finally:
+        parent.shutdown()
+
+
+def test_worker_dies_between_entries() -> None:
+    # A worker lost while idle must be replaced before sending the next entry.
+    parent = SandboxProcess(load_config(None), [], Mock())
+    deadline = time.monotonic() + 30
+    try:
+        parent.execute("n = 7", task_deadline=deadline)
+        child = parent._proc
+        assert child is not None
+        child.kill()
+        child.wait(timeout=2)
+        result = parent.execute("print(42)", task_deadline=deadline)
+        assert parent._proc is not child
+        assert result.status == "ok" and result.stdout == "42\n"
+    finally:
+        parent.shutdown()
