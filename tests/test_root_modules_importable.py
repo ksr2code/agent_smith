@@ -9,7 +9,12 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VENV_ROOT = REPO_ROOT / ".venv"
-ROOT_MODULES = ["models", "solution_io", "mcp_tools_swebench"]
+ROOT_MODULES = [
+    "models",
+    "solution_io",
+    "mcp_tools_swebench",
+    "mcp_tools_mbpp",
+]
 PACKAGES = ["sandbox", "agent", "llm", "mcp_client"]
 
 
