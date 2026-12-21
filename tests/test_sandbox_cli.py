@@ -7,7 +7,9 @@ from pathlib import Path
 import pytest
 
 
-def _run_sandbox(*args: str) -> subprocess.CompletedProcess[str]:
+def _run_sandbox(
+    *args: str, user_input: str = ""
+) -> subprocess.CompletedProcess[str]:
     """Start the installed sandbox CLI in a subprocess.
 
     The CLI entry point calls sandbox.cli.main(), which parses args.
@@ -15,7 +17,7 @@ def _run_sandbox(*args: str) -> subprocess.CompletedProcess[str]:
     command = Path(sys.executable).with_name("sandbox")
     return subprocess.run(
         [str(command), *args],
-        stdin=subprocess.DEVNULL,
+        input=user_input,
         capture_output=True,
         text=True,
         timeout=15,
@@ -54,3 +56,10 @@ def test_invalid_arguments(argument: str, error: str, tmp_path: Path) -> None:
     assert error in result.stderr
     # Check that stderr names the exact path or option passed to the CLI.
     assert argument in result.stderr
+
+
+def test_interactive_entries_share_variables() -> None:
+    result = _run_sandbox(user_input="n = 6\nprint(n * 7)\n")
+    assert result.returncode == 0, result.stderr
+    # The second entry can print 42 only if the first entry set n.
+    assert result.stdout == "sandbox> sandbox> 42\nsandbox> "
