@@ -7,10 +7,13 @@ import sys
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import redirect_stdout
 from dataclasses import asdict, dataclass
+from importlib import import_module
 from importlib.abc import MetaPathFinder
 from importlib.machinery import ModuleSpec
 from types import ModuleType
 from typing import Any, NoReturn
+
+from pydantic import ValidationError
 
 from models import SandboxConfig
 from sandbox.attributes import (
@@ -47,8 +50,11 @@ class ImportGate(MetaPathFinder):
             rule[:-1] for rule in rules if rule.endswith(".*")
         )
 
+    def _is_module_allowed(self, name: str) -> bool:
+        return name in self._exact or name.startswith(self._prefixes)
+
     def _require_allowed(self, name: str) -> None:
-        if name not in self._exact and not name.startswith(self._prefixes):
+        if not self._is_module_allowed(name):
             raise ImportError("module import denied")
 
     def checked_import(
@@ -63,16 +69,15 @@ class ImportGate(MetaPathFinder):
         if level != 0:
             raise ImportError("relative import denied")
         self._require_allowed(name)
+        # fromlist holds the names after import, e.g. ("sqrt",) or ("*",)
+        if fromlist and "*" in fromlist:
+            raise ImportError("module import denied")
         module = builtins.__import__(name, globals, locals, fromlist, level)
         for item in fromlist or ():
-            members = (
-                getattr(module, "__all__", ()) if item == "*" else (item,)
-            )
-            for member in members:
-                qualified = f"{name}.{member}"
-                if isinstance(sys.modules.get(qualified), ModuleType):
-                    self._require_allowed(qualified)
-        return SafeModuleProxy(module)
+            qualified = f"{name}.{item}"
+            if isinstance(sys.modules.get(qualified), ModuleType):
+                self._require_allowed(qualified)
+        return SafeModuleProxy(module, self._is_module_allowed)
 
     def find_spec(
         self,
@@ -86,6 +91,11 @@ class ImportGate(MetaPathFinder):
 
     def install_finder(self) -> None:
         """Install after the worker finishes its own startup imports."""
+        # Load trusted stdlib dependencies before restricting new imports.
+        # User imports still go through checked_import, even on cache hits.
+        for module in ("heapq", "random", "_strptime"):
+            if self._is_module_allowed(module):
+                import_module(module)
         sys.meta_path.insert(0, self)
 
 
@@ -309,8 +319,11 @@ def main() -> None:
     result. Exit the loop when the parent sends shutdown.
     """
     # Check that the first message has the expected init fields and types.
-    init = Init.model_validate(receive())
-    cfg = init.settings()  # Fill in defaults and validate the settings.
+    try:
+        init = Init.model_validate(receive())
+        cfg = init.settings()
+    except ValidationError:
+        raise ProtocolError("invalid init message") from None
     apply_resource_limits(cfg)  # Set CPU and supported memory limits.
 
     # Check allowed import names even when a module is already cached.
@@ -327,7 +340,10 @@ def main() -> None:
         message = receive()
         if message == {"v": 1, "type": "shutdown"}:
             return
-        entry = Execute.model_validate(message)
+        try:
+            entry = Execute.model_validate(message)
+        except ValidationError:
+            raise ProtocolError("invalid worker command") from None
         calls.exec_id = entry.exec_id
         apply_resource_limits(cfg)
         result = _execute(

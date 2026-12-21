@@ -1,5 +1,6 @@
 """Read-only module access for the worker."""
 
+from collections.abc import Callable
 from types import ModuleType
 
 from sandbox.security import (
@@ -31,11 +32,16 @@ def _blocked_module(value: object) -> bool:
 class SafeModuleProxy:
     """Expose allowed module members and wrap nested modules."""
 
-    __slots__ = ("_module",)
+    __slots__ = ("_is_module_allowed", "_module")
 
-    def __init__(self, module: ModuleType) -> None:
+    def __init__(
+        self,
+        module: ModuleType,
+        is_module_allowed: Callable[[str], bool] | None = None,
+    ) -> None:
         # Store the module on the read-only proxy using object's setter.
         object.__setattr__(self, "_module", module)
+        object.__setattr__(self, "_is_module_allowed", is_module_allowed)
 
     def __getattribute__(self, name: str) -> object:
         # Read one attribute's value, e.g. math_proxy.pi gives 3.14...
@@ -52,7 +58,14 @@ class SafeModuleProxy:
         if _blocked_module(value):
             raise PermissionError("attribute access denied")
         if isinstance(value, ModuleType):
-            return SafeModuleProxy(value)
+            is_module_allowed = object.__getattribute__(
+                self, "_is_module_allowed"
+            )
+            if is_module_allowed is not None and not is_module_allowed(
+                value.__name__
+            ):
+                raise ImportError("module import denied")
+            return SafeModuleProxy(value, is_module_allowed)
         return value
 
     def __setattr__(self, name: str, value: object) -> None:
@@ -66,10 +79,17 @@ class SafeModuleProxy:
     def __dir__(self) -> list[str]:
         # List visible attribute names at this level, e.g. "pi".
         module = object.__getattribute__(self, "_module")
+        is_module_allowed = object.__getattribute__(self, "_is_module_allowed")
         return sorted(
             name
             for name, value in vars(module).items()
-            if not _blocked_name(name) and not _blocked_module(value)
+            if not _blocked_name(name)
+            and not _blocked_module(value)
+            and (
+                not isinstance(value, ModuleType)
+                or is_module_allowed is None
+                or is_module_allowed(value.__name__)
+            )
         )
 
     def __repr__(self) -> str:
