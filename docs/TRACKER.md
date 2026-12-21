@@ -37,7 +37,7 @@ under "Milestones and gates" — that section stays authoritative.)
 | T06 | Security battery, written first (red) | B | in-progress | [PR #7](https://github.com/ksr2code/agent_smith/pull/7) in review on `feat/sys-security-battery`. `make sandbox-tests-linux` collected 160 tests, all blocked at setup by missing `sandbox.config`. Parent-package case pending T07 import gate review. Keep off main until green. |
 | T07 | Worker core + attribute policy | B | in-progress | Review on `feat/sys-worker-core`. Run `make sandbox-tests TESTS=tests/test_worker_execution.py` and the Linux equivalent. Full battery awaits T08. Reference-solution regression pending. |
 | T08 | SandboxProcess (parent side) | B | in-progress | Review on `feat/sys-sandbox-process` against `feat/sys-worker-core`. Run `make sandbox-tests TESTS=tests/test_sandbox_process.py` and `make sandbox-tests-linux`. |
-| T09 | Sandbox REPL CLI | B | todo | — |
+| T09 | Sandbox REPL CLI | B | in-progress | Review on `feat/sys-sandbox-cli` against `feat/sys-sandbox-process`. Run `make sandbox-tests TESTS=tests/test_sandbox_cli.py`. MCP connections follow in T12. |
 | T10 | SWE-bench tools, local mode | A (ADR-0013 clause 2) | done | merged to main (PR #6, merge 53e3ae5); 305 tests, ruff/format/mypy/flake8 clean; ADR-0009 Accepted |
 | T11 | MBPP run_tests tool | A (ADR-0013 clause 2) | in-progress | in progress on branch feat/agt-mbpp-tools (claim coordinated by the owner per ADR-0013 clause 2) |
 | T12 | MCP client manager + stubs | A | todo | needs T08 + one server |
