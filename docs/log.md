@@ -95,3 +95,13 @@ signup-credit caveat (NVIDIA NIM onboarding credits — not a paid
 plan) and the 71 s cold latency observed earlier. The remaining
 open item is the particle-1 slot: retry the tiny call when the
 OpenRouter daily pool resets and add the canonical only on success.
+
+## 2026-12-21 — T17 system prompt size estimate
+
+MBPP head: 972 characters (cap 1200). Full MBPP system prompt (head
+plus the rendered manual with the real `run_tests` tool): 406
+est-tokens. Cumulative input of a 3-step run (prompt + task + two
+reply/observation rounds at 1200/700/2100 characters): 4218
+est-tokens against the 6000-token input budget. These are
+characters-divided-by-four estimates only; real usage is recorded by
+the bench harness.
