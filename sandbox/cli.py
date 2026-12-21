@@ -6,7 +6,7 @@ from pathlib import Path
 
 from contracts import ToolArguments, ToolReply
 from sandbox.config import ConfigError, load_config
-from sandbox.process import SandboxProcess
+from sandbox.process import ExecutionResult, SandboxProcess
 
 
 class _NoToolsDispatcher:
@@ -16,6 +16,22 @@ class _NoToolsDispatcher:
         self, name: str, arguments: ToolArguments, *, deadline: float
     ) -> ToolReply:
         return ToolReply(is_error=True, text="No tools configured")
+
+
+def _show_result(result: ExecutionResult) -> None:
+    """Display captured stdout and label any final answer or failure.
+
+    Show failure details with their status: error, timeout, or killed.
+    """
+    # Write the worker output to the CLI stdout for the user to see.
+    sys.stdout.write(result.stdout)
+    if result.stdout and not result.stdout.endswith("\n"):
+        print()  # Start the next message or prompt on a new line.
+
+    if result.status == "final":
+        print(f"[final_answer] {result.final_answer}")
+    elif result.error is not None:
+        print(f"[{result.status}] {result.error}")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -44,7 +60,6 @@ def main(argv: list[str] | None = None) -> None:
             # The REPL (Read-Eval-Print Loop) has no task deadline.
             # Each entry still has its own execution time limit.
             result = parent.execute(code, task_deadline=float("inf"))
-            # Write the worker output to the CLI stdout for the user to see.
-            sys.stdout.write(result.stdout)
+            _show_result(result)
     finally:
         parent.shutdown()
