@@ -177,3 +177,76 @@ def test_worker_recovers_after_memory_error() -> None:
     # The final result follows the streamed print messages.
     assert events[-1]["stdout"] == "7\n"
     assert events[-1]["status"] == "ok"
+
+
+def test_worker_builtins_metadata() -> None:
+    # Keep class construction working without exposing import metadata.
+    result = _session(
+        _entry(
+            1,
+            """
+class Item:
+    pass
+names = globals()["__builtins__"]
+print(Item.__name__, "__loader__" in names, "__spec__" in names)
+""",
+        )
+    )[-1]
+    assert result["stdout"] == "Item False False\n"
+
+
+@pytest.mark.parametrize(
+    ("module", "member", "control"),
+    [
+        ("functools", "singledispatch", "partial"),
+        ("functools", "singledispatchmethod", "partial"),
+        ("collections", "UserString", "deque"),
+    ],
+)
+def test_worker_denies_unsafe_exports(
+    module: str, member: str, control: str
+) -> None:
+    # Reach the proxy after a valid access on the same module.
+    code = f"import {module}\nprint({module}.{control} is not None)\n"
+    result = _session(_entry(1, code + f"{module}.{member}"))[-1]
+    assert result["stdout"] == "True\n"
+    assert result["error"] == "PermissionError: attribute access denied"
+
+
+def test_worker_import_dependencies() -> None:
+    # Exercise the accelerated heap and the date/random dependencies.
+    code = """
+import heapq, random, datetime
+print(heapq.heappush.__module__, random.choice([7]))
+print(datetime.datetime.strptime("2026", "%Y").year)
+"""
+    result = _session(_entry(1, code))[-1]
+    assert result["stdout"] == "_heapq 7\n2026\n", result
+
+
+def test_extra_keyword_reaches_dispatcher() -> None:
+    # Only the parent has the schema that decides which keywords are valid.
+    request, result = _session(
+        _entry(1, "mcp_final_answer(7, extra=8)"), REPLY, tools=[TOOL]
+    )
+    assert request["arguments"] == {"x": 7, "extra": 8}
+    assert result["status"] == "ok"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [b"{\n", b"\xff\n", b'{"v":1,"type":"shutdown","extra":0}\n'],
+)
+def test_malformed_command(line: bytes) -> None:
+    # A bad command after ready must terminate as a protocol error.
+    init = b'{"v":1,"type":"init","config":{},"tools":[]}\n'
+    child = subprocess.run(
+        [sys.executable, "-m", "sandbox.worker"],
+        input=init + line,
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    assert json.loads(child.stdout)["type"] == "ready"
+    assert child.returncode != 0
+    assert b"ProtocolError:" in child.stderr.splitlines()[-1]

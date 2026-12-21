@@ -100,3 +100,18 @@ def test_finder_checks_before_loading(
     finally:
         sys.modules.pop("import_gate_fixture.child", None)
         sys.modules.pop("import_gate_fixture", None)
+
+
+def test_cached_attribute_requires_submodule_rule() -> None:
+    # A cached child must obey the same rules as an explicit import.
+    parent = ImportGate(["collections"]).checked_import("collections")
+    assert parent.deque is collections.deque
+    with pytest.raises(ImportError, match="module import denied"):
+        _ = parent.abc
+    assert "abc" not in dir(parent)
+
+
+def test_star_import_denied_as_import() -> None:
+    # Reject the star before the proxy is asked for __all__.
+    with pytest.raises(ImportError, match="module import denied"):
+        ImportGate(["math"]).checked_import("math", fromlist=("*",))

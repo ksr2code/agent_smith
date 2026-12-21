@@ -79,7 +79,10 @@ def receive() -> dict[str, Any]:
     line = sys.stdin.buffer.readline()
     if not line.endswith(b"\n"):
         raise ProtocolError("incomplete worker message")
-    data = json.loads(line.decode("utf-8"))
+    try:
+        data = json.loads(line.decode("utf-8"))
+    except ValueError:
+        raise ProtocolError("invalid worker message") from None
     if (
         not isinstance(data, dict)
         or type(data.get("v")) is not int
@@ -123,6 +126,7 @@ class ToolCalls:
             values = dict(zip(tool.parameter_order, args))
             if values.keys() & kwargs.keys():
                 raise TypeError("duplicate tool argument")
+            # Only the parent has the schema for validating extra keywords.
             arguments = ToolArguments(values=values | kwargs)
             self.call_id += 1
             send(
