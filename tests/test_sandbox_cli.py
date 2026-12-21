@@ -138,3 +138,42 @@ os._exit(7)
         "[killed] worker exited: variables were reset\n"
         "sandbox> "
     )
+
+
+def test_exit_stops_reading_input() -> None:
+    result = _run_sandbox(user_input="  exit  \nprint(42)\n")
+    # "exit" ends the CLI normally with exit code 0.
+    assert result.returncode == 0, result.stderr
+    # The CLI prints the prompt before reading "exit", then stops reading.
+    # No user code runs, so stdout contains only the prompt.
+    assert result.stdout == "sandbox> "
+    # Normal exit produces no error output.
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize(
+    ("code", "exit_code"),
+    [("raise KeyboardInterrupt", 130), ("raise SystemExit(3)", 3)],
+)
+def test_interrupt_and_system_exit(code: str, exit_code: int) -> None:
+    result = _run_sandbox(user_input=f"{code}\nprint(42)\n")
+    assert result.returncode == exit_code
+    # Both cases exit before print(42) runs, so stdout has only the prompt.
+    assert result.stdout.strip() == "sandbox>"
+    # sandbox/cli.py:79: print(file=sys.stderr) writes one newline on Ctrl+C.
+    # SystemExit(3) leaves stderr empty. Both cases should show no traceback.
+    assert "Traceback" not in result.stderr
+
+
+def test_protocol_failure_reports_partial_output() -> None:
+    worker_code = """
+input()
+print('{"v":1,"type":"ready"}', flush=True)
+input()
+print('{"v":1,"type":"stdout","exec_id":1,"text":"before"}', flush=True)
+print('invalid JSON', flush=True)
+"""
+    result = _run_sandbox(user_input="pass\n", worker_code=worker_code)
+    assert result.returncode == 1
+    assert result.stdout == "sandbox> before\n"
+    assert result.stderr == "sandbox: invalid worker message\n"
