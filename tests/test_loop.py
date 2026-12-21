@@ -359,6 +359,18 @@ def test_error_without_details_still_shows_the_error_mark() -> None:
     assert content.endswith(feedback.ERROR_MARK + " " + feedback.UNKNOWN_ERROR)
 
 
+def test_unknown_status_is_reported_as_an_error() -> None:
+    # Catches: an unrecognized status reported as success or silence.
+    llm = _LLM([_reply("print(1)"), _reply("final_answer(code)")])
+    sbx = _Sandbox([_Result("crashed"), _Result("final", final_answer="done")])
+    _run(llm, sbx)
+    content = llm.calls[1]["messages"][-1]["content"]
+    assert content == (
+        "Observation:\n" + feedback.ERROR_MARK + " " + feedback.UNKNOWN_ERROR
+    )
+    assert len(llm.calls) == 2
+
+
 def test_killed_status_is_reported_as_an_error() -> None:
     # Catches: a killed run reported as success or as silence.
     llm = _LLM([_reply("print(1)"), _reply("final_answer(code)")])
@@ -469,6 +481,22 @@ def test_llm_failure_becomes_a_loop_error() -> None:
     assert out.success is False
 
 
+def test_a_raising_clock_still_returns_a_solution() -> None:
+    # Catches: a failing clock escaping the run as an exception.
+    def clock() -> float:
+        raise RuntimeError("clock")
+
+    llm = _LLM([])
+    sbx = _Sandbox([])
+    loop = AgentLoop(llm, sbx, MANUAL, LIMITS, "test-model", clock=clock)
+    out = loop.run("Solve it.", "mbpp", 7)
+    assert isinstance(out, SolutionOutput)
+    assert out.error is not None
+    assert out.error.startswith("Agent loop failed:")
+    assert out.steps == []
+    assert out.total_time_seconds == 0.0
+
+
 @pytest.mark.parametrize(
     "failure",
     [
@@ -478,13 +506,21 @@ def test_llm_failure_becomes_a_loop_error() -> None:
     ],
 )
 def test_raising_sandbox_never_breaks_the_loop(failure: BaseException) -> None:
-    # Catches: sandbox exceptions, interrupts and exits escaping the run.
+    # Catches: sandbox failures escaping the run, or an unrecorded step.
     llm = _LLM([_reply("print(1)")])
     sbx = _Sandbox([failure])
     out = _run(llm, sbx)
     assert isinstance(out, SolutionOutput)
     assert out.error is not None
     assert out.error.startswith("Agent loop failed:")
+    assert len(out.steps) == 1
+    assert out.steps[0].sandbox_input == "print(1)"
+    assert out.steps[0].sandbox_output == (
+        "[ERROR] " + type(failure).__name__ + ": " + str(failure)
+    )
+    assert out.total_requests == 1
+    assert out.total_input_tokens == 100
+    assert out.total_output_tokens == 20
 
 
 def test_llm_gets_stop_sequence_cap_and_deadline() -> None:

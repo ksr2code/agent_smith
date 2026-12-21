@@ -150,19 +150,29 @@ class AgentLoop:
             retries=response.retries,
         )
 
+    def _elapsed(self, started: float | None) -> float:
+        """Elapsed seconds, or 0.0 when the clock itself fails."""
+        if started is None:
+            return 0.0
+        try:
+            return max(0.0, self._clock() - started)
+        except Exception:  # noqa: BLE001 — never raising is the contract
+            return 0.0
+
     def run(
         self,
         task_prompt: str,
         benchmark: str,
         task_id: object,
     ) -> SolutionOutput:
-        started = self._clock()
+        started: float | None = None
         steps: list[StepMetrics] = []
         success = False
         solution = ""
         loop_error: str | None = None
         system_prompt = ""
         try:
+            started = self._clock()
             budget = Budget(
                 self._limits["max_iterations"],
                 self._limits["max_input_tokens"],
@@ -206,9 +216,28 @@ class AgentLoop:
                         previous_code is not None and code == previous_code
                     )
                     previous_code = code
-                    result = self._sbx.execute(
-                        code, task_deadline=task_deadline
-                    )
+                    try:
+                        result = self._sbx.execute(
+                            code, task_deadline=task_deadline
+                        )
+                    except (
+                        Exception,
+                        KeyboardInterrupt,
+                        SystemExit,
+                    ) as exc:
+                        steps.append(
+                            self._step(
+                                len(steps) + 1,
+                                response,
+                                code,
+                                ERROR_MARK
+                                + " "
+                                + type(exc).__name__
+                                + ": "
+                                + str(exc),
+                            )
+                        )
+                        raise
                     answer = ""
                     if result.status == "final":
                         answer = result.final_answer or ""
@@ -279,7 +308,7 @@ class AgentLoop:
             total_requests=total_requests,
             total_input_tokens=input_sum,
             total_output_tokens=output_sum,
-            total_time_seconds=max(0.0, self._clock() - started),
+            total_time_seconds=self._elapsed(started),
             steps=steps,
             system_prompt=system_prompt,
             error=loop_error,
