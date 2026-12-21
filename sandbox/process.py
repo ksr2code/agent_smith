@@ -285,7 +285,11 @@ class SandboxProcess:
                 else "execution timed out"
             )
             return ExecutionResult(
-                "timeout", output, error=reason + ": variables were reset"
+                "timeout",
+                output,
+                error=f"{reason}. The returned stdout contains only the "
+                "output the parent received before the timeout. "
+                "Worker variables were reset.",
             )
         except BrokenPipeError as exc:
             # EOF can arrive just before the OS reports the worker's exit.

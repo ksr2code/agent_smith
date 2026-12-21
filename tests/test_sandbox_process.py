@@ -391,6 +391,7 @@ def test_tool_time_counts_toward_task_deadline() -> None:
         dispatch.call.assert_called_once()
         assert result.status == "timeout" and result.stdout == "1\n"
         assert result.error and "task deadline" in result.error
+        assert "output the parent received before the timeout" in result.error
         assert parent._proc is None
     finally:
         parent.shutdown()
