@@ -273,3 +273,32 @@ class SandboxProcess:
         if proc.stdout is not None and not proc.stdout.closed:
             proc.stdout.close()
         self._reader = None
+
+
+# T08 step 1: worker startup and shutdown
+#
+# Parent process (SandboxProcess)                  Worker subprocess
+# _proc holds the Popen handle                     sandbox.worker.main()
+#
+# Startup
+#   Main thread: start() creates the worker and starts the reader.
+#     _send(..., "init") -------- stdin ---------> receive()
+#                                                  initialize
+#   Reader: _read_lines() <------ stdout --------- send("ready")
+#     | put the complete reply line                stderr -> DEVNULL
+#     v
+#   _inbox (shared queue)
+#     | get the line
+#     v
+#   Main thread: validate "ready" and return from start().
+#
+# Shutdown
+#   Main thread: shutdown()
+#     _send(..., "shutdown") ---- stdin ---------> receive()
+#     _proc.wait()                                 return from main()
+#     _stop() handles remaining processes and runs pipe cleanup.
+#
+#   Parent main thread              Parent reader thread
+#   _reader_stop.set() -----------> Exit the loop on this event or EOF.
+#   Close the stdin write end.      Close the stdout read end.
+#   Wait for the reader (join).     Put b"" in _inbox and exit.
