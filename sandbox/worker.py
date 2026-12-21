@@ -221,7 +221,11 @@ class ExecutionResult:
 
 
 class _Tee:
-    """Capture print() output up to OUTPUT_CAP."""
+    """Capture print() output up to OUTPUT_CAP.
+
+    Like Unix tee, keep output for the final result and stream it to the
+    parent when a callback is provided.
+    """
 
     def __init__(self, stream: Callable[[str], None] | None) -> None:
         # main() passes a lambda that calls send() for each output chunk.
