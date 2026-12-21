@@ -514,6 +514,22 @@ def test_a_raising_clock_still_returns_a_solution() -> None:
     assert out.total_time_seconds == 0.0
 
 
+def test_final_clock_read_survives_systemexit() -> None:
+    # Catches: SystemExit from the last clock read escaping the run.
+    reads: list[int] = []
+
+    def clock() -> float:
+        reads.append(1)
+        if len(reads) > 1:
+            raise SystemExit
+        return 100.0
+
+    out = _run(_LLM([]), _Sandbox([]), clock=clock)
+    assert isinstance(out, SolutionOutput)
+    assert out.error == "Agent loop failed: SystemExit: "
+    assert out.total_time_seconds == 0.0
+
+
 @pytest.mark.parametrize(
     "failure",
     [
@@ -530,6 +546,10 @@ def test_raising_sandbox_never_breaks_the_loop(failure: BaseException) -> None:
     assert isinstance(out, SolutionOutput)
     assert out.error is not None
     assert out.error.startswith("Agent loop failed:")
+    assert out.error == (
+        "Agent loop failed: " + type(failure).__name__ + ": " + str(failure)
+    )
+    assert len(llm.calls) == 1
     assert len(out.steps) == 1
     assert out.steps[0].sandbox_input == "print(1)"
     assert out.steps[0].sandbox_output == (
@@ -538,6 +558,17 @@ def test_raising_sandbox_never_breaks_the_loop(failure: BaseException) -> None:
     assert out.total_requests == 1
     assert out.total_input_tokens == 100
     assert out.total_output_tokens == 20
+
+
+def test_raised_sandbox_note_is_truncated_to_the_cap() -> None:
+    # Catches: a raise-path failure note flooding the trace past the cap.
+    llm = _LLM([_reply("print(1)")])
+    sbx = _Sandbox([RuntimeError("x" * 5000)])
+    out = _run(llm, sbx, observation_cap=700)
+    body = "[ERROR] RuntimeError: " + "x" * 5000
+    note = feedback.TRUNCATED_NOTE.format(dropped=len(body) - 700)
+    assert out.steps[0].sandbox_output == body[:700] + note
+    assert len(out.steps[0].sandbox_output) <= 700 + len(note)
 
 
 def test_llm_gets_stop_sequence_cap_and_deadline() -> None:

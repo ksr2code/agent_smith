@@ -157,7 +157,7 @@ class AgentLoop:
             return 0.0
         try:
             return max(0.0, self._clock() - started)
-        except Exception:  # noqa: BLE001 — never raising is the contract
+        except BaseException:  # noqa: BLE001 — never raising is the contract
             return 0.0
 
     def run(
@@ -231,16 +231,19 @@ class AgentLoop:
                         KeyboardInterrupt,
                         SystemExit,
                     ) as exc:
+                        note = (
+                            ERROR_MARK
+                            + " "
+                            + type(exc).__name__
+                            + ": "
+                            + str(exc)
+                        )
                         steps.append(
                             self._step(
                                 len(steps) + 1,
                                 response,
                                 code,
-                                ERROR_MARK
-                                + " "
-                                + type(exc).__name__
-                                + ": "
-                                + str(exc),
+                                _truncate(note, self._observation_cap),
                             )
                         )
                         raise
