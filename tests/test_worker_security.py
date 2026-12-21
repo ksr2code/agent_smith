@@ -1131,6 +1131,11 @@ def test_attribute_requires_wildcard(
 @pytest.mark.parametrize(
     ("module", "operation"),
     [
+        # Block wrapper metadata copying before any attribute is copied.
+        ("functools", "functools.update_wrapper(lambda: 1, lambda: 2)"),
+        ("functools", "functools.wraps(lambda: 1)"),
+        # A string type argument becomes a forward reference.
+        ("typing", "typing.get_args(typing.List['int'])"),
         ("functools", "functools.singledispatch"),
         ("functools", "functools.singledispatchmethod"),
         ("collections", "collections.UserString"),
@@ -1479,6 +1484,7 @@ blocked_attributes = {{
     "attrgetter", "methodcaller", "Formatter", "vformat", "get_field",
     "ForwardRef", "get_type_hints",
     "singledispatch", "singledispatchmethod", "UserString",
+    "update_wrapper", "wraps", "get_args",
 }}
 blocked_modules = {{
     "sys", "os", "subprocess", "socket", "builtins", "importlib", "ctypes",

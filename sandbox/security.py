@@ -105,6 +105,9 @@ MODULE_DENIED_EXPORTS: Final = frozenset(
         "methodcaller",
         "Formatter",
         "UserString",
+        # These wrappers can copy attributes the sandbox forbids reading.
+        "update_wrapper",
+        "wraps",
         "singledispatch",
         "singledispatchmethod",
         "vformat",
@@ -123,6 +126,8 @@ MODULE_DENIED_EXPORTS: Final = frozenset(
         "eval",
         "exec",
         "ForwardRef",
+        # get_args can expose a ForwardRef through a typing alias.
+        "get_args",
         "get_type_hints",
     }
 )
