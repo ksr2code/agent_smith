@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from agent import feedback
+from agent import feedback, loop
 from agent.extract import extract_code
 from agent.loop import AgentLoop
 from agent.prompts import build_system_prompt
@@ -265,6 +265,23 @@ def test_task_deadline_timeout_ends_the_task() -> None:
     assert len(llm.calls) == 1
     assert out.success is False
     assert out.error == "Task deadline exceeded"
+
+
+def test_deadline_passing_during_the_llm_call_skips_execute() -> None:
+    # Catches: an expired deadline still reaching the sandbox execute.
+    llm = _LLM([_reply("print(1)")])
+    sbx = _Sandbox([_Result("ok", stdout="1")])
+    clock = _AfterCallClock(llm, 500.0)
+    out = _run(llm, sbx, clock=clock)
+    assert sbx.calls == []
+    assert out.error == "Task deadline exceeded"
+    assert out.success is False
+    assert len(out.steps) == 1
+    assert out.steps[0].sandbox_input == "print(1)"
+    assert out.steps[0].sandbox_output == loop.NOT_EXECUTED_NOTE
+    assert out.total_requests == 1
+    assert out.total_input_tokens == 100
+    assert out.total_output_tokens == 20
 
 
 def test_final_check_rejection_continues_then_recovers() -> None:

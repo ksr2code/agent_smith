@@ -27,6 +27,7 @@ from solution_io import totals_from_steps
 
 STOP_SEQUENCE = "\nObservation:"
 DEFAULT_OBSERVATION_CAP = 2000
+NOT_EXECUTED_NOTE = "[not executed: task deadline exceeded]"
 
 FinalValidator = Callable[[str], bool]
 
@@ -209,6 +210,11 @@ class AgentLoop:
                 notes: list[str] = []
                 if extracted.status == "no_block":
                     body = NO_BLOCK
+                elif self._clock() >= task_deadline:
+                    sandbox_input = extracted.code or ""
+                    sandbox_output = NOT_EXECUTED_NOTE
+                    loop_error = "Task deadline exceeded"
+                    ended = True
                 else:
                     code = extracted.code or ""
                     sandbox_input = code
