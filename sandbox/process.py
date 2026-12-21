@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from contracts import ToolDispatcher, ToolInfo
@@ -16,6 +17,17 @@ from models import SandboxConfig
 
 _COMMAND = [sys.executable, "-m", "sandbox.worker"]
 _START_TIMEOUT = 10.0
+_OUTPUT_CAP = 10_000
+
+
+@dataclass
+class ExecutionResult:
+    """Return one execution's output and any error or final answer."""
+
+    status: str
+    stdout: str
+    error: str | None = None
+    final_answer: str | None = None
 
 
 class SandboxError(Exception):
@@ -89,6 +101,8 @@ class SandboxProcess:
         self._cfg = cfg
         self._tools = tools
         self._dispatch = tool_dispatch
+        # Keep IDs unique even when start() replaces the worker.
+        self._exec_id = 0
         # Use this Popen object to access the pipes and wait for the worker.
         self._proc: subprocess.Popen[bytes] | None = None
         self._inbox: queue.Queue[bytes] = queue.Queue()
@@ -198,6 +212,130 @@ class SandboxProcess:
                 except BlockingIOError:
                     # Keep the same bytes and wait for space again.
                     continue
+
+    def execute(self, code: str, *, task_deadline: float) -> ExecutionResult:
+        """Run one entry (the submitted code) and wait for its result.
+
+        Read replies from the reader queue (self._inbox).
+        """
+        if time.monotonic() >= task_deadline:
+            raise SandboxError("task deadline expired before execution")
+        self.start()
+        now = time.monotonic()
+        if now >= task_deadline:
+            raise SandboxError("task deadline expired before execution")
+
+        self._exec_id += 1
+        # Each entry gets the configured execution time plus five seconds.
+        limit = now + self._cfg.max_execution_time_seconds + 5
+        deadline = min(limit, task_deadline)
+        output = ""
+        try:
+            self._send(deadline, "exec", exec_id=self._exec_id, code=code)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                # Worker stdout -> parent reader -> _inbox -> line
+                # Wait up to the remaining time for the next queue item.
+                line = self._inbox.get(timeout=remaining)
+                # The reader enqueues b"" when it finishes reading.
+                if not line:
+                    raise SandboxError("worker closed before result")
+
+                message = self._decode_event(line)
+                if message["exec_id"] < self._exec_id:
+                    continue
+                if message["type"] == "stdout":
+                    # Save streamed text in case the worker never replies.
+                    text = message.get("text")
+                    if not isinstance(text, str):
+                        raise SandboxError("invalid stdout message")
+                    output += text[: _OUTPUT_CAP - len(output)]
+                elif message["type"] == "result":
+                    # Worker: print() -> _Tee.write() -> accumulated text
+                    # -> result.stdout -> send("result") -> parent.
+                    return self._result(message)
+                else:
+                    raise SandboxError("unexpected worker message")
+        except (queue.Empty, TimeoutError):
+            # queue.Empty means inbox.get() timed out waiting for a reply.
+            self._stop()
+            reason = (
+                "task deadline expired"
+                if deadline == task_deadline
+                else "execution timed out"
+            )
+            return ExecutionResult(
+                "timeout", output, error=reason + ": variables were reset"
+            )
+        except (SandboxError, OSError) as exc:
+            self._stop()
+            raise SandboxError(str(exc), output) from exc
+
+    def _decode_event(self, line: bytes) -> dict[str, Any]:
+        """Check the protocol version and execution ID before using a reply."""
+        if not line.endswith(b"\n"):
+            raise SandboxError("incomplete worker message")
+        try:
+            message = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise SandboxError("invalid worker message") from exc
+        if (
+            not isinstance(message, dict)
+            or type(message.get("v")) is not int
+            or message["v"] != 1
+            or type(message.get("exec_id")) is not int
+            or not 1 <= message["exec_id"] <= self._exec_id
+            or not isinstance(message.get("type"), str)
+        ):
+            raise SandboxError("invalid worker message")
+        return message
+
+    @staticmethod
+    def _result(message: dict[str, Any]) -> ExecutionResult:
+        """Validate a result and propagate interrupts to the caller."""
+        fields = {"status", "stdout", "error", "final_answer"}
+        if not fields.issubset(message):
+            raise SandboxError("incomplete worker result")
+        status = message["status"]
+        stdout = message["stdout"]
+        error = message["error"]
+        answer = message["final_answer"]
+        statuses = (
+            "ok",
+            "error",
+            "final",
+            "keyboard_interrupt",
+            "system_exit",
+        )
+        if status not in statuses:
+            raise SandboxError("invalid result status")
+        if not isinstance(stdout, str) or len(stdout) > _OUTPUT_CAP:
+            raise SandboxError("invalid result stdout")
+
+        # Each optional value belongs to one status.
+        if status == "error":
+            if not isinstance(error, str):
+                raise SandboxError("missing error description")
+        elif error is not None:
+            raise SandboxError("unexpected error description")
+        if status == "final":
+            if not isinstance(answer, str):
+                raise SandboxError("missing final answer")
+        elif answer is not None:
+            raise SandboxError("unexpected final answer")
+        if (status == "system_exit") != ("exit_code" in message):
+            raise SandboxError("invalid exit code field")
+
+        if status == "keyboard_interrupt":
+            raise KeyboardInterrupt
+        if status == "system_exit":
+            exit_code = message["exit_code"]
+            if type(exit_code) not in (int, str, type(None)):
+                raise SandboxError("invalid exit code")
+            raise SystemExit(exit_code)
+        return ExecutionResult(status, stdout, error, answer)
 
     def shutdown(self) -> None:
         """Ask the worker to exit. Calling shutdown again is safe."""

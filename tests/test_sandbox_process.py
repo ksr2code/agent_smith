@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
 from unittest.mock import Mock
 
@@ -201,3 +202,85 @@ def test_start_error_survives_cleanup_failure(
     with pytest.raises(SandboxError, match="expected worker ready") as exc:
         parent.start()
     assert "cleanup failed" in str(exc.value)
+
+
+def test_sequential_entries() -> None:
+    # Keep variables across three entries, but return only the current output.
+    parent = SandboxProcess(load_config(None), [], Mock())
+    deadline = time.monotonic() + 30
+    try:
+        parent.start()
+        first = parent.execute("n = 6", task_deadline=deadline)
+        second = parent.execute("n *= 7; print(n)", task_deadline=deadline)
+        last = parent.execute("final_answer(str(n))", task_deadline=deadline)
+        assert first.status == "ok" and first.stdout == ""
+        assert second.status == "ok" and second.stdout == "42\n"
+        assert last.status == "final" and last.final_answer == "42"
+        assert last.stdout == ""
+    finally:
+        parent.shutdown()
+
+
+def test_output_limit() -> None:
+    # The truncation notice must fit inside the 10,000-character limit.
+    parent = SandboxProcess(load_config(None), [], Mock())
+    try:
+        parent.start()
+        result = parent.execute(
+            "print('x' * 11000)", task_deadline=time.monotonic() + 30
+        )
+        assert result.status == "ok"
+        assert len(result.stdout) == 10_000
+        assert "[truncated " in result.stdout
+    finally:
+        parent.shutdown()
+
+
+def test_stale_result() -> None:
+    # A late result from entry 1 must not finish entry 2.
+    parent = SandboxProcess(load_config(None), [], Mock())
+    deadline = time.monotonic() + 30
+    try:
+        parent.execute("n = 42", task_deadline=deadline)
+        parent._inbox.put(
+            b'{"v":1,"type":"result","exec_id":1,"status":"ok",'
+            b'"stdout":"old","error":null,"final_answer":null}\n'
+        )
+        result = parent.execute("print(n)", task_deadline=deadline)
+        assert result.stdout == "42\n"
+    finally:
+        parent.shutdown()
+
+
+def test_invalid_result_keeps_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A missing answer must raise a protocol error with the output so far.
+    code = """
+input()
+print('{"v":1,"type":"ready"}', flush=True)
+input()
+print('{"v":1,"type":"stdout","exec_id":1,"text":"before"}')
+# A final result requires a string answer. Send null to test rejection.
+print('{"v":1,"type":"result","exec_id":1,"status":"final",'
+      '"stdout":"","error":null,"final_answer":null}', flush=True)
+"""
+    monkeypatch.setattr(process, "_COMMAND", [sys.executable, "-c", code])
+    parent = SandboxProcess(load_config(None), [], Mock())
+    try:
+        with pytest.raises(SandboxError, match="missing final answer") as exc:
+            parent.execute("pass", task_deadline=time.monotonic() + 30)
+        # The error preserves "before" from the first reply.
+        assert exc.value.stdout == "before"
+        assert parent._proc is None
+    finally:
+        parent.shutdown()
+
+
+def test_expired_deadline() -> None:
+    # Reject an expired task before starting a worker or sending code.
+    parent = SandboxProcess(load_config(None), [], Mock())
+    try:
+        with pytest.raises(SandboxError, match="task deadline expired"):
+            parent.execute("pass", task_deadline=time.monotonic() - 1)
+        assert parent._proc is None
+    finally:
+        parent.shutdown()
