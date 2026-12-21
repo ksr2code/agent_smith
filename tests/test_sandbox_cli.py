@@ -44,8 +44,33 @@ def test_default_config() -> None:
 def test_config_file(tmp_path: Path) -> None:
     path = tmp_path / "custom.json"
     path.write_text('{"authorized_imports": []}', encoding="utf-8")
-    result = _run_sandbox(str(path))
+    result = _run_sandbox(str(path), user_input="import math\nprint(42)\n")
     assert result.returncode == 0, result.stderr
+    # The empty import list overrides the default permission to import math.
+    assert "module import denied" in result.stdout
+    assert result.stdout.endswith("sandbox> 42\nsandbox> ")
+
+
+@pytest.mark.parametrize(
+    ("option", "target"),
+    [
+        ("--mcp-stdio", "python mcp_tools_mbpp.py"),
+        ("--mcp-server", "https://example.invalid/mcp"),
+    ],
+)
+def test_reserved_mcp_options_warn_and_keep_cli_running(
+    option: str, target: str, tmp_path: Path
+) -> None:
+    config = tmp_path / "config.json"
+    config.write_text("{}", encoding="utf-8")
+    result = _run_sandbox(
+        option, target, str(config), user_input='final_answer("42")\nexit\n'
+    )
+    assert result.returncode == 0, result.stderr
+    # The CLI accepts the option but has no MCP client yet.
+    assert "No connection was attempted." in result.stderr
+    assert "Continuing without MCP tools." in result.stderr
+    assert result.stdout == "sandbox> [final_answer] 42\nsandbox> "
 
 
 @pytest.mark.parametrize(
@@ -160,7 +185,7 @@ def test_interrupt_and_system_exit(code: str, exit_code: int) -> None:
     assert result.returncode == exit_code
     # Both cases exit before print(42) runs, so stdout has only the prompt.
     assert result.stdout.strip() == "sandbox>"
-    # sandbox/cli.py:79: print(file=sys.stderr) writes one newline on Ctrl+C.
+    # sandbox/cli.py:97: print(file=sys.stderr) writes one newline on Ctrl+C.
     # SystemExit(3) leaves stderr empty. Both cases should show no traceback.
     assert "Traceback" not in result.stderr
 

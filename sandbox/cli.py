@@ -65,12 +65,30 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "config", nargs="?", type=Path, help="Optional JSON configuration file"
     )
+    parser.add_argument(
+        "--mcp-stdio",
+        metavar="COMMAND",
+        help="Reserved for a local MCP server command. Currently inactive.",
+    )
+    parser.add_argument(
+        "--mcp-server",
+        metavar="URL",
+        help="Reserved for HTTP MCP connections. Currently inactive.",
+    )
     args = parser.parse_args(argv)
     try:
         cfg = load_config(args.config)
     except ConfigError as exc:
         parser.error(str(exc))
 
+    # These options record how the user wants to connect. Until T12 adds
+    # the client, the CLI cannot start a server or discover its tools.
+    if args.mcp_stdio is not None or args.mcp_server is not None:
+        print(
+            "sandbox: MCP support is pending. No connection was attempted. "
+            "Continuing without MCP tools.",
+            file=sys.stderr,
+        )
     parent = SandboxProcess(cfg, [], _NoToolsDispatcher())
     try:
         _run_session(parent)
