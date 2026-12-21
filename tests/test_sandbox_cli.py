@@ -8,23 +8,39 @@ import pytest
 
 
 def _run_sandbox(
-    *args: str, user_input: str = "", worker_code: str | None = None
+    *args: str, user_input: str = ""
 ) -> subprocess.CompletedProcess[str]:
-    """Start the installed sandbox CLI in a subprocess.
-
-    The CLI entry point calls sandbox.cli.main(), which parses args.
-    """
+    """Run the installed sandbox command with the normal worker."""
     entry_point = Path(sys.executable).with_name("sandbox")
-    command = [str(entry_point), *args]
-    if worker_code is not None:
-        # Run the same CLI entry point with a worker that exits on demand.
-        bootstrap = (
-            "import runpy, sys; from sandbox import process; "
-            "process._COMMAND = [sys.executable, '-c', sys.argv.pop(1)]; "
-            "sys.argv = sys.argv[1:]; "
-            "runpy.run_path(sys.argv[0], run_name='__main__')"
-        )
-        command = [sys.executable, "-c", bootstrap, worker_code, *command]
+    return _run_command([str(entry_point), *args], user_input)
+
+
+def _run_cli_with_test_worker(
+    code: str,
+) -> subprocess.CompletedProcess[str]:
+    """Run the CLI with a worker that simulates a specific failure."""
+    # Script that runs in the CLI subprocess.
+    cli_process = """
+import sys
+from sandbox import process
+from sandbox.cli import main
+
+# The test runs: python -c <cli_process> <code>
+# In -c mode there is no script filename, so Python sets sys.argv[0] to "-c".
+# Python executes cli_process as the program itself and omits it from sys.argv.
+# The outer code argument arrives at sys.argv[1].
+worker_code = sys.argv[1]
+process._COMMAND = [sys.executable, "-c", worker_code]
+main([])
+"""
+    # One input line prompts the worker to send its scripted response.
+    return _run_command([sys.executable, "-c", cli_process, code], "pass\n")
+
+
+def _run_command(
+    command: list[str], user_input: str
+) -> subprocess.CompletedProcess[str]:
+    """Send input to the CLI and capture its output and exit code."""
     return subprocess.run(
         command,
         input=user_input,
@@ -143,7 +159,7 @@ def test_execution_timeout_prints_status(tmp_path: Path) -> None:
 
 
 def test_worker_exit_prints_status_and_preserves_output() -> None:
-    worker_code = """
+    code = """
 import os
 input()
 print('{"v":1,"type":"ready"}', flush=True)
@@ -152,7 +168,7 @@ print('{"v":1,"type":"stdout","exec_id":1,"text":"before"}', flush=True)
 # Exit right after sending 'before', before sending a result message.
 os._exit(7)
 """
-    result = _run_sandbox(user_input="pass\n", worker_code=worker_code)
+    result = _run_cli_with_test_worker(code)
     assert result.returncode == 0, result.stderr
     # CLI stdout
     # sandbox> before
@@ -191,14 +207,14 @@ def test_interrupt_and_system_exit(code: str, exit_code: int) -> None:
 
 
 def test_protocol_failure_reports_partial_output() -> None:
-    worker_code = """
+    code = """
 input()
 print('{"v":1,"type":"ready"}', flush=True)
 input()
 print('{"v":1,"type":"stdout","exec_id":1,"text":"before"}', flush=True)
 print('invalid JSON', flush=True)
 """
-    result = _run_sandbox(user_input="pass\n", worker_code=worker_code)
+    result = _run_cli_with_test_worker(code)
     assert result.returncode == 1
     assert result.stdout == "sandbox> before\n"
     assert result.stderr == "sandbox: invalid worker message\n"
