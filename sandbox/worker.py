@@ -326,6 +326,7 @@ def main() -> None:
     while True:
         message = receive()
         if message == {"v": 1, "type": "shutdown"}:
+            # Return from main() to exit the worker process.
             return
         entry = Execute.model_validate(message)
         calls.exec_id = entry.exec_id
