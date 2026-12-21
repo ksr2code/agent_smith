@@ -106,6 +106,7 @@ def test_mbpp_head_names_slots_rules_and_budget() -> None:
         "Thought",
         "Observation",
         "run_tests",
+        "(?i)print every tool result",
         "1–3 steps",
         r"final_answer\(code\)",
         "[Pp]ersist",

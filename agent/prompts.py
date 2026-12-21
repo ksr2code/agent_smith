@@ -52,6 +52,7 @@ Rules:
 - Variables persist between steps.
 - Import only modules on the allowlist shown in the manual's Limits.
 - ALWAYS call run_tests before submitting.
+- Print every tool result — the sandbox only reports printed output.
 - Budget: the input budget covers the WHOLE run — aim for 1–3 steps.
 - Reuse the SAME variable in final_answer(code): never re-type the
   source into a new string literal — escape corruption passes the

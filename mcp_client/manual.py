@@ -69,7 +69,9 @@ def _parameter_list(tool: ToolSpec) -> str:
     required = tool.input_schema.get("required")
     if not isinstance(required, (list, tuple)):
         required = ()
-    ordered = [n for n in tool.parameter_order if n in properties]
+    ordered = list(
+        dict.fromkeys(n for n in tool.parameter_order if n in properties)
+    )
     ordered += [n for n in properties if n not in ordered]
     return ", ".join(n if n in required else f"{n}=None" for n in ordered)
 
@@ -108,7 +110,10 @@ def _resources_section(resources: Sequence[Resource]) -> str:
     lines = ["## Resources"]
     for resource in resources:
         text = resource.description or resource.name
-        lines.append(f"- `{resource.uri}` — {text}")
+        if text:
+            lines.append(f"- `{resource.uri}` — {text}")
+        else:
+            lines.append(f"- `{resource.uri}`")
     return "\n".join(lines)
 
 

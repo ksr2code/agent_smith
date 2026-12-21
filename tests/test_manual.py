@@ -93,6 +93,19 @@ def test_renamed_tool_shows_the_raw_mcp_name() -> None:
     assert "(MCP `" not in _manual([_add()])
 
 
+def test_renamed_tool_without_description_shows_the_raw_name_only() -> None:
+    # Catches: an empty description hiding the tool's MCP alias.
+    tool = _Tool(
+        name="run-tests",
+        python_name="run_tests",
+        description="",
+        input_schema=_schema({"command": {"type": "string"}}, ["command"]),
+        parameter_order=("command",),
+    )
+    lines = _manual([tool]).splitlines()
+    assert "- `run_tests(command)` (MCP `run-tests`)" in lines
+
+
 def test_optional_parameter_gets_default_none() -> None:
     # Catches: optional parameters rendered without the None default.
     tool = _run_tests(
@@ -157,6 +170,28 @@ def test_resources_and_prompts_sections_only_when_present() -> None:
     assert "## Prompts" not in bare
 
 
+def test_resource_without_text_omits_the_separator() -> None:
+    # Catches: a dangling separator after a text-less resource URI.
+    resource = Resource(uri="odd://status", name="", description=None)
+    lines = _manual(resources=[resource]).splitlines()
+    assert "- `odd://status`" in lines
+    assert not any(line.endswith(" —") for line in lines)
+
+
+def test_resource_without_description_falls_back_to_its_name() -> None:
+    # Catches: a resource losing its name when no description exists.
+    resource = Resource(uri="odd://status", name="status", description=None)
+    lines = _manual(resources=[resource]).splitlines()
+    assert "- `odd://status` — status" in lines
+
+
+def test_prompt_without_description_is_its_name_only() -> None:
+    # Catches: a dangling separator after a description-less prompt.
+    prompt = Prompt(name="greet", description=None)
+    lines = _manual(prompts=[prompt]).splitlines()
+    assert "- `greet()`" in lines
+
+
 def test_no_tools_still_renders_a_manual() -> None:
     # Catches: an empty tool list erasing required sections.
     manual = _manual([])
@@ -200,6 +235,16 @@ def test_parameter_missing_from_order_is_still_listed() -> None:
         {"code": {"type": "string"}, "test_list": {"type": "array"}},
         ["code", "test_list"],
         ("code",),
+    )
+    assert "`run_tests(code, test_list)`" in _manual([tool])
+
+
+def test_duplicate_order_entries_are_listed_once() -> None:
+    # Catches: a repeated parameter_order name listed twice.
+    tool = _run_tests(
+        {"code": {"type": "string"}, "test_list": {"type": "array"}},
+        ["code", "test_list"],
+        ("code", "code", "test_list"),
     )
     assert "`run_tests(code, test_list)`" in _manual([tool])
 
