@@ -28,7 +28,7 @@ print(run_tests())
 ```
 Thought: One minimal exact-match edit fixes the cause.
 ```python
-print(run_command("sed -i 's/timeout = 0/timeout = 30/' src/config.py"))
+print(edit_file("src/config.py", "timeout = 0", "timeout = 30"))
 ```
 Thought: Verify the fix is green.
 ```python
@@ -53,7 +53,7 @@ Rules:
 - Import only modules on the allowlist shown in the manual's Limits.
 - ALWAYS call run_tests before submitting.
 - Budget: the input budget covers the WHOLE run — aim for 1–3 steps.
-- Reuse the same variable in final_answer(code): never re-type the
+- Reuse the SAME variable in final_answer(code): never re-type the
   source into a new string literal — escape corruption passes the
   visible tests and fails hidden ones.
 
@@ -64,7 +64,7 @@ _SWEBENCH_PROSE = """You are fixing a failing test in a repository checkout.
 
 Reply format — every step:
 - Thought ≤ 3 sentences, no speculative prose.
-- One action per step: a single ```python block, one tool call.
+- ONE action per step: a single ```python block, one tool call.
 - PRINT every tool result — the sandbox only reports printed output.
 
 Search: an empty result means broaden the query; never rerun the

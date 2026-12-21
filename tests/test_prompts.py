@@ -110,7 +110,7 @@ def test_mbpp_head_names_slots_rules_and_budget() -> None:
         r"final_answer\(code\)",
         "[Pp]ersist",
         "[Ii]mport",
-        "[Ss]ame variable",
+        "(?i)same variable",
         "string literal",
         "[Mm]anual",
     ):
@@ -136,7 +136,7 @@ def test_swebench_head_items_appear_in_order() -> None:
     head = _head(build_system_prompt(manual, "swebench"), manual)
     tokens = (
         "3 sentences",
-        "[Oo]ne action",
+        "(?i)one action",
         "PRINT",
         "broaden",
         "60",
