@@ -257,14 +257,24 @@ def test_per_step_timeout_reports_partial_output_and_reset() -> None:
 
 
 def test_task_deadline_timeout_ends_the_task() -> None:
-    # Catches: a passed task deadline never ending the run.
+    # Catches: a deadline crossed during execution not ending the task.
+    clock = _Clock(500.0)
+
+    class _RunsPastDeadline(_Sandbox):
+        """Sandbox whose run burns the time left before timing out."""
+
+        def execute(self, code: str, *, task_deadline: float) -> object:
+            clock.now = task_deadline + 10.0
+            return super().execute(code, task_deadline=task_deadline)
+
     llm = _LLM([_reply("print(1)")])
-    sbx = _Sandbox([_Result("timeout")])
-    clock = _AfterCallClock(llm, 500.0)
+    sbx = _RunsPastDeadline([_Result("timeout", stdout="partial")])
     out = _run(llm, sbx, clock=clock)
+    assert len(sbx.calls) == 1
     assert len(llm.calls) == 1
     assert out.success is False
     assert out.error == "Task deadline exceeded"
+    assert out.steps[0].sandbox_output == "partial\n" + feedback.TIMEOUT_NOTE
 
 
 def test_deadline_passing_during_the_llm_call_skips_execute() -> None:
