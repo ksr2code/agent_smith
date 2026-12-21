@@ -198,6 +198,9 @@ print(Item.__name__, "__loader__" in names, "__spec__" in names)
 @pytest.mark.parametrize(
     ("module", "member", "control"),
     [
+        ("functools", "update_wrapper", "partial"),
+        ("functools", "wraps", "partial"),
+        ("typing", "get_args", "List"),
         ("functools", "singledispatch", "partial"),
         ("functools", "singledispatchmethod", "partial"),
         ("collections", "UserString", "deque"),
