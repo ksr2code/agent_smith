@@ -130,8 +130,7 @@ def test_limits_section_is_verbatim() -> None:
     manual = _manual([_add()])
     assert "- Allowed imports: math, math.*, json" in manual
     assert "- Allowed directories: /testbed, /tmp/agent" in manual
-    assert "30" in manual
-    assert "512" in manual
+    assert "- Time per step: 30 seconds. Memory: 512 MB." in manual
     assert "No direct network access — use the tools" in manual
 
 
@@ -164,7 +163,7 @@ def test_no_tools_still_renders_a_manual() -> None:
     assert "## Tools" in manual
     assert "## Limits" in manual
     assert "## Submitting answers" in manual
-    assert "no tools" in manual
+    assert "- (no tools are available on this server)" in manual
 
 
 def test_different_servers_yield_different_manuals() -> None:

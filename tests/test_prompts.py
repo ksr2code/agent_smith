@@ -152,7 +152,11 @@ def test_swebench_head_items_appear_in_order() -> None:
         "NEXT step",
         "[Mm]anual",
     )
-    positions = [re.search(token, head).start() for token in tokens]
+    positions = []
+    for token in tokens:
+        match = re.search(token, head)
+        assert match, token
+        positions.append(match.start())
     assert all(a < b for a, b in itertools.pairwise(positions))
 
 
@@ -205,6 +209,7 @@ def test_blank_lines_around_the_manual_are_dropped() -> None:
     # Catches: padded joins creating triple blank lines in the prompt.
     result = build_system_prompt("\n\n# M\n\n", "mbpp")
     assert result.endswith("# M")
+    assert result.endswith(MBPP_HEAD + "\n\n# M")
     assert result.count("# M") == 1
     assert "\n\n\n" not in result
     assert build_system_prompt("", "mbpp") == MBPP_HEAD
