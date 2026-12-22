@@ -239,6 +239,7 @@ def _prompts_section(prompts: Sequence[Prompt]) -> str:
         line = f"- `{prompt.name}({_prompt_args(prompt)})`"
         if prompt.description:
             line += f" — {prompt.description}"
+        line += _optional_prompt_note(prompt)
         lines.append(line)
     return "\n".join(lines)
 
@@ -246,7 +247,13 @@ def _prompts_section(prompts: Sequence[Prompt]) -> str:
 def _prompt_args(prompt: Prompt) -> str:
     if not prompt.arguments:
         return ""
-    return ", ".join(
-        arg.name if arg.required else f"{arg.name}=None"
-        for arg in prompt.arguments
-    )
+    return ", ".join(arg.name for arg in prompt.arguments if arg.required)
+
+
+def _optional_prompt_note(prompt: Prompt) -> str:
+    optional = [
+        arg.name for arg in (prompt.arguments or ()) if not arg.required
+    ]
+    if not optional:
+        return ""
+    return f" (optional — omit when unused: {', '.join(optional)})"

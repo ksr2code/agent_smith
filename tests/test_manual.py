@@ -11,7 +11,7 @@ from typing import Any, TextIO
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from mcp.types import Prompt, Resource
+from mcp.types import Prompt, PromptArgument, Resource
 
 from mcp_client.manual import generate_manual
 from models import SandboxConfig
@@ -402,6 +402,25 @@ def test_empty_description_omits_the_separator() -> None:
     lines = _manual([tool]).splitlines()
     assert "- `add(a, b)`" in lines
     assert not any(line.endswith(" —") for line in lines)
+
+
+def test_optional_prompt_arguments_are_omittable() -> None:
+    # Catches: optional prompt arguments advertised as name=None.
+    prompt = Prompt(
+        name="report",
+        description="Write a status report.",
+        arguments=[
+            PromptArgument(name="topic", required=True),
+            PromptArgument(name="since"),
+            PromptArgument(name="until"),
+        ],
+    )
+    manual = _manual(prompts=[prompt])
+    assert (
+        "- `report(topic)` — Write a status report."
+        " (optional — omit when unused: since, until)" in manual
+    )
+    assert "=None" not in manual
 
 
 async def _odd_over_stdio(
