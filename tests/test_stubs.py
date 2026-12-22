@@ -70,6 +70,21 @@ def test_stub_maps_positionals_onto_declared_params() -> None:
     assert calls == [("run-tests", {"code": "x", "test_list": ["assert"]})]
 
 
+def test_stub_merges_keywords_over_positionals() -> None:
+    # Catches: strict-zip rejections and keywords losing to positionals.
+    call, calls = _recorder()
+    stubs = build_stubs(
+        [_tool("run-tests", order=("code", "test_list"))], call
+    )
+    stubs["run_tests"]("x", test_list=["assert"])
+    assert calls == [("run-tests", {"code": "x", "test_list": ["assert"]})]
+
+    narrow_call, narrow_calls = _recorder()
+    narrow = build_stubs([_tool("run-tests", order=("code",))], narrow_call)
+    narrow["run_tests"]("x", code="y")
+    assert narrow_calls == [("run-tests", {"code": "y"})]
+
+
 def test_stub_sets_name_and_doc() -> None:
     # Catches: stubs losing their python name or the tool description.
     call, _ = _recorder()
