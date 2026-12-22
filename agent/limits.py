@@ -87,6 +87,14 @@ class Budget:
         self._input_tokens += response.input_tokens
         self._output_tokens += response.output_tokens
 
+    def overrun(self) -> str | None:
+        """The hard token limit crossed by the consumption, or None."""
+        if self._input_tokens > self._max_input_tokens:
+            return "input tokens"
+        if self._output_tokens > self._max_output_tokens:
+            return "output tokens"
+        return None
+
     def output_cap(self) -> int:
         """Output tokens the next step may request from the model."""
         allowance = (

@@ -201,6 +201,14 @@ class AgentLoop:
                     deadline=task_deadline,
                 )
                 budget.consume(response)
+                overrun = budget.overrun()
+                if overrun is not None:
+                    code = extract_code(response.text).code or ""
+                    steps.append(
+                        self._step(len(steps) + 1, response, code, "")
+                    )
+                    loop_error = "Budget exceeded: hard " + overrun + " limit"
+                    break
                 extracted = extract_code(response.text)
                 sandbox_input = ""
                 sandbox_output = ""
@@ -252,11 +260,14 @@ class AgentLoop:
                         if result.status == "final":
                             answer = result.final_answer or ""
                         if answer.strip() and self._passes_final(answer):
-                            success = True
-                            solution = answer
                             sandbox_output = (
                                 result.stdout or "[final_answer] " + answer
                             )
+                            if self._clock() >= task_deadline:
+                                loop_error = "Task deadline exceeded"
+                            else:
+                                success = True
+                                solution = answer
                             ended = True
                         elif result.status == "timeout" and (
                             self._clock() >= task_deadline

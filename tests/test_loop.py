@@ -229,6 +229,92 @@ def test_output_budget_stops_at_ninety_percent() -> None:
     assert out.error.startswith("Budget exhausted:")
 
 
+def test_hard_input_overrun_ends_the_task_with_real_totals() -> None:
+    # Catches: a final call crossing the hard input limit claiming success.
+    llm = _LLM(
+        [
+            _response(_reply_text("print(1)"), input_tokens=3000),
+            _response(_reply_text("final_answer(code)"), input_tokens=3100),
+        ]
+    )
+    sbx = _Sandbox(
+        [
+            _Result("ok", stdout="1"),
+            _Result("final", final_answer="done"),
+        ]
+    )
+    out = _run(llm, sbx)
+    assert out.success is False
+    assert out.error == "Budget exceeded: hard input tokens limit"
+    assert len(out.steps) == 2
+    assert len(sbx.calls) == 1
+    assert out.total_input_tokens == 6100
+    assert out.steps[1].sandbox_input == "final_answer(code)"
+    assert out.steps[1].sandbox_output == ""
+
+
+def test_hard_output_overrun_ends_the_task_with_real_totals() -> None:
+    # Catches: a final call crossing the hard output limit claiming success.
+    llm = _LLM(
+        [
+            _response(_reply_text("print(1)"), output_tokens=800),
+            _response(_reply_text("final_answer(code)"), output_tokens=750),
+        ]
+    )
+    sbx = _Sandbox(
+        [
+            _Result("ok", stdout="1"),
+            _Result("final", final_answer="done"),
+        ]
+    )
+    out = _run(llm, sbx)
+    assert out.success is False
+    assert out.error == "Budget exceeded: hard output tokens limit"
+    assert len(out.steps) == 2
+    assert out.total_output_tokens == 1550
+    assert out.steps[1].sandbox_output == ""
+
+
+def test_final_inside_hard_limits_stays_eligible_past_the_guard() -> None:
+    # Catches: a legal late final refused because of the 90% guard.
+    clock = _Clock(500.0)
+    llm = _LLM(
+        [
+            _response(_reply_text("print(1)"), input_tokens=3000),
+            _response(_reply_text("final_answer(code)"), input_tokens=2500),
+        ]
+    )
+    sbx = _Sandbox(
+        [
+            _Result("ok", stdout="1"),
+            _Result("final", final_answer="done"),
+        ]
+    )
+    out = _run(llm, sbx, clock=clock)
+    assert out.success is True
+    assert out.solution == "done"
+    assert out.error is None
+    assert out.total_input_tokens == 5500
+
+
+def test_final_check_passing_after_the_deadline_is_refused() -> None:
+    # Catches: a final check accepting an answer past the task deadline.
+    clock = _Clock(500.0)
+
+    def late_validator(_answer: str) -> bool:
+        clock.now = 700.0
+        return True
+
+    llm = _LLM([_reply("final_answer(code)")])
+    sbx = _Sandbox([_Result("final", final_answer="late answer")])
+    out = _run(llm, sbx, final_validator=late_validator, clock=clock)
+    assert out.error == "Task deadline exceeded"
+    assert out.success is False
+    assert out.solution == ""
+    assert len(out.steps) == 1
+    assert out.total_requests == 1
+
+
 def test_iteration_limit_stops_before_the_extra_call() -> None:
     # Catches: an extra model call after the iteration limit.
     llm = _LLM([_reply("print(1)"), _reply("print(2)")])

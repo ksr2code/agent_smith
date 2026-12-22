@@ -71,6 +71,26 @@ def test_output_tokens_stop_at_ninety_percent() -> None:
     assert budget.verdict() == "Budget exhausted: output token budget reached"
 
 
+def test_overrun_names_input_tokens_over_the_hard_cap() -> None:
+    # Catches: a hard input overrun the verdict guard never sees.
+    clock = _Clock(0.0)
+    budget = Budget(10, 6000, 1500, 120.0, clock=clock)
+    budget.consume(_response(6000, 10))
+    assert budget.overrun() is None
+    budget.consume(_response(1, 0))
+    assert budget.overrun() == "input tokens"
+
+
+def test_overrun_names_output_tokens_over_the_hard_cap() -> None:
+    # Catches: a hard output overrun the verdict guard never sees.
+    clock = _Clock(0.0)
+    budget = Budget(10, 6000, 1500, 120.0, clock=clock)
+    budget.consume(_response(0, 1500))
+    assert budget.overrun() is None
+    budget.consume(_response(0, 1))
+    assert budget.overrun() == "output tokens"
+
+
 def test_time_limit_subtracts_the_reserve() -> None:
     # Catches: a deadline that ignores the final-answer time reserve.
     clock = _Clock(100.0)
