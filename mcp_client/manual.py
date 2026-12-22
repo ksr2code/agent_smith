@@ -1,5 +1,6 @@
 """Dynamic sandbox manual rendered for the model on every step (T14)."""
 
+import json
 from collections.abc import Sequence
 from typing import Any, Protocol
 
@@ -9,10 +10,20 @@ from models import SandboxConfig
 
 _HEADER = "# Sandbox manual"
 _NO_TOOLS = "- (no tools are available on this server)"
+_OMITTABLE_MARK = " (optional — omit it; do not pass None)"
 _SUBMIT = (
     "- Call final_answer exactly once. MBPP: final_answer(code). "
     "SWE-bench: final_answer(get_patch())."
 )
+_SCALARS = {
+    "integer": "int",
+    "number": "float",
+    "string": "str",
+    "boolean": "bool",
+    "object": "dict",
+    "null": "None",
+}
+_TYPED_KEYS = ("type", "anyOf", "oneOf", "enum", "const")
 
 
 class ToolSpec(Protocol):
@@ -66,21 +77,26 @@ def _tool_line(tool: ToolSpec) -> str:
 
 def _parameter_list(tool: ToolSpec) -> str:
     properties = _properties(tool)
-    required = tool.input_schema.get("required")
-    if not isinstance(required, (list, tuple)):
-        required = ()
-    ordered = list(
-        dict.fromkeys(n for n in tool.parameter_order if n in properties)
-    )
-    ordered += [n for n in properties if n not in ordered]
-    return ", ".join(n if n in required else f"{n}=None" for n in ordered)
+    required = _required_names(tool)
+    parts = []
+    for name in _ordered_names(tool):
+        part = _signature_part(name, properties.get(name), name in required)
+        if part:
+            parts.append(part)
+    return ", ".join(parts)
 
 
 def _parameter_lines(tool: ToolSpec) -> list[str]:
+    properties = _properties(tool)
+    required = _required_names(tool)
     lines = []
-    for name, prop in _properties(tool).items():
+    for name, prop in properties.items():
+        line = f"  - {name}: {_type_text(prop)}"
         if isinstance(prop, dict) and prop.get("description"):
-            lines.append(f"  - {name}: {prop['description']}")
+            line += f" — {prop['description']}"
+        if not _signature_part(name, prop, name in required):
+            line += _OMITTABLE_MARK
+        lines.append(line)
     return lines
 
 
@@ -89,6 +105,106 @@ def _properties(tool: ToolSpec) -> dict[str, Any]:
     if not isinstance(properties, dict):
         return {}
     return properties
+
+
+def _required_names(tool: ToolSpec) -> tuple[Any, ...]:
+    required = tool.input_schema.get("required")
+    if not isinstance(required, (list, tuple)):
+        return ()
+    return tuple(required)
+
+
+def _ordered_names(tool: ToolSpec) -> list[str]:
+    properties = _properties(tool)
+    ordered = list(
+        dict.fromkeys(n for n in tool.parameter_order if n in properties)
+    )
+    ordered += [n for n in properties if n not in ordered]
+    return ordered
+
+
+def _signature_part(name: str, prop: Any, required: bool) -> str:
+    if required:
+        return name
+    if not isinstance(prop, dict):
+        return ""
+    if prop.get("default") is not None:
+        return f"{name}={_default_text(prop['default'])}"
+    if _is_nullable(prop):
+        return f"{name}=None"
+    return ""
+
+
+def _default_text(value: Any) -> str:
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, (list, dict)):
+        return json.dumps(value, separators=(",", ":"))
+    return repr(value)
+
+
+def _is_nullable(prop: dict[str, Any]) -> bool:
+    types = prop.get("type")
+    if types == "null":
+        return True
+    if isinstance(types, list) and "null" in types:
+        return True
+    for key in ("anyOf", "oneOf"):
+        branches = prop.get(key)
+        if not isinstance(branches, list):
+            continue
+        if any(
+            isinstance(branch, dict) and branch.get("type") == "null"
+            for branch in branches
+        ):
+            return True
+    return False
+
+
+def _type_text(prop: Any) -> str:
+    """Render a JSON-schema property as a compact Python-like type."""
+    if isinstance(prop, dict):
+        literal = _literal_text(prop)
+        if literal:
+            return literal
+        for key in ("anyOf", "oneOf"):
+            branches = prop.get(key)
+            if isinstance(branches, list) and branches:
+                return " | ".join(_type_text(branch) for branch in branches)
+    types = prop.get("type") if isinstance(prop, dict) else None
+    if isinstance(types, list) and types:
+        return " | ".join(_single_type_text(t, prop) for t in types)
+    if isinstance(types, str):
+        return _single_type_text(types, prop)
+    return "any"
+
+
+def _single_type_text(name: str, prop: dict[str, Any]) -> str:
+    if name == "array":
+        return _array_text(prop)
+    return _SCALARS.get(name, "any")
+
+
+def _array_text(prop: dict[str, Any]) -> str:
+    items = prop.get("items")
+    if isinstance(items, dict) and any(k in items for k in _TYPED_KEYS):
+        return f"list[{_type_text(items)}]"
+    return "list"
+
+
+def _literal_text(prop: dict[str, Any]) -> str:
+    if "const" in prop:
+        return _literal_value(prop["const"])
+    enum = prop.get("enum")
+    if isinstance(enum, list) and enum:
+        return " | ".join(_literal_value(v) for v in enum)
+    return ""
+
+
+def _literal_value(value: Any) -> str:
+    if isinstance(value, str):
+        return json.dumps(value)
+    return repr(value)
 
 
 def _limits_section(cfg: SandboxConfig) -> str:
