@@ -743,7 +743,7 @@ def test_raised_sandbox_note_is_truncated_to_the_cap() -> None:
 def test_sandbox_failure_keeps_its_partial_stdout() -> None:
     # Catches: a raising sandbox losing the output it already produced.
     failure = RuntimeError("broken")
-    setattr(failure, "stdout", "before")
+    failure.stdout = "before"
     llm = _LLM([_reply("print(1)")])
     sbx = _Sandbox([failure])
     out = _run(llm, sbx)

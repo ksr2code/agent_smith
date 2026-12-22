@@ -203,9 +203,8 @@ class AgentLoop:
                         max_tokens=budget.output_cap(),
                         deadline=task_deadline,
                     )
-                except Exception as exc:
-                    # The label names the operation that failed; the
-                    # loop's contract is to never raise out of run().
+                except Exception as exc:  # noqa: BLE001 — never raises
+                    # out of run(); the label names the failed operation.
                     loop_error = "LLM generation failed: " + str(exc)
                     break
                 budget.consume(response)
@@ -300,9 +299,8 @@ class AgentLoop:
                         SystemExit,
                     ):
                         if result.status == "final":
-                            sandbox_output = (
-                                "[final_answer] "
-                                + (result.final_answer or "")
+                            sandbox_output = "[final_answer] " + (
+                                result.final_answer or ""
                             )
                         else:
                             sandbox_output = _assemble(
