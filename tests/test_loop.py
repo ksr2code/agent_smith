@@ -426,8 +426,8 @@ def test_raising_validator_still_records_the_paid_step() -> None:
     assert out.steps[0].sandbox_output == "[final_answer] the answer"
 
 
-def test_blank_final_answer_is_rejected_without_a_validator() -> None:
-    # Catches: a whitespace-only answer counted as a submission.
+def test_blank_final_answer_gets_the_blank_answer_note() -> None:
+    # Catches: an empty submission blamed on the final check.
     llm = _LLM([_reply("final_answer(code)")])
     sbx = _Sandbox([_Result("final", final_answer="  ")])
     out = _run(llm, sbx)
@@ -435,7 +435,7 @@ def test_blank_final_answer_is_rejected_without_a_validator() -> None:
     assert len(llm.calls) == 2
     assert llm.calls[1]["messages"][-1] == {
         "role": "user",
-        "content": "Observation:\n" + feedback.FINAL_CHECK_FAILED,
+        "content": "Observation:\n" + feedback.BLANK_ANSWER_NOTE,
     }
 
 
@@ -655,6 +655,15 @@ def test_llm_failure_becomes_a_loop_error() -> None:
     out = _run(llm, sbx)
     assert isinstance(out, SolutionOutput)
     assert out.error == "LLM generation failed: boom"
+    assert out.success is False
+
+
+def test_any_generate_failure_gets_the_generation_label() -> None:
+    # Catches: a model client crash mislabeled as a loop failure.
+    llm = _LLM([RuntimeError("down")])
+    sbx = _Sandbox([])
+    out = _run(llm, sbx)
+    assert out.error == "LLM generation failed: down"
     assert out.success is False
 
 

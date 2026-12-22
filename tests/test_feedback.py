@@ -32,6 +32,10 @@ EXPECTED = {
         " pass the task's public tests. Fix the code and submit it"
         " again with final_answer(code)."
     ),
+    "BLANK_ANSWER_NOTE": (
+        "Your final answer was empty. Submit the solution itself with"
+        " final_answer(code), or final_answer(get_patch()) for SWE-bench."
+    ),
     "SYNTAX_ERROR_NOTE": (
         "Your code raised a syntax error:\n{error}\nFix it and send the"
         " complete corrected block."
@@ -52,6 +56,7 @@ EXPECTED = {
         "TRUNCATED_NOTE",
         "STRATEGY_NUDGE",
         "FINAL_CHECK_FAILED",
+        "BLANK_ANSWER_NOTE",
         "SYNTAX_ERROR_NOTE",
         "ERROR_MARK",
         "UNKNOWN_ERROR",

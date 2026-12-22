@@ -7,6 +7,7 @@ from typing import Any, Protocol
 
 from agent.extract import extract_code
 from agent.feedback import (
+    BLANK_ANSWER_NOTE,
     EMPTY_OUTPUT,
     ERROR_MARK,
     FINAL_CHECK_FAILED,
@@ -21,7 +22,7 @@ from agent.feedback import (
 )
 from agent.limits import Budget
 from agent.prompts import build_system_prompt
-from llm.client import LLMError, LLMResponse
+from llm.client import LLMResponse
 from models import SolutionOutput, StepMetrics
 from solution_io import totals_from_steps
 
@@ -63,10 +64,15 @@ class SandboxExecutor(Protocol):
     ) -> ExecutionResultLike: ...
 
 
-def _status_body(result: ExecutionResultLike) -> tuple[str, list[str]]:
+def _status_body(
+    result: ExecutionResultLike, answer: str
+) -> tuple[str, list[str]]:
     """Body text and immediate notes for a sandbox result's status."""
     if result.status == "final":
-        return result.stdout or "", [FINAL_CHECK_FAILED]
+        note = FINAL_CHECK_FAILED
+        if not answer.strip():
+            note = BLANK_ANSWER_NOTE
+        return result.stdout or "", [note]
     if result.status == "timeout":
         return result.stdout or "", [TIMEOUT_NOTE]
     if result.status == "ok":
@@ -189,13 +195,19 @@ class AgentLoop:
                 if reason is not None:
                     loop_error = reason
                     break
-                response = self._llm.generate(
-                    messages,
-                    self._model,
-                    stop=[STOP_SEQUENCE],
-                    max_tokens=budget.output_cap(),
-                    deadline=task_deadline,
-                )
+                try:
+                    response = self._llm.generate(
+                        messages,
+                        self._model,
+                        stop=[STOP_SEQUENCE],
+                        max_tokens=budget.output_cap(),
+                        deadline=task_deadline,
+                    )
+                except Exception as exc:
+                    # The label names the operation that failed; the
+                    # loop's contract is to never raise out of run().
+                    loop_error = "LLM generation failed: " + str(exc)
+                    break
                 budget.consume(response)
                 overrun = budget.overrun()
                 if overrun is not None:
@@ -281,7 +293,7 @@ class AgentLoop:
                             )
                             ended = True
                         else:
-                            body, notes = _status_body(result)
+                            body, notes = _status_body(result, answer)
                     except (
                         Exception,
                         KeyboardInterrupt,
@@ -333,8 +345,6 @@ class AgentLoop:
                 )
                 if ended:
                     break
-        except LLMError as exc:
-            loop_error = "LLM generation failed: " + str(exc)
         except (
             Exception,  # noqa: BLE001 — never raising is the contract
             KeyboardInterrupt,
