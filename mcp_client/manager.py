@@ -115,7 +115,12 @@ class MCPClientManager:
         values = dict(arguments)
         effective = self._timeout if timeout is None else timeout
         result = self._bridge(
-            lambda: session.call_tool(name, values), effective
+            lambda: session.call_tool(
+                name,
+                values,
+                read_timeout_seconds=timedelta(seconds=effective + 2),
+            ),
+            effective,
         )
         if result.isError:
             raise MCPClientError(f"tool {name} failed: {_first_text(result)}")
@@ -252,7 +257,7 @@ class MCPClientManager:
                 self._error = first
                 ready.set()
                 return
-            retry = f"{target}/mcp"
+            retry = f"{target.removesuffix('/')}/mcp"
             try:
                 stack, session = await self._open_once(kind, retry)
             except BaseException as exc:

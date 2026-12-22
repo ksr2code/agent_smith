@@ -58,7 +58,7 @@ mcp = FastMCP("sleepy")
 async def sleep(seconds: float) -> str:
     """Sleep for the given number of seconds."""
     await asyncio.sleep(seconds)
-    return "awake"
+    return f"slept {seconds:g}"
 
 
 if __name__ == "__main__":
@@ -279,6 +279,22 @@ def test_http_url_already_ending_in_mcp_is_not_doubled() -> None:
     assert elapsed < STARTUP_TIMEOUT + 5.0
 
 
+def test_http_trailing_slash_is_not_doubled() -> None:
+    # Catches: a trailing slash doubling into //mcp on the retry.
+    manager = MCPClientManager()
+    try:
+        start = time.monotonic()
+        with pytest.raises(MCPClientError) as excinfo:
+            manager.connect_http("http://127.0.0.1:1/")
+        elapsed = time.monotonic() - start
+    finally:
+        manager.close()
+    message = str(excinfo.value)
+    assert "http://127.0.0.1:1/mcp" in message
+    assert "//mcp" not in message
+    assert elapsed < STARTUP_TIMEOUT + 5.0
+
+
 def test_slow_tool_times_out_with_a_clear_error(tmp_path: Path) -> None:
     # Catches: a bridge without the inner timeout hanging on slow tools.
     server = _write_server(tmp_path, SLEEP_SERVER)
@@ -288,6 +304,31 @@ def test_slow_tool_times_out_with_a_clear_error(tmp_path: Path) -> None:
         start = time.monotonic()
         with pytest.raises(MCPClientError, match="timed out"):
             manager.call_tool("sleep", {"seconds": 5})
+        assert time.monotonic() - start < 4.0
+
+
+def test_call_tool_timeout_override_can_exceed_the_manager_timeout(
+    tmp_path: Path,
+) -> None:
+    # Catches: an override above manager+2 dying on the SDK's own timeout.
+    server = _write_server(tmp_path, SLEEP_SERVER)
+    with _connected(
+        "connect_stdio", f"{sys.executable} {server}", timeout=0.5
+    ) as manager:
+        result = manager.call_tool("sleep", {"seconds": 3}, timeout=5)
+        assert result.isError is False
+        assert result.content[0].text == "slept 3"
+
+
+def test_call_tool_timeout_override_fires_early(tmp_path: Path) -> None:
+    # Catches: an override shorter than the session default not firing early.
+    server = _write_server(tmp_path, SLEEP_SERVER)
+    with _connected(
+        "connect_stdio", f"{sys.executable} {server}", timeout=10
+    ) as manager:
+        start = time.monotonic()
+        with pytest.raises(MCPClientError, match="timed out after 0.5 s"):
+            manager.call_tool("sleep", {"seconds": 5}, timeout=0.5)
         assert time.monotonic() - start < 4.0
 
 
@@ -426,6 +467,11 @@ def test_connect_timeout_leaves_no_child_behind(
         with pytest.raises(MCPClientError, match="timed out"):
             manager.connect_stdio(f"{sys.executable} {server} {pid_file}")
         assert time.monotonic() - start < 6.0
+        deadline = time.monotonic() + 5.0
+        while not pid_file.exists():
+            if time.monotonic() > deadline:
+                pytest.fail("server never wrote its pid file")
+            time.sleep(0.05)
         pid = int(pid_file.read_text(encoding="utf-8"))
         assert not _alive(pid), "child must be gone before the timeout"
     finally:
