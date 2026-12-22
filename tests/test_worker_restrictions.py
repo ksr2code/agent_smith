@@ -1,4 +1,4 @@
-"""Check worker builtins, file access, final answers and resource limits."""
+"""The tests check how the Worker restricts and runs user code."""
 
 import builtins
 import resource
