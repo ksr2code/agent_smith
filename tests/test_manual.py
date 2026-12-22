@@ -11,7 +11,7 @@ from typing import Any, TextIO
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from mcp.types import Prompt, Resource
+from mcp.types import Prompt, PromptArgument, Resource
 
 from mcp_client.manual import generate_manual
 from models import SandboxConfig
@@ -106,18 +106,74 @@ def test_renamed_tool_without_description_shows_the_raw_name_only() -> None:
     assert "- `run_tests(command)` (MCP `run-tests`)" in lines
 
 
-def test_optional_parameter_gets_default_none() -> None:
-    # Catches: optional parameters rendered without the None default.
+def test_nullable_optional_parameter_still_shows_none() -> None:
+    # Catches: nullable optional parameters losing their explicit None.
     tool = _run_tests(
         {
             "code": {"type": "string"},
             "test_list": {"type": "array"},
-            "test_imports": {"type": "array"},
+            "test_imports": {
+                "anyOf": [
+                    {"items": {"type": "string"}, "type": "array"},
+                    {"type": "null"},
+                ],
+                "default": None,
+            },
         },
         ["code", "test_list"],
         ("code", "test_list", "test_imports"),
     )
-    assert "`run_tests(code, test_list, test_imports=None)`" in _manual([tool])
+    manual = _manual([tool])
+    assert "`run_tests(code, test_list, test_imports=None)`" in manual
+    assert "  - test_imports: list[str] | None" in manual.splitlines()
+
+
+def test_optional_default_renders_as_a_python_literal() -> None:
+    # Catches: schema defaults dropped or rendered as JSON junk.
+    tool = _run_tests(
+        {
+            "filepath": {"type": "string"},
+            "start_line": {"type": "integer", "default": 1},
+            "file_pattern": {"type": "string", "default": "*"},
+            "names": {
+                "type": "array",
+                "items": {"type": "string"},
+                "default": ["a", "b"],
+            },
+            "flag": {"type": "boolean", "default": False},
+        },
+        ["filepath"],
+        ("filepath", "start_line", "file_pattern", "names", "flag"),
+    )
+    expected = (
+        '`run_tests(filepath, start_line=1, file_pattern="*",'
+        ' names=["a","b"], flag=False)`'
+    )
+    assert expected in _manual([tool])
+
+
+def test_optional_without_default_is_omittable_not_none() -> None:
+    # Catches: omittable parameters advertised as name=None.
+    tool = _run_tests(
+        {"code": {"type": "string"}, "flag": {"type": "boolean"}},
+        ["code"],
+        ("code", "flag"),
+    )
+    manual = _manual([tool])
+    assert "`run_tests(code)`" in manual
+    assert "flag=None" not in manual
+    assert (
+        "  - flag: bool (optional — omit it; do not pass None)"
+        in manual.splitlines()
+    )
+
+
+def test_required_parameter_renders_bare() -> None:
+    # Catches: required parameters gaining a spurious default.
+    tool = _run_tests({"code": {"type": "string"}}, ["code"], ("code",))
+    manual = _manual([tool])
+    assert "`run_tests(code)`" in manual
+    assert "  - code: str" in manual.splitlines()
 
 
 def test_parameter_descriptions_are_listed_under_the_tool() -> None:
@@ -134,8 +190,63 @@ def test_parameter_descriptions_are_listed_under_the_tool() -> None:
     tool_at = next(
         i for i, line in enumerate(lines) if line.startswith("- `run_tests(")
     )
-    assert lines[tool_at + 1] == "  - code: The candidate code."
-    assert not any(line.startswith("  - test_list:") for line in lines)
+    assert lines[tool_at + 1] == "  - code: str — The candidate code."
+    assert lines[tool_at + 2] == "  - test_list: list"
+
+
+def test_property_type_changes_change_the_manual() -> None:
+    # Catches: parameter types vanishing from the rendered manual.
+    int_tool = _run_tests({"v": {"type": "integer"}}, ["v"], ("v",))
+    str_tool = _run_tests({"v": {"type": "string"}}, ["v"], ("v",))
+    assert _manual([int_tool]) != _manual([str_tool])
+
+
+def test_bare_property_still_gets_a_type_line() -> None:
+    # Catches: parameters without descriptions vanishing entirely.
+    tool = _run_tests({"v": {"type": "integer"}}, ["v"], ("v",))
+    assert "  - v: int" in _manual([tool]).splitlines()
+
+
+def test_array_items_and_nullable_alternatives_render() -> None:
+    # Catches: list item types and null branches collapsing to any.
+    tool = _run_tests(
+        {
+            "names": {"type": "array", "items": {"type": "string"}},
+            "value": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+        },
+        ["names"],
+        ("names", "value"),
+    )
+    lines = _manual([tool]).splitlines()
+    assert "  - names: list[str]" in lines
+    assert "  - value: int | None" in lines
+
+
+def test_type_lists_join_with_a_pipe() -> None:
+    # Catches: multi-type schemas rendering only the first type.
+    tool = _run_tests({"v": {"type": ["string", "null"]}}, ["v"], ("v",))
+    assert "  - v: str | None" in _manual([tool]).splitlines()
+
+
+def test_enum_and_const_render_the_allowed_literals() -> None:
+    # Catches: enum literals replaced by the bare container type.
+    tool = _run_tests(
+        {
+            "mode": {"type": "string", "enum": ["a", "b"]},
+            "kind": {"const": "fixed"},
+        },
+        ["mode", "kind"],
+        ("mode", "kind"),
+    )
+    lines = _manual([tool]).splitlines()
+    assert '  - mode: "a" | "b"' in lines
+    assert '  - kind: "fixed"' in lines
+
+
+def test_unrecognised_schema_renders_any() -> None:
+    # Catches: unknown schema shapes crashing or rendering junk.
+    tool = _run_tests({"v": {}}, ["v"], ("v",))
+    assert "  - v: any" in _manual([tool]).splitlines()
 
 
 def test_limits_section_is_verbatim() -> None:
@@ -273,7 +384,7 @@ def test_unknown_required_name_is_ignored() -> None:
         parameter_order=("a", "b"),
     )
     manual = _manual([tool])
-    assert "- `add(a=None, b=None)` — Add two integers." in manual
+    assert "- `add()` — Add two integers." in manual
     assert "ghost" not in manual
 
 
@@ -291,6 +402,25 @@ def test_empty_description_omits_the_separator() -> None:
     lines = _manual([tool]).splitlines()
     assert "- `add(a, b)`" in lines
     assert not any(line.endswith(" —") for line in lines)
+
+
+def test_optional_prompt_arguments_are_omittable() -> None:
+    # Catches: optional prompt arguments advertised as name=None.
+    prompt = Prompt(
+        name="report",
+        description="Write a status report.",
+        arguments=[
+            PromptArgument(name="topic", required=True),
+            PromptArgument(name="since"),
+            PromptArgument(name="until"),
+        ],
+    )
+    manual = _manual(prompts=[prompt])
+    assert (
+        "- `report(topic)` — Write a status report."
+        " (optional — omit when unused: since, until)" in manual
+    )
+    assert "=None" not in manual
 
 
 async def _odd_over_stdio(

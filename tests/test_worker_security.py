@@ -1094,15 +1094,51 @@ def test_module_proxy_blocks_restricted_modules(
     _check_module_operation_denied(sandbox, module, operation)
 
 
-def test_module_proxy_blocks_nested_sys(sandbox: SandboxProcess) -> None:
-    # Catches: checking only the first module in a chain.
-    # ✅ re | ❌ nested sys
-    _check_module_operation_denied(sandbox, "re", "re.enum.sys")
+def test_worker_hides_import_metadata(sandbox: SandboxProcess) -> None:
+    # Inspect the builtins mapping without calling any loader.
+    result = sandbox.execute(
+        'names = globals()["__builtins__"]\n'
+        'print(sorted({"__loader__", "__spec__"} & names.keys()))',
+        task_deadline=time.monotonic() + 30,
+    )
+    assert result.status == "ok" and result.stdout == "[]\n"
+
+
+def test_module_proxy_blocks_nested_sys(config: SandboxConfig) -> None:
+    # Explicitly permit the intermediate module to reach the nested check.
+    rules = [*config.authorized_imports, "enum"]
+    with _running_sandbox(
+        config.model_copy(update={"authorized_imports": rules})
+    ) as worker:
+        result = worker.execute(
+            "import re; print(re.enum.__name__)",
+            task_deadline=time.monotonic() + 30,
+        )
+        assert result.stdout == "enum\n"
+        _check_module_operation_denied(worker, "re", "re.enum.sys")
+
+
+def test_attribute_requires_wildcard(
+    config: SandboxConfig, tmp_path: Path
+) -> None:
+    # The same cached child must be denied through attribute lookup.
+    limited = _without_import_rules(config, tmp_path, "collections.*")
+    with _running_sandbox(limited) as worker:
+        _import_allowed_module(worker, "collections")
+        _check_import_denied(worker, "collections.abc")
 
 
 @pytest.mark.parametrize(
     ("module", "operation"),
     [
+        # Block wrapper metadata copying before any attribute is copied.
+        ("functools", "functools.update_wrapper(lambda: 1, lambda: 2)"),
+        ("functools", "functools.wraps(lambda: 1)"),
+        # A string type argument becomes a forward reference.
+        ("typing", "typing.get_args(typing.List['int'])"),
+        ("functools", "functools.singledispatch"),
+        ("functools", "functools.singledispatchmethod"),
+        ("collections", "collections.UserString"),
         # ✅ operator | ❌ attrgetter
         pytest.param(
             "operator", "operator.attrgetter", id="operator.attrgetter"
@@ -1447,6 +1483,8 @@ blocked_attributes = {{
     "BuiltinFunctionType", "MethodType", "ModuleType",
     "attrgetter", "methodcaller", "Formatter", "vformat", "get_field",
     "ForwardRef", "get_type_hints",
+    "singledispatch", "singledispatchmethod", "UserString",
+    "update_wrapper", "wraps", "get_args",
 }}
 blocked_modules = {{
     "sys", "os", "subprocess", "socket", "builtins", "importlib", "ctypes",

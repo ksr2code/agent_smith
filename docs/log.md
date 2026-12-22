@@ -105,3 +105,11 @@ reply/observation rounds at 1200/700/2100 characters): 4272
 est-tokens against the 6000-token input budget. These are
 characters-divided-by-four estimates only; real usage is recorded by
 the bench harness.
+
+After the T14 review fixes the manual renders parameter types, so
+the prompt grew: full MBPP system prompt 443 est-tokens; three-step
+cumulative input 4329 est-tokens (90 % guard 5400, hard cap 6000);
+a fourth request (prompt + task + three history rounds) costs 2843
+est-tokens against 1671 remaining — it does not fit, by design; the
+loop's budget guard owns that boundary. Characters-divided-by-four
+estimates only; real usage is recorded by the harness at T20.

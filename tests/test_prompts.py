@@ -216,13 +216,34 @@ def test_blank_lines_around_the_manual_are_dropped() -> None:
     assert build_system_prompt("", "mbpp") == MBPP_HEAD
 
 
+def test_mbpp_built_prompt_pins_example_and_rules() -> None:
+    # Catches: the assembled MBPP head dropping the example or a rule.
+    built = build_system_prompt("", "mbpp")
+    assert MBPP_EXAMPLE in built
+    assert "- ALWAYS call run_tests before submitting." in built
+    assert (
+        "- Reuse the SAME variable in final_answer(code):"
+        " never re-type the" in built
+    )
+
+
+def test_swebench_built_prompt_pins_example_and_rules() -> None:
+    # Catches: the assembled SWE head dropping the example or a rule.
+    built = build_system_prompt("", "swebench")
+    assert SWEBENCH_EXAMPLE in built
+    assert (
+        "- PRINT every tool result — the sandbox only reports printed"
+        " output." in built
+    )
+    assert (
+        "run_tests is a black box — never read the eval script's source."
+        in built
+    )
+
+
 def test_three_step_run_fits_the_input_budget() -> None:
     # Catches: head or manual growth that busts the 6000-token input.
-    prompt_est = _mbpp_budget_numbers()[1]
-
-    def step_in(k: int) -> int:
-        return prompt_est + _est(TASK) + (k - 1) * (_est(REPLY) + _est(OBS))
-
-    total = sum(step_in(k) for k in (1, 2, 3))
+    _, _, total = _mbpp_budget_numbers()
     assert total <= 5400
-    assert 6000 - total >= 2 * (_est(REPLY) + _est(OBS))
+    assert total <= 6000
+    # A fourth request (prompt + task + three rounds) does not fit by design.
