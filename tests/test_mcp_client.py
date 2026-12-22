@@ -1,17 +1,21 @@
 """Tests for the blocking MCP client manager over stdio and HTTP."""
 
 import contextlib
+import gc
 import importlib.util
 import os
+import socket
 import sys
 import threading
 import time
+import warnings
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from mcp_client import manager as manager_module
 from mcp_client.manager import (
     STARTUP_TIMEOUT,
     MCPClientError,
@@ -97,6 +101,17 @@ if __name__ == "__main__":
         file.write(str(os.getpid()))
     mcp.run()
 '''
+
+HANG_SERVER = """\
+import os
+import sys
+import time
+
+if __name__ == "__main__":
+    with open(sys.argv[1], "w", encoding="utf-8") as file:
+        file.write(str(os.getpid()))
+    time.sleep(3600)
+"""
 
 
 def _serve_http(fixture_name: str) -> tuple[str, Any]:
@@ -364,6 +379,26 @@ def test_second_connect_is_refused_and_keeps_the_session() -> None:
         assert [t.name for t in manager.list_tools()] == ["add"]
 
 
+def _alive(pid: int) -> bool:
+    """Return whether the process still exists."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _wait_pid_gone(pid: int, seconds: float = 5.0) -> None:
+    """Poll until the process is gone or fail the test."""
+    deadline = time.monotonic() + seconds
+    while True:
+        if not _alive(pid):
+            return
+        if time.monotonic() > deadline:
+            pytest.fail(f"child {pid} alive {seconds} s after close()")
+        time.sleep(0.05)
+
+
 def test_close_terminates_the_stdio_child(tmp_path: Path) -> None:
     # Catches: a close that abandons the loop and leaves the child alive.
     server = _write_server(tmp_path, PID_SERVER)
@@ -373,14 +408,72 @@ def test_close_terminates_the_stdio_child(tmp_path: Path) -> None:
         manager.connect_stdio(f"{sys.executable} {server} {pid_file}")
         pid = int(pid_file.read_text(encoding="utf-8"))
         manager.close()
-        deadline = time.monotonic() + 5.0
-        while True:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                break
-            if time.monotonic() > deadline:
-                pytest.fail(f"child {pid} alive 5 s after close()")
-            time.sleep(0.05)
+        _wait_pid_gone(pid)
     finally:
         manager.close()
+
+
+def test_connect_timeout_leaves_no_child_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: a startup timeout orphaning the spawned server process.
+    monkeypatch.setattr(manager_module, "STARTUP_TIMEOUT", 1.0)
+    server = _write_server(tmp_path, HANG_SERVER)
+    pid_file = tmp_path / "pid.txt"
+    manager = MCPClientManager()
+    try:
+        start = time.monotonic()
+        with pytest.raises(MCPClientError, match="timed out"):
+            manager.connect_stdio(f"{sys.executable} {server} {pid_file}")
+        assert time.monotonic() - start < 6.0
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        assert not _alive(pid), "child must be gone before the timeout"
+    finally:
+        manager.close()
+    _wait_pid_gone(pid)
+
+
+def test_http_connect_timeout_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: a retry inside a holder task already being torn down.
+    monkeypatch.setattr(manager_module, "STARTUP_TIMEOUT", 1.0)
+    attempts: list[str] = []
+    original = manager_module.MCPClientManager._open_once
+
+    async def counting(self: Any, kind: str, target: str) -> Any:
+        attempts.append(target)
+        return await original(self, kind, target)
+
+    monkeypatch.setattr(
+        manager_module.MCPClientManager, "_open_once", counting
+    )
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+    try:
+        manager = MCPClientManager()
+        try:
+            start = time.monotonic()
+            with pytest.raises(MCPClientError, match="timed out"):
+                manager.connect_http(url)
+            assert time.monotonic() - start < 6.0
+        finally:
+            manager.close()
+        assert attempts == [url]
+    finally:
+        listener.close()
+
+
+def test_connect_after_close_fails_fast() -> None:
+    # Catches: scheduling connect work on a manager that was closed.
+    manager = MCPClientManager()
+    manager.close()
+    start = time.monotonic()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(MCPClientError, match="closed"):
+            manager.connect_stdio(HELLO)
+        assert time.monotonic() - start < 1.0
+        gc.collect()

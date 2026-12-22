@@ -54,6 +54,8 @@ class MCPClientManager:
         self._session: ClientSession | None = None
         self._stack: contextlib.AsyncExitStack | None = None
         self._holder: concurrent.futures.Future[Any] | None = None
+        self._holder_done = threading.Event()
+        self._cancel_requested = False
         self._error: BaseException | None = None
         self._stop: asyncio.Event | None = None
         self._ready: asyncio.Event | None = None
@@ -131,8 +133,13 @@ class MCPClientManager:
 
     def _connect(self, kind: str, target: str) -> None:
         """Start the holder coroutine and wait for the session."""
+        if self._closed:
+            raise MCPClientError("closed")
         if self._session is not None:
             raise MCPClientError("already connected")
+        self._error = None
+        self._cancel_requested = False
+        self._holder_done.clear()
         holder = asyncio.run_coroutine_threadsafe(
             self._open_and_hold(kind, target), self._loop
         )
@@ -143,7 +150,9 @@ class MCPClientManager:
         try:
             ready.result(STARTUP_TIMEOUT + 5)
         except _TIMEOUTS:
-            holder.cancel()
+            self._loop.call_soon_threadsafe(self._cancel_holder)
+            with contextlib.suppress(BaseException):
+                self._holder_done.wait(STARTUP_TIMEOUT + 5)
             raise MCPClientError(
                 f"cannot connect to {target}: timed out"
                 f" after {STARTUP_TIMEOUT} s"
@@ -153,6 +162,13 @@ class MCPClientManager:
             raise MCPClientError(
                 f"cannot connect to {target}: {error}"
             ) from error
+
+    def _cancel_holder(self) -> None:
+        """Flag the cancellation before delivering it to the holder."""
+        self._cancel_requested = True
+        holder = self._holder
+        if holder is not None:
+            holder.cancel()
 
     def _opened_session(self) -> ClientSession:
         """Return the live session or raise."""
@@ -191,15 +207,16 @@ class MCPClientManager:
 
     def _shutdown(self) -> None:
         """Stop the holder, the loop and then the thread."""
-        if self._session is not None:
-            stop = self._stop
-            assert stop is not None
-            self._loop.call_soon_threadsafe(stop.set)
-            holder = self._holder
-            if holder is not None:
-                holder.result(STARTUP_TIMEOUT + 5)
+        if self._holder is not None:
+            if self._session is not None:
+                stop = self._stop
+                assert stop is not None
+                self._loop.call_soon_threadsafe(stop.set)
+            with contextlib.suppress(BaseException):
+                self._holder_done.wait(STARTUP_TIMEOUT + 5)
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._thread.join(STARTUP_TIMEOUT + 5)
+        self._loop.close()
         if self._errlog is not None:
             self._errlog.close()
             self._errlog = None
@@ -211,6 +228,13 @@ class MCPClientManager:
         await ready.wait()
 
     async def _open_and_hold(self, kind: str, target: str) -> None:
+        """Open the session and signal when its teardown fully ends."""
+        try:
+            await self._hold(kind, target)
+        finally:
+            self._holder_done.set()
+
+    async def _hold(self, kind: str, target: str) -> None:
         """Open the session, then hold it until the stop event fires."""
         self._error = None
         ready = self._ready
@@ -218,7 +242,12 @@ class MCPClientManager:
         ready.clear()
         try:
             stack, session = await self._open_once(kind, target)
-        except BaseException as first:  # noqa: BLE001
+        except BaseException as first:
+            if (
+                isinstance(first, asyncio.CancelledError)
+                and self._cancel_requested
+            ):
+                raise
             if kind != "http" or target.endswith("/mcp"):
                 self._error = first
                 ready.set()
@@ -226,7 +255,12 @@ class MCPClientManager:
             retry = f"{target}/mcp"
             try:
                 stack, session = await self._open_once(kind, retry)
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:
+                if (
+                    isinstance(exc, asyncio.CancelledError)
+                    and self._cancel_requested
+                ):
+                    raise
                 self._error = RuntimeError(f"cannot reach {retry}: {exc}")
                 ready.set()
                 return
