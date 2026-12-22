@@ -106,8 +106,10 @@ class _Validator:
 
     def __init__(self, verdicts: list[bool]) -> None:
         self.verdicts = list(verdicts)
+        self.received: list[str] = []
 
     def __call__(self, solution: str) -> bool:
+        self.received.append(solution)
         return self.verdicts.pop(0)
 
 
@@ -312,10 +314,30 @@ def test_final_check_rejection_continues_then_recovers() -> None:
     out = _run(llm, sbx, final_validator=validator)
     assert out.success is True
     assert out.solution == "second try"
+    assert validator.received == ["first try", "second try"]
     assert llm.calls[1]["messages"][-1] == {
         "role": "user",
         "content": "Observation:\n" + feedback.FINAL_CHECK_FAILED,
     }
+
+
+def test_raising_validator_still_records_the_paid_step() -> None:
+    # Catches: a validator failure discarding the response it cost.
+    llm = _LLM([_response(_reply_text("final_answer(code)"), retries=2)])
+    sbx = _Sandbox([_Result("final", final_answer="the answer")])
+
+    def broken(_answer: str) -> bool:
+        raise RuntimeError("broken")
+
+    out = _run(llm, sbx, final_validator=broken)
+    assert len(out.steps) == 1
+    assert out.total_requests == 3
+    assert out.total_input_tokens == 100
+    assert out.total_output_tokens == 20
+    assert out.success is False
+    assert out.error == "Agent loop failed: RuntimeError: broken"
+    assert out.steps[0].sandbox_input == "final_answer(code)"
+    assert out.steps[0].sandbox_output == "[final_answer] the answer"
 
 
 def test_blank_final_answer_is_rejected_without_a_validator() -> None:

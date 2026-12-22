@@ -247,28 +247,52 @@ class AgentLoop:
                             )
                         )
                         raise
-                    answer = ""
-                    if result.status == "final":
-                        answer = result.final_answer or ""
-                    if answer.strip() and self._passes_final(answer):
-                        success = True
-                        solution = answer
-                        sandbox_output = (
-                            result.stdout or "[final_answer] " + answer
-                        )
-                        ended = True
-                    elif result.status == "timeout" and (
-                        self._clock() >= task_deadline
+                    try:
+                        answer = ""
+                        if result.status == "final":
+                            answer = result.final_answer or ""
+                        if answer.strip() and self._passes_final(answer):
+                            success = True
+                            solution = answer
+                            sandbox_output = (
+                                result.stdout or "[final_answer] " + answer
+                            )
+                            ended = True
+                        elif result.status == "timeout" and (
+                            self._clock() >= task_deadline
+                        ):
+                            loop_error = "Task deadline exceeded"
+                            sandbox_output = _assemble(
+                                result.stdout,
+                                [TIMEOUT_NOTE],
+                                self._observation_cap,
+                            )
+                            ended = True
+                        else:
+                            body, notes = _status_body(result)
+                    except (
+                        Exception,
+                        KeyboardInterrupt,
+                        SystemExit,
                     ):
-                        loop_error = "Task deadline exceeded"
-                        sandbox_output = _assemble(
-                            result.stdout,
-                            [TIMEOUT_NOTE],
-                            self._observation_cap,
+                        if result.status == "final":
+                            sandbox_output = (
+                                "[final_answer] "
+                                + (result.final_answer or "")
+                            )
+                        else:
+                            sandbox_output = _assemble(
+                                body, notes, self._observation_cap
+                            )
+                        steps.append(
+                            self._step(
+                                len(steps) + 1,
+                                response,
+                                sandbox_input,
+                                sandbox_output,
+                            )
                         )
-                        ended = True
-                    else:
-                        body, notes = _status_body(result)
+                        raise
                 if not ended:
                     if repeated:
                         notes.append(STRATEGY_NUDGE)
