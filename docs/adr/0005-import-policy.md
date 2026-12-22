@@ -26,6 +26,16 @@ including denial of sys. Never allowlist modules that provide unrestricted
 file access or code execution, including io, codecs, tempfile, pickle and
 shelve.
 
+Check module-valued attributes against the same rules using the real
+module name, including cached modules and aliases. Hide denied modules
+from directory listings. Reject star imports with an import error.
+The default rules exclude `__future__`, including its annotations import.
+Preload trusted heap, random and date dependencies before installing the
+finder. User imports still require an explicit rule.
+
+Allow ordinary single-underscore instance assignments such as `self._x`.
+Dynamic attribute writes reject underscore names.
+
 Wrap returned modules recursively. Reject attribute changes and deletion.
 Check both direct and runtime attribute access. For string formatting,
 check each attribute segment in the actual template, including nested
@@ -40,7 +50,7 @@ the matching worker tests.
 ### REMOVED_BUILTINS
 
 `breakpoint`, `compile`, `copyright`, `credits`, `eval`, `exec`, `exit`,
-`help`, `input`, `license`, `quit`, `vars`
+`help`, `input`, `license`, `quit`, `vars`, `__loader__`, `__spec__`
 
 ### DUNDER_ALLOWLIST
 
@@ -67,7 +77,8 @@ the matching worker tests.
 `BuiltinFunctionType`, `CodeType`, `Formatter`, `ForwardRef`, `FrameType`,
 `FunctionType`, `LambdaType`, `MethodType`, `ModuleType`, `TracebackType`,
 `attrgetter`, `eval`, `exec`, `fdopen`, `get_field`, `get_type_hints`,
-`methodcaller`, `open`, `open_code`, `vformat`
+`methodcaller`, `open`, `open_code`, `vformat`, `singledispatch`,
+`singledispatchmethod`, `UserString`
 
 ### FORMAT_NAMES
 
