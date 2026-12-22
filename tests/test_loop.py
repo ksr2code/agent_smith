@@ -515,6 +515,48 @@ def test_killed_status_is_reported_as_an_error() -> None:
     assert len(llm.calls) == 2
 
 
+def test_killed_status_keeps_the_parent_error_line() -> None:
+    # Catches: a kill error hidden under a long partial output.
+    llm = _LLM([_reply("print(1)"), _reply("final_answer(code)")])
+    sbx = _Sandbox(
+        [
+            _Result(
+                "killed",
+                stdout="x" * 2100,
+                error="worker exited: variables were reset",
+            ),
+            _Result("final", final_answer="done"),
+        ]
+    )
+    _run(llm, sbx)
+    content = llm.calls[1]["messages"][-1]["content"]
+    assert content.endswith("[ERROR] worker exited: variables were reset")
+
+
+def test_long_output_keeps_the_error_line_visible() -> None:
+    # Catches: long stdout cutting the error line out of the observation.
+    llm = _LLM(
+        [
+            _reply("print('x' * 2100)\n1 / 0"),
+            _reply("final_answer(code)"),
+        ]
+    )
+    sbx = _Sandbox(
+        [
+            _Result(
+                "error",
+                stdout="x" * 2100 + "\n",
+                error="ZeroDivisionError: division by zero",
+            ),
+            _Result("final", final_answer="done"),
+        ]
+    )
+    _run(llm, sbx)
+    content = llm.calls[1]["messages"][-1]["content"]
+    assert feedback.TRUNCATED_NOTE.format(dropped=101) in content
+    assert content.endswith("[ERROR] ZeroDivisionError: division by zero")
+
+
 def test_empty_stdout_gets_the_empty_output_note() -> None:
     # Catches: an empty stdout shown as a blank observation.
     llm = _LLM([_reply("pass"), _reply("final_answer(code)")])
@@ -687,6 +729,17 @@ def test_raised_sandbox_note_is_truncated_to_the_cap() -> None:
     note = feedback.TRUNCATED_NOTE.format(dropped=len(body) - 700)
     assert out.steps[0].sandbox_output == body[:700] + note
     assert len(out.steps[0].sandbox_output) <= 700 + len(note)
+
+
+def test_sandbox_failure_keeps_its_partial_stdout() -> None:
+    # Catches: a raising sandbox losing the output it already produced.
+    failure = RuntimeError("broken")
+    setattr(failure, "stdout", "before")
+    llm = _LLM([_reply("print(1)")])
+    sbx = _Sandbox([failure])
+    out = _run(llm, sbx)
+    assert out.steps[0].sandbox_output.startswith("before")
+    assert "[ERROR] RuntimeError: broken" in out.steps[0].sandbox_output
 
 
 def test_llm_gets_stop_sequence_cap_and_deadline() -> None:

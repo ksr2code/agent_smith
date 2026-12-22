@@ -63,25 +63,18 @@ class SandboxExecutor(Protocol):
     ) -> ExecutionResultLike: ...
 
 
-def _error_body(result: ExecutionResultLike) -> str:
-    """Body for error-like statuses: syntax note, or stdout plus mark."""
-    text = result.error or UNKNOWN_ERROR
-    if text.startswith(("SyntaxError", "IndentationError")):
-        return SYNTAX_ERROR_NOTE.format(error=text)
-    if result.stdout:
-        return result.stdout + "\n" + ERROR_MARK + " " + text
-    return ERROR_MARK + " " + text
-
-
 def _status_body(result: ExecutionResultLike) -> tuple[str, list[str]]:
     """Body text and immediate notes for a sandbox result's status."""
     if result.status == "final":
-        return FINAL_CHECK_FAILED, []
+        return result.stdout or "", [FINAL_CHECK_FAILED]
     if result.status == "timeout":
-        return result.stdout, [TIMEOUT_NOTE]
+        return result.stdout or "", [TIMEOUT_NOTE]
     if result.status == "ok":
         return result.stdout or EMPTY_OUTPUT, []
-    return _error_body(result), []
+    text = result.error or UNKNOWN_ERROR
+    if text.startswith(("SyntaxError", "IndentationError")):
+        return result.stdout or "", [SYNTAX_ERROR_NOTE.format(error=text)]
+    return result.stdout or "", [ERROR_MARK + " " + text]
 
 
 def _truncate(body: str, cap: int) -> str:
@@ -92,10 +85,13 @@ def _truncate(body: str, cap: int) -> str:
 
 
 def _assemble(body: str, notes: Sequence[str], cap: int) -> str:
-    """Truncated body followed by the notes, each after a newline."""
+    """Truncated body, then every note on its own line."""
     observation = _truncate(body, cap)
     for note in notes:
-        observation += "\n" + note
+        if observation:
+            observation += "\n" + note
+        else:
+            observation = _truncate(note, cap)
     return observation
 
 
@@ -246,12 +242,17 @@ class AgentLoop:
                             + ": "
                             + str(exc)
                         )
+                        partial = getattr(exc, "stdout", "")
+                        if not isinstance(partial, str):
+                            partial = ""
                         steps.append(
                             self._step(
                                 len(steps) + 1,
                                 response,
                                 code,
-                                _truncate(note, self._observation_cap),
+                                _assemble(
+                                    partial, [note], self._observation_cap
+                                ),
                             )
                         )
                         raise
