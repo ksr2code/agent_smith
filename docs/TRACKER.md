@@ -40,7 +40,7 @@ under "Milestones and gates" — that section stays authoritative.)
 | T09 | Sandbox REPL CLI | B | in-progress | Review on `feat/sys-sandbox-cli` against `feat/sys-sandbox-process`. Run `make sandbox-tests TESTS=tests/test_sandbox_cli.py`. MCP connections follow in T12. |
 | T10 | SWE-bench tools, local mode | A (ADR-0013 clause 2) | done | merged to main (PR #6, merge 53e3ae5); 305 tests, ruff/format/mypy/flake8 clean; ADR-0009 Accepted |
 | T11 | MBPP run_tests tool | A (ADR-0013 clause 2) | done | merged to main (PR #8, merge 7068c93); 331 tests on the branch, ruff/format/mypy/flake8 clean |
-| T12 | MCP client manager + stubs | A | todo | needs T08 + one server |
+| T12 | MCP client manager + stubs + dispatcher | A | in-progress | manager + stubs on feat/agt-mcp-client (PR #15); leg 2a dispatcher done on feat/agt-mcp-dispatcher (mcp_client/dispatcher.py, 18 tests in tests/test_dispatcher.py incl. a hello stdio round trip, python-name collisions fail closed); REPL wiring + sandbox round trip still open |
 | T13 | Tool result formatting | A | done | merged to main (PR #9, merge 6473af5); 322 tests on the branch, ruff/format/mypy/flake8 clean |
 | T14 | Dynamic sandbox manual | A | in-progress | in progress on branch feat/agt-agent-core |
 | T15 | LLM client, keys, usage | A | done | merged to main (PR #4, merge 1b70613); 72 tests, ruff/mypy clean; ADR-0006 Accepted; particle-1 slot open (shared-pool 429, follow-up) |
