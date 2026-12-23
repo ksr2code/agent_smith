@@ -18,11 +18,12 @@ dependencies = [
 sandbox = "sandbox.cli:main"
 
 [tool.hatch.build.targets.wheel]
-# The four packages and the five root modules (models.py T02 verbatim
+# The four packages and the six root modules (models.py T02 verbatim
 # grader contract, solution_io.py T03, contracts.py T07,
 # mcp_tools_swebench.py T10,
-# mcp_tools_mbpp.py T11 — ADR-0010) are selected with only-include, so
-# the built wheel carries all nine at their top-level locations. The
+# mcp_tools_mbpp.py T11 — ADR-0010, agent_mbpp.py T19 — the MBPP CLI)
+# are selected with only-include, so the built wheel carries all ten
+# at their top-level locations. The
 # EDITABLE install then exposes them from the REPOSITORY FILES via the
 # .pth path entries it writes — no module is copied into site-packages,
 # so an edit is visible to the next test run with no re-sync. Two dead
@@ -41,6 +42,7 @@ only-include = [
     "solution_io.py",
     "mcp_tools_swebench.py",
     "mcp_tools_mbpp.py",
+    "agent_mbpp.py",
     "contracts.py",
 ]
 
@@ -57,7 +59,7 @@ disallow_untyped_defs = true
 # solution_io.py is OUR typed code and must be type-checked;
 # models.py stays out (provenance verbatim copy, excluded from our
 # style surface like the moulinette itself).
-files = ["sandbox", "agent", "llm", "mcp_client", "solution_io.py", "mcp_tools_swebench.py", "mcp_tools_mbpp.py", "contracts.py"]
+files = ["sandbox", "agent", "llm", "mcp_client", "solution_io.py", "mcp_tools_swebench.py", "mcp_tools_mbpp.py", "agent_mbpp.py", "contracts.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
