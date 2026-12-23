@@ -266,6 +266,32 @@ def test_http_retries_once_with_the_mcp_suffix() -> None:
         server.should_exit = True
 
 
+def test_http_retry_keeps_the_query_and_hits_the_path() -> None:
+    # Catches: the /mcp retry landing in the query string instead of
+    # the URL path, so the retried request 404s the same way.
+    url, server = _serve_http("hello_server.py")
+    try:
+        base = url.removesuffix("/mcp")
+        with _connected("connect_http", f"{base}?example=1") as manager:
+            result = manager.call_tool("add", {"a": 1, "b": 2})
+            assert result.content[0].text == "3"
+    finally:
+        server.should_exit = True
+
+
+def test_http_mcp_path_with_a_query_is_not_doubled() -> None:
+    # Catches: a query after /mcp pushing the suffix into the query.
+    manager = MCPClientManager()
+    try:
+        with pytest.raises(MCPClientError) as excinfo:
+            manager.connect_http("http://127.0.0.1:1/mcp?example=1")
+    finally:
+        manager.close()
+    message = str(excinfo.value)
+    assert "/mcp/mcp" not in message
+    assert "example=1/mcp" not in message
+
+
 def test_http_url_already_ending_in_mcp_is_not_doubled() -> None:
     # Catches: an unconditional /mcp append producing /mcp/mcp.
     manager = MCPClientManager()

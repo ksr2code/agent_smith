@@ -7,6 +7,7 @@ import os
 import shlex
 import sys
 import threading
+import urllib.parse
 from collections.abc import Callable, Coroutine, Mapping
 from datetime import timedelta
 from typing import Any, TextIO
@@ -301,7 +302,16 @@ class MCPClientManager:
                 self._error = first
                 ready.set()
                 return
-            retry = f"{target.removesuffix('/')}/mcp"
+            # Normalize only the path: a query or fragment must survive
+            # the retry untouched, and an existing /mcp path must not
+            # gain a second suffix.
+            parts = urllib.parse.urlsplit(target)
+            path = parts.path.removesuffix("/")
+            if not path.endswith("/mcp"):
+                path += "/mcp"
+            retry = urllib.parse.urlunsplit(
+                (parts.scheme, parts.netloc, path, parts.query, parts.fragment)
+            )
             try:
                 stack, session = await self._open_once(kind, retry)
             except BaseException as exc:
