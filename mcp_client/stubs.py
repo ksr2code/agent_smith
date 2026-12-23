@@ -27,13 +27,19 @@ def build_stubs(
         names = parameter_names(tool)
 
         def stub(*args: Any, **kwargs: Any) -> Any:
-            # Keywords merge over mapped positionals; no schema check here.
+            # Positionals map onto declared parameters in order; a name
+            # bound both ways is rejected, matching the T08 Worker.
             if len(args) > len(names):
                 raise TypeError(
                     f"{tool.python_name}() takes {len(names)}"
                     " positional argument(s)"
                 )
             arguments = dict(zip(names, args))
+            duplicates = sorted(kwargs.keys() & arguments.keys())
+            if duplicates:
+                raise TypeError(
+                    f"duplicate tool argument: {', '.join(duplicates)}"
+                )
             arguments.update(kwargs)
             return call_fn(tool.name, arguments)
 

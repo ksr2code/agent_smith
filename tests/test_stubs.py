@@ -70,19 +70,31 @@ def test_stub_maps_positionals_onto_declared_params() -> None:
     assert calls == [("run-tests", {"code": "x", "test_list": ["assert"]})]
 
 
-def test_stub_merges_keywords_over_positionals() -> None:
-    # Catches: strict-zip rejections and keywords losing to positionals.
+def test_stub_rejects_duplicate_positional_and_keyword_arguments() -> None:
+    # Catches: keywords silently overwriting mapped positionals, which
+    # the real T08 Worker rejects as a duplicate tool argument.
+    call, calls = _recorder()
+    stubs = build_stubs(
+        [_tool("run-tests", order=("code", "test_list"))], call
+    )
+    with pytest.raises(TypeError, match="duplicate tool argument: code"):
+        stubs["run_tests"]("x", code="y")
+    assert calls == []
+    with pytest.raises(
+        TypeError, match="duplicate tool argument: code, test_list"
+    ):
+        stubs["run_tests"]("x", "y", code="z", test_list=["q"])
+    assert calls == []
+
+
+def test_stub_keeps_the_valid_mixed_call() -> None:
+    # Catches: over-rejecting a positional plus a disjoint keyword.
     call, calls = _recorder()
     stubs = build_stubs(
         [_tool("run-tests", order=("code", "test_list"))], call
     )
     stubs["run_tests"]("x", test_list=["assert"])
     assert calls == [("run-tests", {"code": "x", "test_list": ["assert"]})]
-
-    narrow_call, narrow_calls = _recorder()
-    narrow = build_stubs([_tool("run-tests", order=("code",))], narrow_call)
-    narrow["run_tests"]("x", code="y")
-    assert narrow_calls == [("run-tests", {"code": "y"})]
 
 
 def test_stub_sets_name_and_doc() -> None:
