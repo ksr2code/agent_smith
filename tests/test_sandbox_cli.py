@@ -219,6 +219,20 @@ def test_interrupt_and_system_exit(code: str, exit_code: int) -> None:
     assert "Traceback" not in result.stderr
 
 
+@pytest.mark.parametrize(
+    ("code", "exit_code"),
+    [("raise KeyboardInterrupt", 130), ("raise SystemExit(3)", 3)],
+)
+def test_cli_shows_output_before_worker_interrupt(
+    code: str, exit_code: int
+) -> None:
+    # The CLI prints earlier Worker output once and skips the next command.
+    result = _run_sandbox(user_input=f"print('before'); {code}\nprint(7)\n")
+    assert result.stdout == "sandbox> before\n"
+    assert result.returncode == exit_code
+    assert "Traceback" not in result.stderr
+
+
 def test_protocol_failure_reports_partial_output() -> None:
     # A malformed reply must preserve output received before the error.
     code = """

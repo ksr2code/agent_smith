@@ -88,6 +88,10 @@ def _run_session(parent: SandboxProcess) -> None:
             # The REPL (Read-Eval-Print Loop) has no task deadline.
             # The parent still limits the execution time of each block.
             _show_result(parent.execute(code, task_deadline=float("inf")))
+    except (KeyboardInterrupt, SystemExit) as interrupt:
+        # Only Worker-reported interrupts carry output from the current block.
+        _write_output(getattr(interrupt, "stdout", ""))
+        raise
     finally:
         parent.shutdown()
 
