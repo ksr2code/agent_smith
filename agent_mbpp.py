@@ -13,6 +13,7 @@ input error OR an output that cannot be written; 2 = usage error
 import argparse
 import contextlib
 import json
+import shlex
 import sys
 import time
 from collections.abc import Mapping
@@ -49,10 +50,12 @@ def server_command() -> str:
     """The mbpp-tools MCP server as a shell command line.
 
     The script lives next to this module; the path is resolved to an
-    absolute one at call time so tests can repoint it.
+    absolute one at call time so tests can repoint it. Both parts are
+    shlex-quoted: the manager splits the line with shlex again
+    (mcp_client/manager.py), so a space in either path must survive.
     """
     script = Path(__file__).resolve().parent / "mcp_tools_mbpp.py"
-    return f"{sys.executable} {script}"
+    return f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
 
 
 def _positive_int(value: str) -> int:
@@ -276,6 +279,12 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(
             f"unknown model '{args.model_name}': not in {config_path}"
         )
+    # An explicitly empty URL passes `is not None` and would blank
+    # every endpoint: refuse it as the input error it is.
+    if args.provider_url is not None and not args.provider_url.strip():
+        return _fail(
+            "--provider-url is empty; give a base URL or omit the flag"
+        )
     try:
         llm = LLMClient(config, provider_url=args.provider_url)
     except Exception as exc:  # noqa: BLE001 — an input error, reported
@@ -312,7 +321,9 @@ def main(argv: list[str] | None = None) -> int:
             output=args.output,
         )
     except BaseException as exc:  # noqa: BLE001 — the failed delivery
-        return _fail(f"cannot save {args.output}: {exc}")
+        return _fail(
+            f"cannot save {args.output}: {str(exc) or type(exc).__name__}"
+        )
     return 0
 
 

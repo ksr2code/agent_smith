@@ -4,6 +4,7 @@ MCP server over stdio, the REAL sandbox, and the final validator.
 """
 
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -705,3 +706,84 @@ def test_sandbox_config_flag_is_used(
     )
     assert code == 0
     assert built == [load_config(sandbox_file)]
+
+
+def test_server_command_quotes_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: an unquoted command line — a repository path with a
+    # space breaks the manager's shlex split (mcp_client/manager.py),
+    # so both parts must be shlex-quoted.
+    spaced_dir = tmp_path / "re po dir"
+    monkeypatch.setattr(
+        agent_mbpp, "__file__", str(spaced_dir / "agent_mbpp.py")
+    )
+    assert shlex.split(agent_mbpp.server_command()) == [
+        sys.executable,
+        str(spaced_dir.resolve() / "mcp_tools_mbpp.py"),
+    ]
+
+
+def test_empty_provider_url_exits_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Catches: an explicitly empty --provider-url passing the
+    # `is not None` check and blanking every endpoint — refused as an
+    # input error, one agent_mbpp: line, before any server starts.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    _no_server(monkeypatch)
+    monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class([], []))
+    for blank in ("", "   "):
+        code = agent_mbpp.main(
+            _argv(tmp_path, output, models_file, "--provider-url", blank)
+        )
+        assert code == 1, repr(blank)
+        captured = capsys.readouterr()
+        lines = captured.err.strip().splitlines()
+        assert len(lines) == 1, (repr(blank), captured.err)
+        assert lines[0].startswith("agent_mbpp:"), captured.err
+        assert not output.exists()
+
+
+def test_interrupt_during_save_exits_one_naming_the_interrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Catches: an exception whose str() is empty (e.g. a
+    # KeyboardInterrupt during the save) reported as
+    # "cannot save <path>: " with no reason — the message must name
+    # the exception type.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+
+    class FastManager:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def connect_stdio(self, command: str) -> None:
+            pass  # pretend the session opened
+
+        def list_tools(self) -> list[object]:
+            raise MCPClientError("discovery failed: no session")
+
+        def close(self) -> None:
+            pass
+
+    def interrupted_save(sol: SolutionOutput, path: Path) -> None:
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(agent_mbpp, "MCPClientManager", FastManager)
+    monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class([], []))
+    monkeypatch.setattr(agent_mbpp, "save_solution", interrupted_save)
+    code = agent_mbpp.main(_argv(tmp_path, output, models_file))
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "cannot save" in captured.err
+    assert "KeyboardInterrupt" in captured.err
+    assert not output.exists()
