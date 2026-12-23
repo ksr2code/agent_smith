@@ -83,26 +83,56 @@ class MCPClientManager:
     def list_tools(self) -> list[ToolInfo]:
         """Return the server's tools as typed contracts."""
         session = self._opened_session()
-        result = self._bridge(session.list_tools, self._timeout)
-        return [self._tool_info(tool) for tool in result.tools]
+        tools = self._bridge(
+            lambda: self._paginate(session.list_tools, "tools"),
+            self._timeout,
+        )
+        return [self._tool_info(tool) for tool in tools]
 
     def list_resources(self) -> list[Any]:
         """Return the server's resources; servers without any give []."""
         session = self._opened_session()
         try:
-            result = self._bridge(session.list_resources, self._timeout)
+            resources = self._bridge(
+                lambda: self._paginate(session.list_resources, "resources"),
+                self._timeout,
+            )
         except Exception:  # noqa: BLE001
             return []
-        return list(result.resources)
+        return list(resources)
 
     def list_prompts(self) -> list[Any]:
         """Return the server's prompts; servers without any give []."""
         session = self._opened_session()
         try:
-            result = self._bridge(session.list_prompts, self._timeout)
+            prompts = self._bridge(
+                lambda: self._paginate(session.list_prompts, "prompts"),
+                self._timeout,
+            )
         except Exception:  # noqa: BLE001
             return []
-        return list(result.prompts)
+        return list(prompts)
+
+    async def _paginate(
+        self,
+        method: Callable[[str | None], Coroutine[Any, Any, Any]],
+        attr: str,
+    ) -> list[Any]:
+        """Collect every page of one list, following server cursors.
+
+        A falsy cursor ends the walk; a cursor already requested ends it
+        too, so a server echoing its cursor cannot hang the discovery.
+        """
+        items: list[Any] = []
+        seen: set[str] = set()
+        cursor: str | None = None
+        while True:
+            result = await method(cursor)
+            items.extend(getattr(result, attr))
+            cursor = result.nextCursor
+            if not cursor or cursor in seen:
+                return items
+            seen.add(cursor)
 
     def call_tool(
         self,

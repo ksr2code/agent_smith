@@ -27,6 +27,7 @@ from mcp_client.manager import (
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 HELLO = f"{sys.executable} tests/fixtures/hello_server.py"
 ODD = f"{sys.executable} tests/fixtures/odd_server.py"
+PAGED = f"{sys.executable} tests/fixtures/paged_server.py"
 
 PROBE_SERVER = '''\
 import os
@@ -351,6 +352,32 @@ def test_resources_and_prompts_are_best_effort() -> None:
             "odd://status"
         ]
         assert [p.name for p in manager.list_prompts()] == ["greet"]
+
+
+def test_discovery_follows_cursors_on_all_three_lists() -> None:
+    # Catches: discovery silently dropping page two of any list.
+    with _connected("connect_stdio", PAGED) as manager:
+        assert [t.name for t in manager.list_tools()] == ["first", "second"]
+        assert [str(r.uri) for r in manager.list_resources()] == [
+            "paged://first",
+            "paged://second",
+        ]
+        assert [p.name for p in manager.list_prompts()] == ["first", "second"]
+
+
+def test_repeated_cursor_terminates_discovery_without_hanging() -> None:
+    # Catches: a server echoing its cursor hanging discovery until the
+    # bridge timeout instead of stopping on an already-seen cursor.
+    with _connected(
+        "connect_stdio", f"{PAGED} repeat", timeout=5.0
+    ) as manager:
+        start = time.monotonic()
+        assert {t.name for t in manager.list_tools()} == {"first"}
+        assert {str(r.uri) for r in manager.list_resources()} == {
+            "paged://first"
+        }
+        assert {p.name for p in manager.list_prompts()} == {"first"}
+        assert time.monotonic() - start < 5.0
 
 
 def test_tool_without_properties_gives_empty_order(tmp_path: Path) -> None:
