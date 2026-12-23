@@ -766,11 +766,31 @@ def test_raised_sandbox_note_is_truncated_to_the_cap() -> None:
     # Catches: a raise-path failure note flooding the trace past the cap.
     llm = _LLM([_reply("print(1)")])
     sbx = _Sandbox([RuntimeError("x" * 5000)])
-    out = _run(llm, sbx, observation_cap=700)
-    body = "[ERROR] RuntimeError: " + "x" * 5000
-    note = feedback.TRUNCATED_NOTE.format(dropped=len(body) - 700)
-    assert out.steps[0].sandbox_output == body[:700] + note
-    assert len(out.steps[0].sandbox_output) <= 700 + len(note)
+    out = _run(llm, sbx, observation_cap=100)
+    note = (
+        "[ERROR] RuntimeError: "
+        + "x" * 500
+        + feedback.TRUNCATED_NOTE.format(dropped=4500)
+    )
+    cap_note = feedback.TRUNCATED_NOTE.format(dropped=len(note) - 100)
+    assert out.steps[0].sandbox_output == note[:100] + cap_note
+    assert len(out.steps[0].sandbox_output) <= 100 + len(cap_note)
+
+
+def test_raised_error_text_is_bounded_before_the_cap() -> None:
+    # Catches: a huge exception message flooding the next user message.
+    llm = _LLM([_reply("print('x')")])
+    sbx = _Sandbox([ValueError("y" * 10000)])
+    out = _run(llm, sbx)
+    note = out.steps[0].sandbox_output
+    assert note == (
+        feedback.ERROR_MARK
+        + " ValueError: "
+        + "y" * 500
+        + feedback.TRUNCATED_NOTE.format(dropped=9500)
+    )
+    assert len(note) < 1000
+    assert "y" * 501 not in note
 
 
 def test_sandbox_failure_keeps_its_partial_stdout() -> None:

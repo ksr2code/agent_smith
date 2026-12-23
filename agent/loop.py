@@ -251,7 +251,7 @@ class AgentLoop:
                             + " "
                             + type(exc).__name__
                             + ": "
-                            + str(exc)
+                            + _truncate(str(exc), 500)
                         )
                         partial = getattr(exc, "stdout", "")
                         if not isinstance(partial, str):
