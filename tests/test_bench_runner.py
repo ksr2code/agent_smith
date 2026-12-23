@@ -1,0 +1,500 @@
+"""The batch runner: planning, budget, dirty-tree guard, run recording."""
+
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import bench_helpers
+import pytest
+
+from benchmarks.records import (
+    append_event,
+    load_record,
+    runs_used,
+    write_record,
+)
+from benchmarks.runner import (
+    BudgetExceeded,
+    DirtyTree,
+    git_state,
+    plan_batch,
+    read_limits,
+    run_batch,
+    run_one,
+    spawn_agent,
+)
+
+
+def _snapshot(root: Path) -> dict[str, bytes]:
+    return {
+        str(path): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def test_plan_batch_skips_keys_with_a_record(tmp_path: Path) -> None:
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [1], 3)
+    assert [key.task_id for key in keys] == sorted(key.task_id for key in keys)
+    existing = keys[0]
+    record = bench_helpers.make_record(
+        label=existing.label,
+        split=existing.split,
+        seed=existing.seed,
+        task_id=existing.task_id,
+        model=existing.model,
+    )
+    write_record(record, existing.dir_under(cfg.artifacts_dir) / "result.json")
+    again = plan_batch(cfg, [1], 3)
+    assert existing not in again
+    assert len(again) == 2
+
+
+def test_run_batch_refuses_to_exceed_the_budget_before_any_run(
+    tmp_path: Path,
+) -> None:
+    cfg = bench_helpers.make_cfg(tmp_path, max_total_runs=120)
+    keys = plan_batch(cfg, [1], 2)
+    assert len(keys) == 2
+    for used in range(119):
+        append_event(cfg.ledger_path, {"event": "start", "run_id": used})
+    grader = bench_helpers.FakeGrader()
+    agent = bench_helpers.make_fake_agent()
+    with pytest.raises(BudgetExceeded) as excinfo:
+        run_batch(cfg, keys, grader=grader, agent=agent)
+    message = str(excinfo.value)
+    assert "119" in message and "2" in message and "1" in message
+    assert agent.calls == []
+    assert grader.dump_calls == []
+    assert runs_used(cfg.ledger_path) == 119
+
+
+def test_run_batch_refuses_a_dirty_test_split(tmp_path: Path) -> None:
+    cfg = bench_helpers.make_cfg(tmp_path, split="test")
+    keys = plan_batch(cfg, [1], 2)
+    grader = bench_helpers.FakeGrader(
+        validate_results={"solution.json": bench_helpers.passing_verdict()}
+    )
+    agent = bench_helpers.make_fake_agent(
+        solutions={
+            key.task_id: (
+                0,
+                False,
+                bench_helpers.solution_dict(
+                    success=True, task_id=str(key.task_id)
+                ),
+            )
+            for key in keys
+        }
+    )
+    with pytest.raises(DirtyTree):
+        run_batch(
+            cfg,
+            keys,
+            grader=grader,
+            agent=agent,
+            git_state_fn=lambda _: ("abc1234", True),
+        )
+    assert agent.calls == []
+    lenient = bench_helpers.make_cfg(tmp_path, split="test", allow_dirty=True)
+    result = run_batch(
+        lenient,
+        keys,
+        grader=grader,
+        agent=agent,
+        git_state_fn=lambda _: ("abc1234", True),
+    )
+    assert [record.outcome for record in result.records] == ["pass", "pass"]
+
+
+def test_train_split_runs_on_a_dirty_tree(tmp_path: Path) -> None:
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [1], 1)
+    grader = bench_helpers.FakeGrader(
+        validate_results={"solution.json": bench_helpers.passing_verdict()}
+    )
+    agent = bench_helpers.make_fake_agent(
+        solutions={
+            keys[0].task_id: (
+                0,
+                False,
+                bench_helpers.solution_dict(success=True),
+            )
+        }
+    )
+    result = run_batch(
+        cfg,
+        keys,
+        grader=grader,
+        agent=agent,
+        git_state_fn=lambda _: ("abc1234", True),
+    )
+    assert result.records[0].outcome == "pass"
+    assert result.records[0].commit == "abc1234"
+    assert result.records[0].dirty is True
+
+
+def test_layer_errors_never_abort_the_batch(tmp_path: Path) -> None:
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [1], 3)
+    grader = bench_helpers.FakeGrader(
+        dump_error={keys[1].task_id: "disk full"},
+        validate_results={"solution.json": bench_helpers.passing_verdict()},
+    )
+    agent = bench_helpers.make_fake_agent(
+        solutions={
+            key.task_id: (
+                0,
+                False,
+                bench_helpers.solution_dict(
+                    success=True, task_id=str(key.task_id)
+                ),
+            )
+            for key in keys
+        }
+    )
+    result = run_batch(cfg, keys, grader=grader, agent=agent)
+    assert [record.outcome for record in result.records] == [
+        "pass",
+        "infra",
+        "pass",
+    ]
+    assert result.exit_code == 1
+    assert "dump failed: disk full" in result.records[1].detail
+    devlog = cfg.devlog_path.read_text(encoding="utf-8")
+    for record in result.records:
+        assert record.run_id in devlog
+
+
+CASES = [
+    ("timed_out", (None, True, None), "latency"),
+    ("exit_1", (1, False, bench_helpers.solution_dict()), "crash"),
+    ("no_artifact", (0, False, None), "crash"),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "script", "expected"),
+    CASES,
+    ids=[case[0] for case in CASES],
+)
+def test_agent_outcomes_map_to_their_categories(
+    tmp_path: Path, name: str, script: tuple, expected: str
+) -> None:
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [1], 1)
+    grader = bench_helpers.FakeGrader(
+        validate_results={"solution.json": bench_helpers.failing_verdict()}
+    )
+    agent = bench_helpers.make_fake_agent(solutions={keys[0].task_id: script})
+    record = run_one(
+        cfg, keys[0], grader=grader, agent=agent, commit="abc1234", dirty=False
+    )
+    assert record.outcome == expected
+
+
+def test_a_harness_error_becomes_an_infra_record(tmp_path: Path) -> None:
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [1], 3)
+    grader = bench_helpers.FakeGrader(
+        validate_results={"solution.json": bench_helpers.passing_verdict()}
+    )
+    agent = bench_helpers.make_fake_agent(
+        solutions={
+            key.task_id: (
+                0,
+                False,
+                bench_helpers.solution_dict(
+                    success=True, task_id=str(key.task_id)
+                ),
+            )
+            for key in keys
+        },
+        errors={keys[1].task_id: RuntimeError("boom")},
+    )
+    result = run_batch(cfg, keys, grader=grader, agent=agent)
+    assert [record.outcome for record in result.records] == [
+        "pass",
+        "infra",
+        "pass",
+    ]
+    assert result.exit_code == 1
+    assert result.records[1].detail == "harness error: RuntimeError: boom"
+    assert (keys[1].dir_under(cfg.artifacts_dir) / "result.json").is_file()
+
+
+def test_interrupt_writes_the_row_then_stops(tmp_path: Path) -> None:
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [1], 3)
+    agent = bench_helpers.make_fake_agent(
+        errors={keys[0].task_id: KeyboardInterrupt()}
+    )
+    with pytest.raises(KeyboardInterrupt):
+        run_batch(cfg, keys, grader=bench_helpers.FakeGrader(), agent=agent)
+    run_dirs = [key.dir_under(cfg.artifacts_dir) for key in keys]
+    saved = [
+        load_record(run_dir / "result.json")
+        for run_dir in run_dirs
+        if (run_dir / "result.json").is_file()
+    ]
+    assert len(saved) == 1
+    assert saved[0].outcome == "infra"
+    assert saved[0].detail == "interrupted by operator"
+    assert saved[0].run_id in cfg.devlog_path.read_text(encoding="utf-8")
+    events = [
+        json.loads(line)
+        for line in cfg.ledger_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [event["event"] for event in events] == ["start", "finish"]
+    assert events[0]["run_id"] == saved[0].run_id
+    assert events[1]["run_id"] == saved[0].run_id
+
+
+def test_pacing_between_runs(tmp_path: Path) -> None:
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [1], 3)
+    solutions = {
+        keys[0].task_id: (
+            0,
+            False,
+            bench_helpers.solution_dict(
+                error="LLM generation failed: rate limited"
+            ),
+        ),
+        keys[1].task_id: (
+            0,
+            False,
+            bench_helpers.solution_dict(success=True),
+        ),
+        keys[2].task_id: (
+            0,
+            False,
+            bench_helpers.solution_dict(success=True),
+        ),
+    }
+    grader = bench_helpers.FakeGrader(
+        validate_results={
+            str(
+                keys[0].dir_under(cfg.artifacts_dir) / "solution.json"
+            ): bench_helpers.failing_verdict(),
+            str(
+                keys[1].dir_under(cfg.artifacts_dir) / "solution.json"
+            ): bench_helpers.passing_verdict(),
+            str(
+                keys[2].dir_under(cfg.artifacts_dir) / "solution.json"
+            ): bench_helpers.passing_verdict(),
+        }
+    )
+    agent = bench_helpers.make_fake_agent(solutions=solutions)
+    sleeps: list[float] = []
+    result = run_batch(
+        cfg, keys, grader=grader, agent=agent, sleep=sleeps.append
+    )
+    assert [record.outcome for record in result.records] == [
+        "provider",
+        "pass",
+        "pass",
+    ]
+    assert sleeps == [cfg.provider_cooldown_s, cfg.pause_s]
+
+
+def test_false_rejections_are_probed_with_the_grader(tmp_path: Path) -> None:
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [1], 1)
+    key = keys[0]
+    run_dir = key.dir_under(cfg.artifacts_dir)
+    sidecar = {
+        "arm": "mcp",
+        "checks": 3,
+        "rejections": 2,
+        "infra_failures": 0,
+        "durations_ms": [10, 20, 30],
+        "rejected": [
+            {"check": 1, "answer": "def one():\n    return 1"},
+            {"check": 2, "answer": "def two():\n    return 2"},
+        ],
+    }
+    grader = bench_helpers.FakeGrader(
+        validate_results={
+            str(run_dir / "solution.json"): bench_helpers.passing_verdict(),
+            "rejected_check_1.json": bench_helpers.passing_verdict(),
+            "rejected_check_2.json": bench_helpers.failing_verdict(),
+        }
+    )
+    agent = bench_helpers.make_fake_agent(
+        solutions={
+            key.task_id: (
+                0,
+                False,
+                bench_helpers.solution_dict(
+                    success=True, task_id=str(key.task_id), solution="kept"
+                ),
+            )
+        },
+        final_checks={key.task_id: sidecar},
+    )
+    record = run_one(
+        cfg, key, grader=grader, agent=agent, commit="abc1234", dirty=False
+    )
+    assert record.false_rejections == 1
+    for index, answer in (
+        (1, "def one():\n    return 1"),
+        (2, "def two():\n    return 2"),
+    ):
+        probe = json.loads(
+            (run_dir / f"rejected_check_{index}.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert probe["solution"] == answer
+        assert probe["success"] is True
+    probes = [
+        call
+        for call in grader.validate_calls
+        if call.solution_file.name.startswith("rejected_check_")
+    ]
+    assert [call.skip_metrics for call in probes] == [True, True]
+    main = [
+        call
+        for call in grader.validate_calls
+        if call.solution_file.name == "solution.json"
+    ]
+    assert [call.skip_metrics for call in main] == [False]
+
+
+def test_second_batch_neither_reruns_nor_overwrites(tmp_path: Path) -> None:
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [1], 2)
+    grader = bench_helpers.FakeGrader(
+        validate_results={"solution.json": bench_helpers.passing_verdict()}
+    )
+    agent = bench_helpers.make_fake_agent(
+        solutions={
+            key.task_id: (
+                0,
+                False,
+                bench_helpers.solution_dict(
+                    success=True, task_id=str(key.task_id)
+                ),
+            )
+            for key in keys
+        }
+    )
+    run_batch(cfg, keys, grader=grader, agent=agent)
+    before = _snapshot(tmp_path)
+    calls_after_first = list(agent.calls)
+    assert plan_batch(cfg, [1], 2) == []
+    result = run_batch(cfg, keys, grader=grader, agent=agent)
+    assert result.records == []
+    assert agent.calls == calls_after_first
+    assert len(grader.validate_calls) == len(keys)
+    assert _snapshot(tmp_path) == before
+
+
+def test_agent_argv_carries_the_arm_and_the_sidecar_path(
+    tmp_path: Path,
+) -> None:
+    cfg = bench_helpers.make_cfg(tmp_path, agent_args=["--seed", "7"])
+    task = tmp_path / "task.json"
+    solution = tmp_path / "solution.json"
+    run_dir = tmp_path / "run"
+    assert cfg.agent_argv(task, solution, run_dir) == [
+        sys.executable,
+        "-m",
+        "agent_mbpp",
+        "--task-file",
+        str(task),
+        "--output",
+        str(solution),
+        "--model-name",
+        cfg.model,
+        "--final-check",
+        "sandbox",
+        "--final-check-log",
+        str(run_dir / "final_check.json"),
+        "--seed",
+        "7",
+    ]
+
+
+def test_spawn_agent_kills_the_whole_group_on_timeout(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    argv = [
+        sys.executable,
+        "-c",
+        (
+            "import subprocess, sys, time; "
+            "subprocess.Popen([sys.executable, '-c', "
+            "'import time; time.sleep(60)']); time.sleep(60)"
+        ),
+    ]
+    outcome = spawn_agent(
+        argv, cwd=tmp_path, env=None, timeout=1.0, run_dir=run_dir
+    )
+    assert outcome.timed_out is True
+    assert outcome.exit_code is None
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        listing = subprocess.run(
+            ["pgrep", "-f", "time.sleep(60)"],
+            capture_output=True,
+            check=False,
+        )
+        if listing.returncode != 0:
+            break
+        time.sleep(0.1)
+    survivor = subprocess.run(
+        ["pgrep", "-f", "time.sleep(60)"],
+        capture_output=True,
+        check=False,
+    )
+    assert survivor.stdout == b""
+    assert (run_dir / "stdout.log").is_file()
+    assert (run_dir / "stderr.log").is_file()
+
+
+def test_git_state_reports_commit_and_dirty(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    git("init")
+    git(
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "user.name=t",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "init",
+    )
+    commit, dirty = git_state(repo)
+    assert len(commit) >= 7
+    assert dirty is False
+    (repo / "scratch.txt").write_text("x", encoding="utf-8")
+    assert git_state(repo) == (commit, True)
+
+
+def test_read_limits_reads_the_named_benchmark(tmp_path: Path) -> None:
+    path = tmp_path / "models.json"
+    limits = {
+        "max_iterations": 10,
+        "max_input_tokens": 6000,
+        "max_output_tokens": 1500,
+        "max_time_seconds": 120.0,
+    }
+    path.write_text(json.dumps({"limits": {"mbpp": limits}}), encoding="utf-8")
+    assert read_limits(path, "mbpp") == limits
+    with pytest.raises(ValueError, match="swebench"):
+        read_limits(path, "swebench")
