@@ -1,34 +1,69 @@
 """Tests for the parent-side MCP tool dispatcher (T12 leg 2a)."""
 
+import time
 from typing import Any
 
 import pytest
+from mcp.types import CallToolResult, TextContent
 
-from contracts import ToolInfo, derive_python_name
+from contracts import ToolArguments, ToolInfo, ToolReply, derive_python_name
 from mcp_client.dispatcher import ToolDispatcher
+
+LATER = 60.0
 
 
 class FakeManager:
     """Record call_tool calls; return a canned result or raise."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        result: CallToolResult | None = None,
+        error: BaseException | None = None,
+    ) -> None:
+        self.result = result
+        self.error = error
         self.calls: list[tuple[str, dict[str, Any], float | None]] = []
 
     def call_tool(
         self, name: str, arguments: Any, timeout: float | None = None
     ) -> Any:
         self.calls.append((name, dict(arguments), timeout))
-        raise AssertionError("FakeManager was not given a result or error")
+        if self.error is not None:
+            raise self.error
+        assert self.result is not None, "no canned result configured"
+        return self.result
 
 
-def _tool(name: str) -> ToolInfo:
+def _tool(
+    name: str,
+    properties: dict[str, Any] | None = None,
+    required: tuple[str, ...] = (),
+) -> ToolInfo:
     """Build one ToolInfo as a server would declare it."""
+    schema: dict[str, Any] = {"type": "object"}
+    if properties is not None:
+        schema["properties"] = properties
+    if required:
+        schema["required"] = list(required)
     return ToolInfo(
         name=name,
         python_name=derive_python_name(name),
         description="",
-        input_schema={"type": "object"},
-        parameter_order=(),
+        input_schema=schema,
+        parameter_order=tuple(properties or ()),
+    )
+
+
+def _read_tool() -> ToolInfo:
+    """A tool with one required argument ``x``."""
+    return _tool(
+        "read-item", properties={"x": {"type": "string"}}, required=("x",)
+    )
+
+
+def _done_result() -> CallToolResult:
+    return CallToolResult(
+        content=[TextContent(type="text", text="done")], isError=False
     )
 
 
@@ -49,3 +84,67 @@ def test_empty_tool_list_is_allowed() -> None:
 
 def test_no_collision_passes() -> None:
     ToolDispatcher(FakeManager(), [_tool("read-item"), _tool("write_item")])
+
+
+def test_unknown_argument_keys_are_rejected_before_dispatch() -> None:
+    fake = FakeManager(result=_done_result())
+    dispatcher = ToolDispatcher(fake, [_read_tool()])
+    reply = dispatcher.call(
+        "read-item",
+        ToolArguments(values={"x": "1", "zz": 2}),
+        deadline=time.monotonic() + LATER,
+    )
+    assert reply == ToolReply(is_error=True, text="unknown argument(s): zz")
+    assert fake.calls == []  # the manager is never called
+
+
+def test_missing_required_arguments_are_rejected() -> None:
+    fake = FakeManager(result=_done_result())
+    dispatcher = ToolDispatcher(fake, [_read_tool()])
+    reply = dispatcher.call(
+        "read-item",
+        ToolArguments(values={}),
+        deadline=time.monotonic() + LATER,
+    )
+    assert reply == ToolReply(
+        is_error=True, text="missing required argument(s): x"
+    )
+    assert fake.calls == []
+
+
+def test_python_name_is_not_a_wire_name() -> None:
+    fake = FakeManager(result=_done_result())
+    dispatcher = ToolDispatcher(fake, [_read_tool()])
+    reply = dispatcher.call(
+        "read_item",
+        ToolArguments(values={"x": "1"}),
+        deadline=time.monotonic() + LATER,
+    )
+    assert reply == ToolReply(is_error=True, text="unknown tool: read_item")
+    assert fake.calls == []
+
+
+def test_schema_without_properties_skips_key_checks() -> None:
+    fake = FakeManager(result=_done_result())
+    dispatcher = ToolDispatcher(fake, [_tool("free-form")])
+    reply = dispatcher.call(
+        "free-form",
+        ToolArguments(values={"any": 1}),
+        deadline=time.monotonic() + LATER,
+    )
+    assert reply.is_error is False
+    assert len(fake.calls) == 1
+
+
+def test_error_replies_never_carry_the_tool_error_tag() -> None:
+    fake = FakeManager(result=_done_result())
+    dispatcher = ToolDispatcher(fake, [_read_tool()])
+    for name, args in (
+        ("read-item", {"x": "1", "zz": 2}),
+        ("read-item", {}),
+        ("read_item", {"x": "1"}),
+    ):
+        reply = dispatcher.call(
+            name, ToolArguments(values=args), deadline=time.monotonic() + LATER
+        )
+        assert not reply.text.startswith("[TOOL ERROR]")

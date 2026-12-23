@@ -2,7 +2,8 @@
 
 from collections.abc import Sequence
 
-from contracts import ToolInfo
+from contracts import JsonObject, ToolArguments, ToolInfo, ToolReply
+from mcp_client.formatting import format_tool_result
 from mcp_client.manager import MCPClientManager
 
 
@@ -29,3 +30,40 @@ class ToolDispatcher:
                     f" MCP tools {first!r} and {tool.name!r}"
                 )
             wire_by_python[tool.python_name] = tool.name
+
+    def call(
+        self, name: str, arguments: ToolArguments, *, deadline: float
+    ) -> ToolReply:
+        """Validate one call at the boundary and dispatch it.
+
+        ``[TOOL ERROR]`` is never added here: the parent prefixes a
+        failed reply exactly once (docs/protocol.md §1).
+        """
+        tool = self._tools.get(name)
+        if tool is None:
+            return ToolReply(is_error=True, text=f"unknown tool: {name}")
+        error = _validate(arguments.values, tool.input_schema)
+        if error is not None:
+            return ToolReply(is_error=True, text=error)
+        result = self._manager.call_tool(name, arguments.values)
+        return ToolReply(is_error=False, text=format_tool_result(result))
+
+
+def _validate(values: JsonObject, schema: JsonObject) -> str | None:
+    """Check values against the schema; the error text, or None.
+
+    A schema without a dict ``properties`` accepts every key (a
+    free-form tool); ``required`` counts only when it is a list.
+    """
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        unknown = sorted(set(values) - set(properties))
+        if unknown:
+            return "unknown argument(s): " + ", ".join(unknown)
+    required = schema.get("required")
+    if isinstance(required, list):
+        names = {key for key in required if isinstance(key, str)}
+        missing = sorted(names - set(values))
+        if missing:
+            return "missing required argument(s): " + ", ".join(missing)
+    return None
