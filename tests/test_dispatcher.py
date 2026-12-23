@@ -1,5 +1,6 @@
 """Tests for the parent-side MCP tool dispatcher (T12 leg 2a)."""
 
+import sys
 import time
 from typing import Any
 
@@ -8,7 +9,7 @@ from mcp.types import CallToolResult, TextContent
 
 from contracts import ToolArguments, ToolInfo, ToolReply, derive_python_name
 from mcp_client.dispatcher import ToolDispatcher
-from mcp_client.manager import MCPClientError
+from mcp_client.manager import MCPClientError, MCPClientManager
 
 LATER = 60.0
 
@@ -233,3 +234,24 @@ def test_interrupts_propagate(interrupt: BaseException) -> None:
             ToolArguments(values={"x": "1"}),
             deadline=time.monotonic() + LATER,
         )
+
+
+def test_dispatcher_round_trips_hello_over_stdio() -> None:
+    """The real manager over stdio: discover, construct, dispatch add."""
+    manager = MCPClientManager()
+    try:
+        manager.connect_stdio(
+            f"{sys.executable} tests/fixtures/hello_server.py"
+        )
+        tools = manager.list_tools()
+        dispatcher = ToolDispatcher(manager, tools)
+        reply = dispatcher.call(
+            "add",
+            ToolArguments(values={"a": 1, "b": 2}),
+            deadline=time.monotonic() + 10.0,
+        )
+        assert reply.is_error is False
+        assert reply.text == "3"
+        assert not reply.text.startswith("[TOOL ERROR]")
+    finally:
+        manager.close()
