@@ -104,6 +104,8 @@ def test_hanging_candidate_is_killed_and_reported() -> None:
             text=True,
             check=False,
         )
+        # A failed ps must fail the test, not read as "no survivor".
+        assert listing.returncode == 0
         assert marker not in listing.stdout, "candidate survived the call"
 
 
