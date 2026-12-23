@@ -793,6 +793,47 @@ def test_raised_error_text_is_bounded_before_the_cap() -> None:
     assert "y" * 501 not in note
 
 
+def test_result_error_text_is_bounded_before_the_cap() -> None:
+    # Catches: a huge sandbox error flooding the next user message.
+    # The worker reports code errors as results, pre-composing
+    # f"{type(exc).__name__}: {exc}" into result.error.
+    error = "ValueError: " + "y" * 10000
+    llm = _LLM([_reply("print('x')"), _reply("final_answer(code)")])
+    sbx = _Sandbox(
+        [
+            _Result("error", stdout="x", error=error),
+            _Result("final", final_answer="done"),
+        ]
+    )
+    out = _run(llm, sbx)
+    note = (
+        feedback.ERROR_MARK
+        + " ValueError: "
+        + "y" * 488
+        + feedback.TRUNCATED_NOTE.format(dropped=9512)
+    )
+    assert out.steps[0].sandbox_output == "x\n" + note
+    assert len(out.steps[0].sandbox_output) < 1000
+    assert "y" * 489 not in out.steps[0].sandbox_output
+    content = llm.calls[1]["messages"][-1]["content"]
+    assert content == "Observation:\n" + "x\n" + note
+
+
+def test_result_error_at_the_bound_stays_verbatim() -> None:
+    # Catches: truncating a result error that fits the 500-character bound.
+    error = "ValueError: " + "y" * 488  # exactly 500 characters
+    llm = _LLM([_reply("print(1)"), _reply("final_answer(code)")])
+    sbx = _Sandbox(
+        [
+            _Result("error", error=error),
+            _Result("final", final_answer="done"),
+        ]
+    )
+    _run(llm, sbx)
+    content = llm.calls[1]["messages"][-1]["content"]
+    assert content == "Observation:\n" + feedback.ERROR_MARK + " " + error
+
+
 def test_sandbox_failure_keeps_its_partial_stdout() -> None:
     # Catches: a raising sandbox losing the output it already produced.
     failure = RuntimeError("broken")

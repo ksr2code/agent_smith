@@ -76,7 +76,7 @@ def _status_body(
         return result.stdout or "", [TIMEOUT_NOTE]
     if result.status == "ok":
         return result.stdout or EMPTY_OUTPUT, []
-    text = result.error or UNKNOWN_ERROR
+    text = _truncate(result.error or UNKNOWN_ERROR, 500)
     if text.startswith(("SyntaxError", "IndentationError")):
         return result.stdout or "", [SYNTAX_ERROR_NOTE.format(error=text)]
     return result.stdout or "", [ERROR_MARK + " " + text]
