@@ -79,10 +79,13 @@ def _parameter_list(tool: ToolSpec) -> str:
     properties = _properties(tool)
     required = _required_names(tool)
     parts = []
+    omitted = False
     for name in _ordered_names(tool):
         part = _signature_part(name, properties.get(name), name in required)
-        if part:
-            parts.append(part)
+        if not part:
+            omitted = True
+            continue
+        parts.append(f"{name}=..." if omitted else part)
     return ", ".join(parts)
 
 
