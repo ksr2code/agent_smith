@@ -1,6 +1,9 @@
-"""Command-line entry point for a sandbox session."""
+"""The CLI starts a Worker and runs Python code entered by the user."""
 
 import argparse
+import codeop
+import io
+import os
 import sys
 from pathlib import Path
 
@@ -10,7 +13,7 @@ from sandbox.process import ExecutionResult, SandboxError, SandboxProcess
 
 
 class _NoToolsDispatcher:
-    """Dispatcher for a session without an MCP server."""
+    """The CLI uses this dispatcher when it has no MCP tools."""
 
     def call(
         self, name: str, arguments: ToolArguments, *, deadline: float
@@ -19,16 +22,16 @@ class _NoToolsDispatcher:
 
 
 def _write_output(text: str) -> None:
-    """Write worker output and leave the next prompt on a new line."""
+    """The CLI prints Worker output and starts the prompt on a new line."""
     sys.stdout.write(text)
     if text and not text.endswith("\n"):
         print()
 
 
 def _show_result(result: ExecutionResult) -> None:
-    """Display captured stdout and label any final answer or failure.
+    """The CLI shows Worker output and labels the final answer or error.
 
-    Show failure details with their status: error, timeout, or killed.
+    The CLI labels failure details as error, timeout or killed.
     """
     _write_output(result.stdout)
     if result.status == "final":
@@ -37,31 +40,64 @@ def _show_result(result: ExecutionResult) -> None:
         print(f"[{result.status}] {result.error}")
 
 
+def _needs_more_input(code: str) -> bool:
+    """The CLI checks whether it should prompt for another line."""
+    try:
+        # exec: one-line input. single: interactive block.
+        symbol = "single" if "\n" in code else "exec"
+        # None: incomplete input. Keep reading.
+        return codeop.compile_command(code, symbol=symbol) is None
+    except (SyntaxError, ValueError, OverflowError, RecursionError):
+        # SyntaxError: invalid syntax or multiple commands in single mode.
+        # ValueError: invalid literal.
+        # OverflowError: e.g. a number too large for the compiler.
+        # RecursionError: nesting too deep.
+        # False: stop reading, even if the input has an error.
+        # The Worker compiles the input and reports any errors.
+        return False
+
+
+def _read_code() -> str | None:
+    """The CLI collects one Python block, or returns None to end input."""
+    lines: list[str] = []
+    while True:
+        print("... " if lines else "sandbox> ", end="", flush=True)
+        try:
+            line = input()
+        except EOFError:
+            # stdin ended (Ctrl+D on an empty line or a pipe ran out).
+            # Return the saved lines as code, or None if there are no lines.
+            return "\n".join(lines) if lines else None
+        if not lines:
+            if line.strip() == "exit":
+                return None
+            if not line.strip():
+                continue
+        lines.append(line)
+        # join inserts newlines between lines.
+        code = "\n".join(lines)
+        if not _needs_more_input(code):
+            return code
+
+
 def _run_session(parent: SandboxProcess) -> None:
-    """Keep one worker session open until exit, EOF or an interruption."""
+    """The CLI sends each Python block to the same Worker while it runs."""
     try:
         parent.start()
-        while True:
-            try:
-                code = input("sandbox> ")
-            except EOFError:
-                break
-            if code.strip() == "exit":
-                break
-            if not code.strip():
-                continue
-
+        while (code := _read_code()) is not None:
             # The REPL (Read-Eval-Print Loop) has no task deadline.
-            # Each entry still has its own execution time limit.
-            result = parent.execute(code, task_deadline=float("inf"))
-            _show_result(result)
+            # The parent still limits the execution time of each block.
+            _show_result(parent.execute(code, task_deadline=float("inf")))
     finally:
         parent.shutdown()
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Load the configuration and run the interactive session."""
-    parser = argparse.ArgumentParser(prog="sandbox")
+    """The CLI reads the user's configuration and starts the session."""
+    parser = argparse.ArgumentParser(
+        prog="sandbox",
+        epilog="End a multiline block with a blank line. Type exit to quit.",
+    )
     parser.add_argument(
         "config", nargs="?", type=Path, help="Optional JSON configuration file"
     )
@@ -89,9 +125,17 @@ def main(argv: list[str] | None = None) -> None:
             "Continuing without MCP tools.",
             file=sys.stderr,
         )
+    # Escape characters that the terminal's encoding cannot represent.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors="backslashreplace")
     parent = SandboxProcess(cfg, [], _NoToolsDispatcher())
     try:
         _run_session(parent)
+    except BrokenPipeError:
+        # A downstream reader closed stdout. Redirect Python's final flush.
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
+        raise SystemExit(1) from None
     except KeyboardInterrupt:
         # After Ctrl+C, write just a newline to stderr.
         print(file=sys.stderr)
