@@ -47,7 +47,7 @@ under "Milestones and gates" — that section stays authoritative.)
 | T16 | Code extractor | A | done | merged to main (PR #5, merge 74776df); 132 tests, ruff/format/mypy/flake8 clean; ADR-0004 Accepted; the same PR carried the T15 client follow-ups and the atomic solution.json write |
 | T17 | System prompts | A | done | merged to main (PR #13, merge b1f8f4d); ruff/format/mypy/flake8 clean |
 | T18 | Agent loop + budget | A | done | merged to main (PR #14, merge bce8f61); ruff/format/mypy/flake8 clean |
-| T19 | MBPP CLI | A | todo | critical path |
+| T19 | MBPP CLI | A | in-progress | CLI + fresh-sandbox final validator on feat/agt-mbpp-cli (agent_mbpp.py, agent/final_check.py, agent/task_prompt.py); first real run PASSED with limits off (gemini-3.5-flash-lite, mbpp_11: 2 iterations, 2 requests, 1453 input / 205 output tokens, 12.7 s); limits-on run: PASSED (2 iterations, 2 requests, 1425 input / 177 output tokens, 11.4 s); PR pending |
 | T20 | MBPP harness + tuning ≥80% | A | todo | critical path |
 | T21 | SWE-bench layout ADR-0003 | A | todo | — |
 | T22 | Docker lifecycle + cleanup | B | todo | may be pulled forward after T02 study |
