@@ -40,7 +40,7 @@ under "Milestones and gates" — that section stays authoritative.)
 | T09 | Sandbox REPL CLI | B | todo | — |
 | T10 | SWE-bench tools, local mode | A (ADR-0013 clause 2) | done | merged to main (PR #6, merge 53e3ae5); 305 tests, ruff/format/mypy/flake8 clean; ADR-0009 Accepted |
 | T11 | MBPP run_tests tool | A (ADR-0013 clause 2) | in-progress | in progress on branch feat/agt-mbpp-tools (claim coordinated by the owner per ADR-0013 clause 2) |
-| T12 | MCP client manager + stubs | A | in-progress | in progress on branch feat/agt-mcp-client |
+| T12 | MCP client manager + stubs + dispatcher | A | in-progress | manager + stubs on feat/agt-mcp-client (PR #15); leg 2a dispatcher done on feat/agt-mcp-dispatcher (mcp_client/dispatcher.py, 18 tests in tests/test_dispatcher.py incl. a hello stdio round trip, python-name collisions fail closed); REPL wiring + sandbox round trip still open |
 | T13 | Tool result formatting | A | in-progress | in progress on branch feat/agt-result-format |
 | T14 | Dynamic sandbox manual | A | todo | — |
 | T15 | LLM client, keys, usage | A | done | merged to main (PR #4, merge 1b70613); 72 tests, ruff/mypy clean; ADR-0006 Accepted; particle-1 slot open (shared-pool 429, follow-up) |
