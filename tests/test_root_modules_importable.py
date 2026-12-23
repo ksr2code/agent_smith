@@ -16,7 +16,7 @@ ROOT_MODULES = [
     "mcp_tools_mbpp",
     "agent_mbpp",
 ]
-PACKAGES = ["sandbox", "agent", "llm", "mcp_client"]
+PACKAGES = ["sandbox", "agent", "llm", "mcp_client", "benchmarks"]
 
 
 @pytest.mark.parametrize("name", ROOT_MODULES + PACKAGES)
