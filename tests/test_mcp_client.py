@@ -4,6 +4,7 @@ import contextlib
 import gc
 import importlib.util
 import os
+import signal
 import socket
 import sys
 import threading
@@ -28,6 +29,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 HELLO = f"{sys.executable} tests/fixtures/hello_server.py"
 ODD = f"{sys.executable} tests/fixtures/odd_server.py"
 PAGED = f"{sys.executable} tests/fixtures/paged_server.py"
+SLOW_INIT = f"{sys.executable} tests/fixtures/slow_init_server.py"
 
 PROBE_SERVER = '''\
 import os
@@ -479,6 +481,45 @@ def test_close_terminates_the_stdio_child(tmp_path: Path) -> None:
         _wait_pid_gone(pid)
     finally:
         manager.close()
+
+
+def _send_sigint_once_file_appears(path: Path) -> None:
+    """Interrupt this process once the marker file shows up."""
+    deadline = time.monotonic() + 5.0
+    while not path.exists():
+        if time.monotonic() > deadline:
+            return
+        time.sleep(0.02)
+    os.kill(os.getpid(), signal.SIGINT)
+
+
+def test_interrupted_startup_unwinds_and_kills_the_child(
+    tmp_path: Path,
+) -> None:
+    # Catches: Ctrl+C during startup leaving the stdio child alive with
+    # the opener waiting forever on a stop event that never fires.
+    pid_file = tmp_path / "pid.txt"
+    manager = MCPClientManager()
+    try:
+        interrupter = threading.Thread(
+            target=_send_sigint_once_file_appears, args=(pid_file,)
+        )
+        interrupter.start()
+        with pytest.raises(KeyboardInterrupt):
+            manager.connect_stdio(f"{SLOW_INIT} {pid_file}")
+        interrupted_at = time.monotonic()
+        interrupter.join()
+        # The unwind must happen before the interrupt surfaces: the
+        # opener released the child already, without waiting for close.
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        _wait_pid_gone(pid)
+        manager.close()
+        # A wedged close would wait out STARTUP_TIMEOUT + 5 here.
+        assert time.monotonic() - interrupted_at < 5.0
+        assert not manager._thread.is_alive()
+    finally:
+        manager.close()
+    manager.close()  # a second close must stay a no-op
 
 
 def test_connect_timeout_leaves_no_child_behind(

@@ -192,6 +192,16 @@ class MCPClientManager:
                 f"cannot connect to {target}: timed out"
                 f" after {STARTUP_TIMEOUT} s"
             ) from None
+        except BaseException:
+            # An interrupt can reach shutdown before a session exists;
+            # cancel the holder so the opener unwinds, drop the pending
+            # ready waiter, then surface the original exception with its
+            # identity intact.
+            self._loop.call_soon_threadsafe(self._cancel_holder)
+            ready.cancel()
+            with contextlib.suppress(BaseException):
+                self._holder_done.wait(STARTUP_TIMEOUT + 5)
+            raise
         error = self._error
         if error is not None:
             raise MCPClientError(
@@ -247,6 +257,10 @@ class MCPClientManager:
                 stop = self._stop
                 assert stop is not None
                 self._loop.call_soon_threadsafe(stop.set)
+            else:
+                # Interrupted before any session: only cancelling the
+                # holder releases the opener waiting on the stop event.
+                self._loop.call_soon_threadsafe(self._cancel_holder)
             with contextlib.suppress(BaseException):
                 self._holder_done.wait(STARTUP_TIMEOUT + 5)
         self._loop.call_soon_threadsafe(self._loop.stop)
