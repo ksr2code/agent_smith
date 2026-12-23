@@ -311,6 +311,50 @@ def test_teardown_failure_preserves_the_artifact(
     assert "close exploded" not in sol.error
 
 
+def test_unwritable_output_exits_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Catches: a failed save reported but treated as a handled outcome.
+    # The artifact write IS the delivery: exit 1, after the teardown.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    close_calls: list[bool] = []
+
+    class RecordingManager:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def connect_stdio(self, command: str) -> None:
+            raise MCPClientError(f"cannot connect to {command}")
+
+        def close(self) -> None:
+            close_calls.append(True)
+
+    missing = tmp_path / "no_such_server.py"
+    monkeypatch.setattr(
+        agent_mbpp,
+        "server_command",
+        lambda: f"{sys.executable} {missing}",
+    )
+    monkeypatch.setattr(agent_mbpp, "MCPClientManager", RecordingManager)
+    monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class([], []))
+
+    def broken_save(sol: SolutionOutput, path: Path) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(agent_mbpp, "save_solution", broken_save)
+    code = agent_mbpp.main(_argv(tmp_path, output, models_file))
+    assert code == 1
+    captured = capsys.readouterr()
+    assert str(output) in captured.err
+    assert "disk full" in captured.err
+    assert close_calls == [True]  # teardown ran before the re-raise
+    assert not output.exists()
+
+
 def test_missing_task_file_exits_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -5,7 +5,8 @@ Order of operations: ALL inputs are validated first (task file,
 models config, model name, sandbox config) so bad input never spawns
 a server. From the MCP connect onward every failure becomes a FAILED
 ``SolutionOutput`` that is still saved; the exit code stays 0 for any
-handled outcome. Exit codes: 0 handled, 1 input error, 2 usage error
+handled outcome. Exit codes: 0 = handled, the artifact saved; 1 = an
+input error OR an output that cannot be written; 2 = usage error
 (argparse's own).
 """
 
@@ -185,7 +186,9 @@ def run_task(
     model: str,
     output: Path,
 ) -> SolutionOutput:
-    """Run one MBPP task end to end. Never raises.
+    """Run one MBPP task end to end. Never raises except when the
+    artifact cannot be written — that error is re-raised AFTER the
+    suppressed teardown.
 
     Everything from the MCP connect onward becomes a FAILED
     ``SolutionOutput`` (still saved) on failure. The solution is saved
@@ -214,23 +217,31 @@ def run_task(
             cfg, task.test_imports, task.test_list, budget.deadline
         )
         loop = AgentLoop(llm, sbx, manual, limits, model, validator)
-        solution = loop.run(build_mbpp_task_prompt(task), "mbpp", task.task_id)
+        solution = loop.run(
+            build_mbpp_task_prompt(task), "mbpp", str(task.task_id)
+        )
     except (
         Exception,  # noqa: BLE001 — never raising is the contract
         KeyboardInterrupt,
         SystemExit,
     ) as exc:
         solution = _failed_solution(task, started, exc)
+    # The artifact write IS the delivery: a failed save is re-raised
+    # after the teardown below (BaseException, so an interrupt during
+    # the save is not lost either).
+    failure: BaseException | None = None
     try:
         save_solution(solution, output)
-    except Exception as exc:  # noqa: BLE001 — never raising is the contract
-        print(f"agent_mbpp: failed to save {output}: {exc}", file=sys.stderr)
+    except BaseException as exc:  # noqa: BLE001 — re-raised below
+        failure = exc
     if sbx is not None:
         with contextlib.suppress(Exception):
             sbx.shutdown()
     if mgr is not None:
         with contextlib.suppress(Exception):
             mgr.close()
+    if failure is not None:
+        raise failure
     return solution
 
 
@@ -279,14 +290,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.max_iterations is not None:
         limits["max_iterations"] = args.max_iterations
 
-    run_task(
-        task=task,
-        llm=llm,
-        cfg=cfg,
-        limits=limits,
-        model=args.model_name,
-        output=args.output,
-    )
+    try:
+        run_task(
+            task=task,
+            llm=llm,
+            cfg=cfg,
+            limits=limits,
+            model=args.model_name,
+            output=args.output,
+        )
+    except BaseException as exc:  # noqa: BLE001 — the failed delivery
+        return _fail(f"cannot save {args.output}: {exc}")
     return 0
 
 
