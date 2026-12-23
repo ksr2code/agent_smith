@@ -8,6 +8,7 @@ from mcp.types import CallToolResult, TextContent
 
 from contracts import ToolArguments, ToolInfo, ToolReply, derive_python_name
 from mcp_client.dispatcher import ToolDispatcher
+from mcp_client.manager import MCPClientError
 
 LATER = 60.0
 
@@ -148,3 +149,87 @@ def test_error_replies_never_carry_the_tool_error_tag() -> None:
             name, ToolArguments(values=args), deadline=time.monotonic() + LATER
         )
         assert not reply.text.startswith("[TOOL ERROR]")
+
+
+def test_success_maps_the_result_through_format_tool_result() -> None:
+    fake = FakeManager(result=_done_result())
+    dispatcher = ToolDispatcher(fake, [_read_tool()])
+    reply = dispatcher.call(
+        "read-item",
+        ToolArguments(values={"x": "1"}),
+        deadline=time.monotonic() + 7.5,
+    )
+    assert reply == ToolReply(is_error=False, text="done")
+    assert fake.calls == [
+        ("read-item", {"x": "1"}, pytest.approx(7.5, abs=0.5))
+    ]
+
+
+def test_expired_deadline_returns_an_error_without_calling() -> None:
+    fake = FakeManager(result=_done_result())
+    dispatcher = ToolDispatcher(fake, [_read_tool()])
+    reply = dispatcher.call(
+        "read-item",
+        ToolArguments(values={"x": "1"}),
+        deadline=time.monotonic() - 1.0,
+    )
+    assert reply == ToolReply(
+        is_error=True, text="task deadline expired before the call"
+    )
+    assert fake.calls == []
+    assert not reply.text.startswith("[TOOL ERROR]")
+
+
+def test_infinite_deadline_uses_the_manager_timeout() -> None:
+    fake = FakeManager(result=_done_result())
+    dispatcher = ToolDispatcher(fake, [_read_tool()])
+    reply = dispatcher.call(
+        "read-item", ToolArguments(values={"x": "1"}), deadline=float("inf")
+    )
+    assert reply.is_error is False
+    assert fake.calls == [("read-item", {"x": "1"}, None)]
+
+
+def test_nan_deadline_falls_back_to_the_manager_timeout() -> None:
+    fake = FakeManager(result=_done_result())
+    dispatcher = ToolDispatcher(fake, [_read_tool()])
+    reply = dispatcher.call(
+        "read-item", ToolArguments(values={"x": "1"}), deadline=float("nan")
+    )
+    assert reply.is_error is False
+    assert fake.calls == [("read-item", {"x": "1"}, None)]
+
+
+def test_manager_errors_become_error_replies() -> None:
+    fake = FakeManager(error=MCPClientError("timed out after 3.0 s"))
+    dispatcher = ToolDispatcher(fake, [_read_tool()])
+    reply = dispatcher.call(
+        "read-item",
+        ToolArguments(values={"x": "1"}),
+        deadline=time.monotonic() + LATER,
+    )
+    assert reply == ToolReply(is_error=True, text="timed out after 3.0 s")
+    assert not reply.text.startswith("[TOOL ERROR]")
+
+
+def test_other_exceptions_become_typed_error_replies() -> None:
+    fake = FakeManager(error=OSError("boom"))
+    dispatcher = ToolDispatcher(fake, [_read_tool()])
+    reply = dispatcher.call(
+        "read-item",
+        ToolArguments(values={"x": "1"}),
+        deadline=time.monotonic() + LATER,
+    )
+    assert reply == ToolReply(is_error=True, text="OSError: boom")
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt(), SystemExit(3)])
+def test_interrupts_propagate(interrupt: BaseException) -> None:
+    fake = FakeManager(error=interrupt)
+    dispatcher = ToolDispatcher(fake, [_read_tool()])
+    with pytest.raises(type(interrupt)):
+        dispatcher.call(
+            "read-item",
+            ToolArguments(values={"x": "1"}),
+            deadline=time.monotonic() + LATER,
+        )

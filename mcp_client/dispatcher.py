@@ -1,10 +1,12 @@
 """The parent-side dispatcher from tool calls to MCP calls (T12)."""
 
+import math
+import time
 from collections.abc import Sequence
 
 from contracts import JsonObject, ToolArguments, ToolInfo, ToolReply
 from mcp_client.formatting import format_tool_result
-from mcp_client.manager import MCPClientManager
+from mcp_client.manager import MCPClientError, MCPClientManager
 
 
 class ToolDispatcher:
@@ -45,7 +47,26 @@ class ToolDispatcher:
         error = _validate(arguments.values, tool.input_schema)
         if error is not None:
             return ToolReply(is_error=True, text=error)
-        result = self._manager.call_tool(name, arguments.values)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return ToolReply(
+                is_error=True, text="task deadline expired before the call"
+            )
+        # An infinite (REPL) or NaN deadline never reaches timedelta as
+        # infinity: the manager falls back to its own timeout.
+        timeout = None if not math.isfinite(remaining) else remaining
+        try:
+            result = self._manager.call_tool(
+                name, arguments.values, timeout=timeout
+            )
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except MCPClientError as exc:
+            return ToolReply(is_error=True, text=str(exc))
+        except Exception as exc:  # noqa: BLE001
+            return ToolReply(
+                is_error=True, text=f"{type(exc).__name__}: {exc}"
+            )
         return ToolReply(is_error=False, text=format_tool_result(result))
 
 
