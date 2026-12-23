@@ -1,0 +1,397 @@
+"""Tests for the MBPP CLI (T19): the plain task prompt and the
+end-to-end wiring — argparse, input validation, the REAL mbpp-tools
+MCP server over stdio, the REAL sandbox, and the final validator.
+"""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import agent_mbpp
+from agent.task_prompt import build_mbpp_task_prompt
+from llm.client import LLMResponse
+from mcp_client.manager import MCPClientError
+from models import MBPPTaskInput, SolutionOutput
+
+API_URL = "https://example.test/v1"
+MODEL_NAME = "gemini-3.5-flash"
+
+TASK = {
+    "task_id": 11,
+    "task_definition": (
+        "Write a function add that returns the sum of two numbers."
+    ),
+    "function_definition": "def add(a, b):",
+    "test_imports": [],
+    "test_list": ["assert add(1, 2) == 3", "assert add(2, 3) == 5"],
+}
+TESTS = TASK["test_list"]
+
+
+def _response(text: str) -> LLMResponse:
+    """One scripted completion (same shape as tests/test_loop.py)."""
+    return LLMResponse(
+        text=text,
+        input_tokens=100,
+        output_tokens=20,
+        request_time_ms=5.0,
+        retries=0,
+        api_url=API_URL,
+        model_name=MODEL_NAME,
+        finish_reason="stop",
+        usage_raw={},
+    )
+
+
+def _reply(code: str) -> LLMResponse:
+    """A completion whose text carries one python code block."""
+    return _response("Thought: acting.\n```python\n" + code + "\n```")
+
+
+def _happy_replies() -> list[LLMResponse]:
+    """Step 1 defines the function and tests it; step 2 submits it."""
+    define = (
+        "Thought: define the function and run the public tests.\n"
+        "```python\n"
+        'code = """\ndef add(a, b):\n    return a + b\n"""\n'
+        "print(run_tests(code, " + json.dumps(TESTS) + "))\n"
+        "```"
+    )
+    submit = (
+        "Thought: the visible tests passed; submit the code.\n"
+        "```python\nfinal_answer(code)\n```"
+    )
+    return [_response(define), _response(submit)]
+
+
+def _llm_class(
+    replies: list[LLMResponse],
+    init_log: list[dict[str, object]],
+) -> type:
+    """An LLMClient double class: records init args, replays replies."""
+
+    class ScriptedLLM:
+        def __init__(
+            self,
+            models_json: object,
+            provider_url: str | None = None,
+            **kwargs: object,
+        ) -> None:
+            init_log.append({"provider_url": provider_url})
+            self._replies = iter(replies)
+
+        def generate(
+            self,
+            messages: object,
+            model: str,
+            stop: object = None,
+            max_tokens: object = None,
+            *,
+            deadline: object = None,
+        ) -> LLMResponse:
+            return next(self._replies)
+
+    return ScriptedLLM
+
+
+def _write_task(tmp_path: Path) -> Path:
+    path = tmp_path / "mbpp_11.json"
+    path.write_text(json.dumps(TASK), encoding="utf-8")
+    return path
+
+
+def _write_models(tmp_path: Path, **limit_overrides: object) -> Path:
+    mbpp: dict[str, object] = {
+        "max_iterations": 5,
+        "max_input_tokens": 6000,
+        "max_output_tokens": 1500,
+        "max_time_seconds": 120.0,
+    }
+    mbpp.update(limit_overrides)
+    data = {
+        "models": [
+            {
+                "canonical": MODEL_NAME,
+                "providers": {"google": MODEL_NAME},
+            }
+        ],
+        "providers": [
+            {
+                "name": "google",
+                "api_url": API_URL,
+                "keys_env": ["GOOGLE_API_KEY"],
+            }
+        ],
+        "limits": {"mbpp": mbpp},
+    }
+    path = tmp_path / "models.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def _argv(
+    tmp_path: Path,
+    output: Path,
+    models_file: Path | None,
+    *extra: str,
+) -> list[str]:
+    args = [
+        "--task-file",
+        str(tmp_path / "mbpp_11.json"),
+        "--output",
+        str(output),
+        "--model-name",
+        MODEL_NAME,
+    ]
+    if models_file is not None:
+        args += ["--config", str(models_file)]
+    args += list(extra)
+    return args
+
+
+def _load(output: Path) -> SolutionOutput:
+    return SolutionOutput.model_validate_json(
+        output.read_text(encoding="utf-8")
+    )
+
+
+def test_task_prompt_is_plain() -> None:
+    # Catches: examples, hints or hidden-test text leaking into the
+    # task prompt — it must carry the task's own text and nothing else.
+    task = MBPPTaskInput(
+        task_id=11,
+        task_definition=TASK["task_definition"],
+        function_definition=TASK["function_definition"],
+        test_imports=["import math"],
+        test_list=list(TESTS),
+    )
+    prompt = build_mbpp_task_prompt(task)
+    assert task.task_definition in prompt
+    assert task.function_definition in prompt
+    for test in task.test_list:
+        assert test in prompt
+    for import_line in task.test_imports:
+        assert import_line in prompt
+    assert "final_answer(code)" in prompt
+    # Nothing else: removing the four labels, the task's own text and
+    # the closing line leaves only whitespace behind.
+    remainder = prompt
+    for known in (
+        "Task definition:",
+        "Function signature:",
+        "Public tests:",
+        "Imports:",
+        task.task_definition,
+        task.function_definition,
+        *task.test_list,
+        *task.test_imports,
+        (
+            "When the public tests pass, submit the function code with "
+            "final_answer(code)."
+        ),
+    ):
+        remainder = remainder.replace(known, "")
+    assert remainder.strip() == ""
+
+
+def test_end_to_end_solution_validates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: broken CLI wiring — the saved artifact must be a valid
+    # SolutionOutput of a successful, fully traced run.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    monkeypatch.setattr(
+        agent_mbpp, "LLMClient", _llm_class(_happy_replies(), [])
+    )
+    code = agent_mbpp.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    sol = _load(output)
+    assert sol.benchmark == "mbpp"
+    assert sol.task_id == "11"
+    assert sol.success is True
+    assert len(sol.steps) >= 2
+    for step in sol.steps:
+        assert step.api_url == API_URL
+        assert step.model_name == MODEL_NAME
+
+
+def test_budget_exhaustion_saves_a_failed_solution_and_exits_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: a failed run lost or a non-zero exit on a handled outcome.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path, max_iterations=1)
+    output = tmp_path / "solution.json"
+    monkeypatch.setattr(
+        agent_mbpp,
+        "LLMClient",
+        _llm_class([_reply("print(1)")], []),  # never submits
+    )
+    code = agent_mbpp.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.error is not None and "Budget exhausted" in sol.error
+
+
+def test_mcp_start_failure_saves_a_failed_solution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: a connect failure crashing the CLI, exiting non-zero, or
+    # leaving an orphan sandbox worker behind.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    missing = tmp_path / "no_such_server.py"
+    monkeypatch.setattr(
+        agent_mbpp,
+        "server_command",
+        lambda: f"{sys.executable} {missing}",
+    )
+    monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class([], []))
+    code = agent_mbpp.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.error is not None and "cannot connect" in sol.error
+    listing = subprocess.run(
+        ["ps", "-eo", "args"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    # A failed ps must fail the test, not read as "no worker".
+    assert listing.returncode == 0
+    assert "sandbox.worker" not in listing.stdout, (
+        "a sandbox worker survived a failed MCP start"
+    )
+
+
+def test_teardown_failure_preserves_the_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: a raising close() crashing the CLI or overwriting the
+    # recorded error in the saved artifact.
+
+    class RaisingCloseManager:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def connect_stdio(self, command: str) -> None:
+            pass  # pretend the session opened
+
+        def list_tools(self) -> list[object]:
+            raise MCPClientError("discovery failed: no session")
+
+        def list_resources(self) -> list[object]:
+            return []
+
+        def list_prompts(self) -> list[object]:
+            return []
+
+        def close(self) -> None:
+            raise RuntimeError("close exploded")
+
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    monkeypatch.setattr(agent_mbpp, "MCPClientManager", RaisingCloseManager)
+    monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class([], []))
+    code = agent_mbpp.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.error is not None
+    assert "discovery failed" in sol.error
+    assert "close exploded" not in sol.error
+
+
+def test_missing_task_file_exits_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: an unreadable task file reaching the run, or a server
+    # spawned before the inputs were validated.
+    monkeypatch.setattr(
+        agent_mbpp,
+        "server_command",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("server started before inputs were validated")
+        ),
+    )
+    output = tmp_path / "solution.json"
+    code = agent_mbpp.main(
+        _argv(
+            tmp_path,
+            output,
+            None,
+            "--task-file",
+            str(tmp_path / "missing.json"),
+        )
+    )
+    assert code == 1
+    assert not output.exists()
+
+
+def test_bad_arguments_exit_two() -> None:
+    # Catches: usage errors swallowed as handled outcomes.
+    with pytest.raises(SystemExit) as excinfo:
+        agent_mbpp.main([])
+    assert excinfo.value.code == 2
+
+
+def test_max_iterations_flag_overrides_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: the flag ignored — the config alone allows five steps.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    replies = [_reply("print(1)"), _reply("print(2)"), _reply("print(3)")]
+    monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class(replies, []))
+    code = agent_mbpp.main(
+        _argv(tmp_path, output, models_file, "--max-iterations", "1")
+    )
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.iterations == 1
+    assert sol.error is not None and "Budget exhausted" in sol.error
+
+
+def test_provider_url_reaches_the_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: the override dropped between the flag and the client.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    init_log: list[dict[str, object]] = []
+    monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class([], init_log))
+    missing = tmp_path / "no_such_server.py"
+    monkeypatch.setattr(
+        agent_mbpp,
+        "server_command",
+        lambda: f"{sys.executable} {missing}",
+    )
+    code = agent_mbpp.main(
+        _argv(
+            tmp_path,
+            output,
+            models_file,
+            "--provider-url",
+            "https://example.test/v1",
+        )
+    )
+    assert code == 0
+    assert init_log == [{"provider_url": "https://example.test/v1"}]
+    # Without the flag the client gets None: each provider keeps its
+    # own api_url from the config.
+    init_log.clear()
+    code = agent_mbpp.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    assert init_log == [{"provider_url": None}]
