@@ -1,0 +1,230 @@
+"""Summary stats, target lines and A/B comparison over bench records."""
+
+import bench_helpers
+import pytest
+
+from benchmarks import report
+
+
+def test_wilson_interval_known_values() -> None:
+    low, high = report.wilson_interval(38, 40)
+    assert low == pytest.approx(0.835, abs=1e-3)
+    assert high == pytest.approx(0.986, abs=1e-3)
+    assert report.wilson_interval(0, 0) == (0.0, 0.0)
+
+
+def test_percentile_uses_nearest_rank() -> None:
+    assert report.percentile(list(range(1, 41)), 95) == 38.0
+    assert report.percentile([1, 2, 3, 4], 50) == 2.0
+    assert report.percentile([], 95) == 0.0
+
+
+def test_summarize_counts_every_family() -> None:
+    records = [
+        bench_helpers.make_record(
+            task_id=11,
+            outcome="pass",
+            final_checks=3,
+            final_rejections=1,
+            false_rejections=0,
+        ),
+        bench_helpers.make_record(
+            task_id=12,
+            outcome="logic",
+            claimed=True,
+            grader="FAILED",
+            grader_correctness=False,
+            grader_metrics_valid=True,
+            final_checks=None,
+            final_rejections=0,
+            final_check_ms=[],
+            false_rejections=None,
+        ),
+        bench_helpers.make_record(
+            task_id=13,
+            outcome="provider",
+            claimed=False,
+            grader="NONE",
+            grader_correctness=None,
+            grader_metrics_valid=None,
+            agent_error="LLM generation failed: 429",
+            final_checks=None,
+            final_rejections=0,
+            final_check_ms=[],
+            false_rejections=None,
+        ),
+        bench_helpers.make_record(
+            task_id=14,
+            outcome="infra",
+            claimed=None,
+            grader="NONE",
+            grader_correctness=None,
+            grader_metrics_valid=None,
+            detail="dump failed: no net",
+            final_checks=None,
+            final_rejections=0,
+            final_check_ms=[],
+            false_rejections=None,
+        ),
+    ]
+    summary = report.summarize(records)
+    assert summary["runs"] == 4
+    assert summary["outcomes"] == {
+        "pass": 1,
+        "logic": 1,
+        "budget": 0,
+        "latency": 0,
+        "crash": 0,
+        "provider": 1,
+        "infra": 1,
+    }
+    assert summary["pass_rate"] == 0.25
+    final = summary["final_check"]
+    assert final["recovered"] == 1
+    assert final["false_rejections"] == 0
+    assert summary["grader_disagreements"]["overclaims"] == 1
+
+
+def test_render_summary_names_targets() -> None:
+    records = [
+        bench_helpers.make_record(task_id=11, outcome="pass"),
+        bench_helpers.make_record(
+            task_id=12,
+            outcome="logic",
+            claimed=True,
+            grader="FAILED",
+            grader_correctness=False,
+            final_checks=None,
+            final_rejections=0,
+            final_check_ms=[],
+            false_rejections=None,
+        ),
+        bench_helpers.make_record(
+            task_id=13,
+            outcome="provider",
+            claimed=False,
+            grader="NONE",
+            grader_correctness=None,
+            grader_metrics_valid=None,
+            final_checks=None,
+            final_rejections=0,
+            final_check_ms=[],
+            false_rejections=None,
+        ),
+        bench_helpers.make_record(
+            task_id=14,
+            outcome="infra",
+            claimed=None,
+            grader="NONE",
+            grader_correctness=None,
+            grader_metrics_valid=None,
+            final_checks=None,
+            final_rejections=0,
+            final_check_ms=[],
+            false_rejections=None,
+        ),
+    ]
+    text = report.render_summary(report.summarize(records))
+    assert "Pass: 1/4 = 25.0%" in text
+    assert "target >=80%: NOT met" in text
+    assert "p95 <= 100 s:" in text
+    assert "# Bench report — L" in text
+    assert "- Model: m —" in text
+    assert "abc1234def" in text
+
+
+def test_false_rejections_none_when_not_evaluated() -> None:
+    record = bench_helpers.make_record(
+        final_checks=None,
+        final_rejections=0,
+        final_check_ms=[],
+        false_rejections=None,
+    )
+    summary = report.summarize([record])
+    assert summary["final_check"]["false_rejections"] is None
+    text = report.render_summary(summary)
+    assert "false rejections not evaluated" in text
+
+
+def test_compare_pairs_by_seed_and_task() -> None:
+    arm_a = [
+        bench_helpers.make_record(
+            label="A",
+            seed=1,
+            task_id=11,
+            outcome="pass",
+            input_tokens=100,
+            output_tokens=50,
+            requests=3,
+            wall_seconds=10.0,
+        ),
+        bench_helpers.make_record(
+            label="A",
+            seed=1,
+            task_id=12,
+            outcome="pass",
+            input_tokens=120,
+            output_tokens=40,
+            requests=4,
+            wall_seconds=12.0,
+        ),
+        bench_helpers.make_record(
+            label="A",
+            seed=2,
+            task_id=99,
+            outcome="logic",
+            claimed=True,
+            grader="FAILED",
+        ),
+    ]
+    arm_b = [
+        bench_helpers.make_record(
+            label="B",
+            seed=1,
+            task_id=11,
+            outcome="pass",
+            input_tokens=110,
+            output_tokens=45,
+            requests=3,
+            wall_seconds=11.0,
+        ),
+        bench_helpers.make_record(
+            label="B",
+            seed=1,
+            task_id=12,
+            outcome="logic",
+            claimed=True,
+            grader="FAILED",
+            grader_correctness=False,
+            input_tokens=130,
+            output_tokens=35,
+            requests=5,
+            wall_seconds=13.0,
+        ),
+        bench_helpers.make_record(
+            label="B",
+            seed=3,
+            task_id=21,
+            outcome="pass",
+        ),
+    ]
+    comparison = report.compare(arm_a, arm_b)
+    assert comparison["paired"] == 2
+    assert comparison["both_pass"] == 1
+    assert comparison["only_a"] == 1
+    assert comparison["only_b"] == 0
+    assert comparison["neither"] == 0
+    assert comparison["medians"]["a"]["input_tokens"] == 120.0
+    assert comparison["medians"]["b"]["wall_seconds"] == 11.5
+    text = report.render_comparison(comparison)
+    assert "# Bench comparison — A vs B" in text
+    rows = [
+        line
+        for line in text.splitlines()
+        if line.startswith("| ") and "---" not in line and "seed" not in line
+    ]
+    assert len(rows) == 2
+    assert rows[0].startswith("| 1 | 11 |")
+    assert "pass" in rows[0] and "logic" not in rows[0]
+    assert rows[1].startswith("| 1 | 12 |")
+    assert "pass" in rows[1] and "logic" in rows[1]
