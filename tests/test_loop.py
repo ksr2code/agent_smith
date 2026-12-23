@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from agent import feedback, loop
+from agent import feedback
 from agent.extract import extract_code
 from agent.loop import AgentLoop
 from agent.prompts import build_system_prompt
@@ -247,10 +247,12 @@ def test_hard_input_overrun_ends_the_task_with_real_totals() -> None:
     assert out.success is False
     assert out.error == "Budget exceeded: hard input tokens limit"
     assert len(out.steps) == 2
-    assert len(sbx.calls) == 1
     assert out.total_input_tokens == 6100
-    assert out.steps[1].sandbox_input == "final_answer(code)"
+    assert out.steps[1].sandbox_input == ""
     assert out.steps[1].sandbox_output == ""
+    assert out.steps[1].llm_output == _reply_text("final_answer(code)")
+    assert len(sbx.calls) == 1
+    assert len(sbx.calls) == sum(1 for s in out.steps if s.sandbox_input)
 
 
 def test_hard_output_overrun_ends_the_task_with_real_totals() -> None:
@@ -272,7 +274,11 @@ def test_hard_output_overrun_ends_the_task_with_real_totals() -> None:
     assert out.error == "Budget exceeded: hard output tokens limit"
     assert len(out.steps) == 2
     assert out.total_output_tokens == 1550
+    assert out.steps[1].sandbox_input == ""
     assert out.steps[1].sandbox_output == ""
+    assert out.steps[1].llm_output == _reply_text("final_answer(code)")
+    assert len(sbx.calls) == 1
+    assert len(sbx.calls) == sum(1 for s in out.steps if s.sandbox_input)
 
 
 def test_final_inside_hard_limits_stays_eligible_past_the_guard() -> None:
@@ -375,8 +381,10 @@ def test_deadline_passing_during_the_llm_call_skips_execute() -> None:
     assert out.error == "Task deadline exceeded"
     assert out.success is False
     assert len(out.steps) == 1
-    assert out.steps[0].sandbox_input == "print(1)"
-    assert out.steps[0].sandbox_output == loop.NOT_EXECUTED_NOTE
+    assert out.steps[0].sandbox_input == ""
+    assert out.steps[0].sandbox_output == ""
+    assert out.steps[0].llm_output == _reply_text("print(1)")
+    assert len(sbx.calls) == sum(1 for s in out.steps if s.sandbox_input)
     assert out.total_requests == 1
     assert out.total_input_tokens == 100
     assert out.total_output_tokens == 20

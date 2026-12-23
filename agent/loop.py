@@ -28,7 +28,6 @@ from solution_io import totals_from_steps
 
 STOP_SEQUENCE = "\nObservation:"
 DEFAULT_OBSERVATION_CAP = 2000
-NOT_EXECUTED_NOTE = "[not executed: task deadline exceeded]"
 
 FinalValidator = Callable[[str], bool]
 
@@ -210,10 +209,10 @@ class AgentLoop:
                 budget.consume(response)
                 overrun = budget.overrun()
                 if overrun is not None:
-                    code = extract_code(response.text).code or ""
-                    steps.append(
-                        self._step(len(steps) + 1, response, code, "")
-                    )
+                    # The reply was never sent to the sandbox: it stays
+                    # in llm_output and both trace fields stay empty;
+                    # the reason is recorded in the task error below.
+                    steps.append(self._step(len(steps) + 1, response, "", ""))
                     loop_error = "Budget exceeded: hard " + overrun + " limit"
                     break
                 extracted = extract_code(response.text)
@@ -226,8 +225,9 @@ class AgentLoop:
                 if extracted.status == "no_block":
                     body = NO_BLOCK
                 elif self._clock() >= task_deadline:
-                    sandbox_input = extracted.code or ""
-                    sandbox_output = NOT_EXECUTED_NOTE
+                    # Nothing was sent to the sandbox: both trace fields
+                    # stay empty and the reason is recorded in the task
+                    # error.
                     loop_error = "Task deadline exceeded"
                     ended = True
                 else:
