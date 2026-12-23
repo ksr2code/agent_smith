@@ -1,4 +1,4 @@
-"""T06 tests start a worker, run code, check the result and shut it down."""
+"""The tests use the parent to run code in a Worker and check the result."""
 
 from __future__ import annotations
 
@@ -209,6 +209,7 @@ def test_timeout_keeps_output_and_resets_state(config: SandboxConfig) -> None:
         assert result.status == "timeout", result.error
         assert time.monotonic() < deadline
         assert result.stdout == "7\n"
+        assert result.error and "execution timed out" in result.error
         assert result.error and "variables were reset" in result.error.lower()
 
         # The next worker must run new code without the old marker.
@@ -1067,7 +1068,7 @@ def test_module_proxy_blocks_runtime_changes(
 
 
 def test_module_proxy_blocks_pi_write(sandbox: SandboxProcess) -> None:
-    # Catches: letting a caller change a read-only constant.
+    # Catches: letting user code change a read-only module constant.
     # ✅ math | ❌ write math.pi
     _check_module_operation_denied(sandbox, "math", "math.pi = 0")
 

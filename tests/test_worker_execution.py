@@ -1,4 +1,4 @@
-"""Exercise the worker directly through the v1 JSON Lines protocol."""
+"""The tests exchange JSON Lines messages directly with the Worker."""
 
 import json
 import subprocess
@@ -21,7 +21,7 @@ def _session(
     config: dict[str, Any] | None = None,
     fails: bool = False,
 ) -> list[dict[str, Any]]:
-    """Start a worker, send test messages, and return replies after ready."""
+    """The test starts a Worker and collects its replies after ready."""
     init = {"type": "init", "config": config or {}, "tools": tools or []}
     lines = [init, *messages, {"type": "shutdown"}]
     wire = "".join(json.dumps({"v": 1, **m}) + "\n" for m in lines)
@@ -147,7 +147,7 @@ def test_local_output_cap() -> None:
     prefix, note = result.stdout.split("\n")
     assert len(result.stdout) == 10000
     assert note == f"[truncated {10001 - len(prefix)} chars]"
-    # The local runner passes SystemExit back to the caller.
+    # The local runner raises SystemExit in the test process.
     with pytest.raises(SystemExit):
         run_code("raise SystemExit(3)", cfg, {})
 

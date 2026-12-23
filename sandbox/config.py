@@ -1,4 +1,4 @@
-"""Load worker settings before starting the subprocess."""
+"""The parent loads the sandbox settings before starting the Worker."""
 
 import json
 from pathlib import Path
@@ -35,11 +35,11 @@ DEFAULT_IMPORTS = (
 
 
 class ConfigError(ValueError):
-    """The requested sandbox configuration could not be loaded."""
+    """The configuration loader reports settings it could not load."""
 
 
 def load_config(path: Path | None) -> SandboxConfig:
-    """Use defaults for omitted settings and keep explicit empty lists."""
+    """The loader fills omitted settings and preserves explicit empty lists."""
     defaults = SandboxConfig(
         authorized_imports=list(DEFAULT_IMPORTS),
         allowed_directories=["/testbed", "/tmp/agent"],

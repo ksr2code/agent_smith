@@ -36,17 +36,17 @@ under "Milestones and gates" — that section stays authoritative.)
 | T05 | MCP SDK pin on 3.10 | A | done | merged (ac4e610, 8a9d9c7); mcp 1.30.0, both transports as committed tests |
 | T06 | Security battery, written first (red) | B | in-progress | [PR #7](https://github.com/ksr2code/agent_smith/pull/7) in review on `feat/sys-security-battery`. `make sandbox-tests-linux` collected 160 tests, all blocked at setup by missing `sandbox.config`. Parent-package case pending T07 import gate review. Keep off main until green. |
 | T07 | Worker core + attribute policy | B | in-progress | Review on `feat/sys-worker-core`. Run `make sandbox-tests TESTS=tests/test_worker_execution.py` and the Linux equivalent. Full battery awaits T08. Reference-solution regression pending. |
-| T08 | SandboxProcess (parent side) | B | todo | — |
-| T09 | Sandbox REPL CLI | B | todo | — |
+| T08 | SandboxProcess (parent side) | B | in-progress | Review on `feat/sys-sandbox-process` against `feat/sys-worker-core`. Run `make sandbox-tests TESTS=tests/test_sandbox_process.py` and `make sandbox-tests-linux`. |
+| T09 | Sandbox REPL CLI | B | in-progress | Review on `feat/sys-sandbox-cli` against `feat/sys-sandbox-process`. Run `make sandbox-tests TESTS=tests/test_sandbox_cli.py`. MCP connections follow in T12. |
 | T10 | SWE-bench tools, local mode | A (ADR-0013 clause 2) | done | merged to main (PR #6, merge 53e3ae5); 305 tests, ruff/format/mypy/flake8 clean; ADR-0009 Accepted |
-| T11 | MBPP run_tests tool | A (ADR-0013 clause 2) | in-progress | in progress on branch feat/agt-mbpp-tools (claim coordinated by the owner per ADR-0013 clause 2) |
+| T11 | MBPP run_tests tool | A (ADR-0013 clause 2) | done | merged to main (PR #8, merge 7068c93); 331 tests on the branch, ruff/format/mypy/flake8 clean |
 | T12 | MCP client manager + stubs | A | in-progress | in progress on branch feat/agt-mcp-client |
-| T13 | Tool result formatting | A | in-progress | in progress on branch feat/agt-result-format |
-| T14 | Dynamic sandbox manual | A | todo | — |
+| T13 | Tool result formatting | A | done | merged to main (PR #9, merge 6473af5); 322 tests on the branch, ruff/format/mypy/flake8 clean |
+| T14 | Dynamic sandbox manual | A | in-progress | in progress on branch feat/agt-agent-core |
 | T15 | LLM client, keys, usage | A | done | merged to main (PR #4, merge 1b70613); 72 tests, ruff/mypy clean; ADR-0006 Accepted; particle-1 slot open (shared-pool 429, follow-up) |
 | T16 | Code extractor | A | done | merged to main (PR #5, merge 74776df); 132 tests, ruff/format/mypy/flake8 clean; ADR-0004 Accepted; the same PR carried the T15 client follow-ups and the atomic solution.json write |
-| T17 | System prompts | A | todo | after T14 |
-| T18 | Agent loop + budget | A | todo | critical path |
+| T17 | System prompts | A | in-progress | in progress on branch feat/agt-agent-core |
+| T18 | Agent loop + budget | A | in-progress | in progress on branch feat/agt-agent-loop, stacked on feat/agt-agent-core |
 | T19 | MBPP CLI | A | todo | critical path |
 | T20 | MBPP harness + tuning ≥80% | A | todo | critical path |
 | T21 | SWE-bench layout ADR-0003 | A | todo | — |

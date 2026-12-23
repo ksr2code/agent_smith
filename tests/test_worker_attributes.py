@@ -1,4 +1,4 @@
-"""Test attribute checks and format templates in the test process."""
+"""The tests run Worker attribute and format checks in the test process."""
 
 from types import CodeType, ModuleType, SimpleNamespace
 
