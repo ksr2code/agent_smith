@@ -1627,6 +1627,32 @@ def test_reasoning_tokens_inside_completion_are_not_double_counted(
     assert resp.output_tokens == 200
 
 
+def test_boolean_reasoning_tokens_are_not_added(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: JSON `true` deserializes to True — an int to
+    # isinstance — and True > 0 would add 1 to a zero completion
+    # count. A boolean is not a token count: output_tokens stays 0.
+    usage = {
+        "completion_tokens": 0,
+        "completion_tokens_details": {"reasoning_tokens": True},
+    }
+    scripted = _Scripted()
+    scripted.add(200, _reply(usage=usage))
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.output_tokens == 0
+    # usage_raw stays the whole provider dict, verbatim.
+    assert resp.usage_raw["completion_tokens_details"] == {
+        "reasoning_tokens": True
+    }
+
+
 def test_usage_without_details_is_unchanged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

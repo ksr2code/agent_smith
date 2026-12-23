@@ -651,10 +651,15 @@ class LLMClient:
             details = usage.get("completion_tokens_details")
             if isinstance(details, dict):
                 reasoning = details.get("reasoning_tokens")
-                if isinstance(reasoning, int) and reasoning > output_tokens:
+                if (
+                    isinstance(reasoning, int)
+                    and not isinstance(reasoning, bool)
+                    and reasoning > output_tokens
+                ):
                     # A reasoning count larger than the completion
                     # count cannot be a subset — the provider reported
-                    # it separately (T19).
+                    # it separately (T19). A bool is not a count:
+                    # JSON `true` deserializes to True and would add 1.
                     output_tokens += reasoning
             if estimated:
                 usage_raw["estimated_fields"] = estimated
