@@ -271,16 +271,27 @@ class AgentLoop:
                         answer = ""
                         if result.status == "final":
                             answer = result.final_answer or ""
-                        if answer.strip() and self._passes_final(answer):
+                        if answer.strip():
                             sandbox_output = (
                                 result.stdout or "[final_answer] " + answer
                             )
                             if self._clock() >= task_deadline:
+                                # Expired before validation: refuse the
+                                # late answer without paying for a
+                                # validator call.
                                 loop_error = "Task deadline exceeded"
+                                ended = True
+                            elif self._passes_final(answer):
+                                if self._clock() >= task_deadline:
+                                    # The validator itself crossed the
+                                    # deadline: the answer stays late.
+                                    loop_error = "Task deadline exceeded"
+                                else:
+                                    success = True
+                                    solution = answer
+                                ended = True
                             else:
-                                success = True
-                                solution = answer
-                            ended = True
+                                body, notes = _status_body(result, answer)
                         elif result.status == "timeout" and (
                             self._clock() >= task_deadline
                         ):

@@ -321,6 +321,31 @@ def test_final_check_passing_after_the_deadline_is_refused() -> None:
     assert out.total_requests == 1
 
 
+def test_expired_deadline_refuses_the_answer_without_validation() -> None:
+    # Catches: a validator call paid for an answer past the deadline.
+    clock = _Clock(500.0)
+
+    class _RunsPastDeadline(_Sandbox):
+        """Sandbox that burns the remaining time before a final verdict."""
+
+        def execute(self, code: str, *, task_deadline: float) -> object:
+            clock.now = task_deadline + 3.0
+            return super().execute(code, task_deadline=task_deadline)
+
+    validator = _Validator([])  # any call fails the test via IndexError
+    llm = _LLM([_reply("final_answer(code)")])
+    sbx = _RunsPastDeadline([_Result("final", final_answer="late answer")])
+    out = _run(llm, sbx, final_validator=validator, clock=clock)
+    assert validator.received == []
+    assert out.error == "Task deadline exceeded"
+    assert out.success is False
+    assert out.solution == ""
+    assert len(out.steps) == 1
+    assert out.steps[0].sandbox_input == "final_answer(code)"
+    assert out.steps[0].sandbox_output == "[final_answer] late answer"
+    assert out.total_requests == 1
+
+
 def test_iteration_limit_stops_before_the_extra_call() -> None:
     # Catches: an extra model call after the iteration limit.
     llm = _LLM([_reply("print(1)"), _reply("print(2)")])
