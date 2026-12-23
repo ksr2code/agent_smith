@@ -168,6 +168,46 @@ def test_optional_without_default_is_omittable_not_none() -> None:
     )
 
 
+def test_parameters_after_an_omitted_slot_render_keyword_only() -> None:
+    # Catches: an omitted slot shifting the advertised positional
+    # arguments (the Worker binds positionals in property order).
+    tool = _run_tests(
+        {"region": {"type": "string"}, "item": {"type": "integer"}},
+        ["item"],
+        ("region", "item"),
+    )
+    manual = _manual([tool])
+    lines = manual.splitlines()
+    assert (
+        "- `run_tests(item=...)` — Run a shell command and return its"
+        " output. (MCP `run-tests`)" in lines
+    )
+    assert "  - region: str (optional — omit it; do not pass None)" in lines
+    assert "`run_tests(item)`" not in manual
+
+
+def test_defaulted_parameters_after_an_omission_render_keyword_only() -> None:
+    # Catches: a defaulted parameter reverting to its positional shorthand
+    # once an earlier slot was omitted from the signature.
+    tool = _run_tests(
+        {
+            "region": {"type": "string"},
+            "item": {"type": "integer"},
+            "count": {"type": "integer", "default": 5},
+        },
+        ["item"],
+        ("region", "item", "count"),
+    )
+    manual = _manual([tool])
+    lines = manual.splitlines()
+    assert (
+        "- `run_tests(item=..., count=...)` — Run a shell command and"
+        " return its output. (MCP `run-tests`)" in lines
+    )
+    assert "`run_tests(item=..., count=5)`" not in manual
+    assert "count=5" not in manual
+
+
 def test_required_parameter_renders_bare() -> None:
     # Catches: required parameters gaining a spurious default.
     tool = _run_tests({"code": {"type": "string"}}, ["code"], ("code",))
