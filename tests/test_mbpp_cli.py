@@ -381,6 +381,31 @@ def test_missing_task_file_exits_one(
     assert not output.exists()
 
 
+def test_impossible_limits_exit_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Catches: limits the Budget rejects (agent/limits.py) spawning a
+    # server before the config is refused — exit 1, no server at all.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path, max_time_seconds=1)
+    output = tmp_path / "solution.json"
+    server_calls: list[str] = []
+
+    def tripwire() -> str:
+        server_calls.append("called")
+        return f"{sys.executable} {tmp_path / 'missing.py'}"
+
+    monkeypatch.setattr(agent_mbpp, "server_command", tripwire)
+    monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class([], []))
+    code = agent_mbpp.main(_argv(tmp_path, output, models_file))
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "limits" in captured.err
+    assert server_calls == []
+
+
 def test_bad_arguments_exit_two() -> None:
     # Catches: usage errors swallowed as handled outcomes.
     with pytest.raises(SystemExit) as excinfo:

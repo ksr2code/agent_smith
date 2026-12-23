@@ -289,6 +289,18 @@ def main(argv: list[str] | None = None) -> int:
     limits: dict[str, Any] = dict(config["limits"]["mbpp"])
     if args.max_iterations is not None:
         limits["max_iterations"] = args.max_iterations
+    # A throwaway Budget rejects limits that could only fail inside
+    # the run — before any server starts. The REAL Budget stays where
+    # the plan puts it: immediately before loop.run (the deadline).
+    try:
+        Budget(
+            limits["max_iterations"],
+            limits["max_input_tokens"],
+            limits["max_output_tokens"],
+            limits["max_time_seconds"],
+        )
+    except ValueError as exc:
+        return _fail(f"impossible limits in {config_path}: {exc}")
 
     try:
         run_task(
