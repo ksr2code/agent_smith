@@ -296,15 +296,22 @@ def test_teardown_failure_preserves_the_artifact(
             return []
 
         def close(self) -> None:
+            # The save happens BEFORE teardown: at the moment close()
+            # starts, the artifact must already be on disk.
+            teardown_seen["artifact_saved"] = output.exists()
             raise RuntimeError("close exploded")
 
     _write_task(tmp_path)
     models_file = _write_models(tmp_path)
     output = tmp_path / "solution.json"
+    teardown_seen: dict[str, bool] = {}
     monkeypatch.setattr(agent_mbpp, "MCPClientManager", RaisingCloseManager)
     monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class([], []))
     code = agent_mbpp.main(_argv(tmp_path, output, models_file))
     assert code == 0
+    # Order check: close() recorded whether the artifact was already
+    # on disk when teardown began (the save precedes the teardown).
+    assert teardown_seen["artifact_saved"] is True
     sol = _load(output)
     assert sol.success is False
     assert sol.error is not None
