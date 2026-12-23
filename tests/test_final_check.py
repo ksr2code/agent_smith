@@ -73,10 +73,24 @@ def test_masked_import_is_caught() -> None:
     # satisfy an import the answer never made.
     validator = _validator([], ["assert f() == 2"])
     answer = "def f(): return math.sqrt(4)"
+    # The double call pins that the model's own namespace is never
+    # involved: both calls are vetoed. That each check runs in a
+    # fresh sandbox is pinned by
+    # test_fresh_namespace_cannot_mask_a_missing_import.
     assert validator(answer) is False
-    # Each check runs in a fresh sandbox: the second call still sees
-    # the missing import, not a namespace left by the first call.
     assert validator(answer) is False
+
+
+def test_fresh_namespace_cannot_mask_a_missing_import() -> None:
+    # Catches: a reused validation sandbox letting a later answer
+    # pass on an earlier answer's leftover import.
+    passing = "import math\n\n\ndef f():\n    return math.sqrt(4)\n"
+    masked = "def f():\n    return math.sqrt(4)\n"
+    validator = _validator([], ["assert f() == 2"])
+    assert validator(passing) is True
+    # With a reused sandbox, the math bound by the first call would
+    # let the second call pass too; a fresh namespace vetoes it.
+    assert validator(masked) is False
 
 
 def test_answer_is_validated_verbatim(
