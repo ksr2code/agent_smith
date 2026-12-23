@@ -16,7 +16,7 @@ JsonObject: TypeAlias = dict[str, JsonValue]
 
 
 def derive_python_name(name: str) -> str:
-    """Convert an MCP server tool name to a Python function name."""
+    """The parent and Worker map an MCP tool name to a Python name."""
     candidate = re.sub(r"[^a-zA-Z0-9_]", "_", name)
     # Keep final_answer available for the worker's own submit function.
     if candidate == "final_answer":
@@ -35,7 +35,7 @@ class _ToolModel(BaseModel):
 
 
 class ToolInfo(_ToolModel):
-    """Describe a tool and keep the parameter order from the MCP server."""
+    """The MCP client records the server tool and its parameter order."""
 
     name: str
     python_name: str
@@ -55,13 +55,13 @@ class ToolInfo(_ToolModel):
 
 
 class ToolArguments(_ToolModel):
-    """Values supplied for one tool call."""
+    """The Worker supplies these argument values for one tool call."""
 
     values: JsonObject
 
 
 class ToolReply(_ToolModel):
-    """The tool's text and whether the call failed."""
+    """The dispatcher gives the parent the tool text and failure status."""
 
     is_error: bool
     text: str
@@ -73,6 +73,6 @@ class ToolDispatcher(Protocol):
     def call(
         self, name: str, arguments: ToolArguments, *, deadline: float
     ) -> ToolReply:
-        """Use the absolute deadline supplied by the caller."""
+        """The parent gives the dispatcher an absolute task deadline."""
         # ... marks the missing body. Each dispatcher implements call().
         ...

@@ -1,4 +1,4 @@
-"""Check the tool data shared by the parent and worker."""
+"""The tests check the tool data the parent and Worker share."""
 
 import pytest
 from pydantic import ValidationError
