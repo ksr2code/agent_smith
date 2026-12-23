@@ -1,0 +1,164 @@
+"""Tests for the final validator (T19): grader-exact assembly, a
+fresh sandbox per check, and the veto rule (accept only on status
+"ok"; never veto on an expired deadline, SandboxError or a sandbox
+that fails to start).
+"""
+
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+
+import pytest
+
+import agent.final_check
+from agent.final_check import build_final_validator
+from contracts import ToolDispatcher, ToolInfo
+from mcp_tools_mbpp import _assemble
+from models import SandboxConfig
+from sandbox.config import load_config
+from sandbox.process import ExecutionResult, SandboxError, SandboxProcess
+
+
+def _validator(
+    test_imports: list[str], test_list: list[str]
+) -> Callable[[str], bool]:
+    """A validator with the default config and a 60 s deadline."""
+    return build_final_validator(
+        load_config(None), test_imports, test_list, time.monotonic() + 60
+    )
+
+
+def _recording() -> tuple[
+    type[SandboxProcess], list[SandboxProcess], list[str]
+]:
+    """A SandboxProcess subclass recording its instances and the code
+    of every execute() call."""
+    built: list[SandboxProcess] = []
+    seen: list[str] = []
+
+    class Recording(SandboxProcess):
+        def __init__(
+            self,
+            cfg: SandboxConfig,
+            tools: list[ToolInfo],
+            tool_dispatch: ToolDispatcher,
+        ) -> None:
+            built.append(self)
+            super().__init__(cfg, tools, tool_dispatch)
+
+        def execute(
+            self, code: str, *, task_deadline: float
+        ) -> ExecutionResult:
+            seen.append(code)
+            return super().execute(code, task_deadline=task_deadline)
+
+    return Recording, built, seen
+
+
+def test_correct_answer_is_accepted() -> None:
+    # Catches: a validator that vetoes a passing fresh run.
+    validator = _validator([], ["assert add(1, 2) == 3"])
+    assert validator("def add(a, b): return a + b") is True
+
+
+def test_wrong_answer_is_vetoed() -> None:
+    # Catches: a validator that accepts a failing fresh run.
+    validator = _validator([], ["assert add(1, 2) == 3"])
+    assert validator("def add(a, b): return a - b") is False
+
+
+def test_masked_import_is_caught() -> None:
+    # Catches: a persistent sandbox letting the model's own namespace
+    # satisfy an import the answer never made.
+    validator = _validator([], ["assert f() == 2"])
+    answer = "def f(): return math.sqrt(4)"
+    assert validator(answer) is False
+    # Each check runs in a fresh sandbox: the second call still sees
+    # the missing import, not a namespace left by the first call.
+    assert validator(answer) is False
+
+
+def test_answer_is_validated_verbatim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: trimming surrounding blank lines or stripping a leaked
+    # fence before the grader-order run.
+    answer = "\n\ndef f(): return 1\n"
+    tests = ["assert f() == 1"]
+    cls, _built, seen = _recording()
+    monkeypatch.setattr(agent.final_check, "SandboxProcess", cls)
+    validator = _validator([], tests)
+    assert validator(answer) is True
+    assert seen == [_assemble(answer, [], tests)]
+
+
+def test_empty_test_imports_assemble_no_imports_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: an imports block injected between code and tests when
+    # the task carries no test_imports (e.g. cache/mbpp_11.json).
+    code = "def add(a, b): return a + b"
+    tests = ["assert add(1, 2) == 3"]
+    cls, _built, seen = _recording()
+    monkeypatch.setattr(agent.final_check, "SandboxProcess", cls)
+    validator = _validator([], tests)
+    assert validator(code) is True
+    assert seen == [code + "\n" + tests[0] + "\n"]
+
+
+def test_timeout_is_vetoed() -> None:
+    # Catches: a hanging answer accepted instead of vetoed.
+    validator = build_final_validator(
+        load_config(None), [], [], time.monotonic() + 1
+    )
+    started = time.monotonic()
+    accepted = validator("while True: pass\n")
+    elapsed = time.monotonic() - started
+    assert accepted is False
+    assert elapsed < 3.0
+
+
+def test_expired_deadline_never_executes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: sandbox work started after the budget's deadline.
+    cls, built, seen = _recording()
+    monkeypatch.setattr(agent.final_check, "SandboxProcess", cls)
+    validator = build_final_validator(
+        load_config(None), [], ["assert f() == 1"], time.monotonic() - 1
+    )
+    assert validator("def f(): return 1") is True
+    assert built == []
+    assert seen == []
+
+
+def test_sandbox_start_failure_does_not_veto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: an infrastructure failure misread as a wrong answer.
+    def broken_start(self: SandboxProcess) -> None:
+        raise SandboxError("worker did not start")
+
+    monkeypatch.setattr(SandboxProcess, "start", broken_start)
+    validator = _validator([], ["assert f() == 1"])
+    assert validator("def f(): return 1") is True
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="ps sweep")
+def test_no_worker_left_after_each_check() -> None:
+    # Catches: a validation sandbox surviving its shutdown.
+    validator = _validator([], ["assert add(1, 2) == 3"])
+    for _ in range(2):
+        assert validator("def add(a, b): return a + b") is True
+        listing = subprocess.run(
+            ["ps", "-eo", "args"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        # A failed ps must fail the test, not read as "no worker".
+        assert listing.returncode == 0
+        assert "sandbox.worker" not in listing.stdout, (
+            "a validation worker survived its shutdown"
+        )
