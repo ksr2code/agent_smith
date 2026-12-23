@@ -1489,3 +1489,159 @@ def test_content_list_without_text_parts_is_empty(
     )
     resp = client.generate(_MESSAGES, "zephyr")
     assert resp.text == ""
+
+
+def test_provider_url_overrides_every_provider_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: an override reaching only the primary provider
+    # (EVERY provider's endpoint is replaced; names, aliases and key
+    # rings stay as configured).
+    override = "https://proxy.example/v1"
+    models = {
+        "providers": [
+            {
+                "name": "prov_a",
+                "api_url": _A_URL,
+                "keys_env": ["T15_KEY_A1", "T15_KEY_A2"],
+            },
+            {
+                "name": "prov_b",
+                "api_url": _B_URL,
+                "keys_env": ["T15_KEY_B1", "T15_KEY_B2"],
+            },
+        ],
+        "models": [
+            {"canonical": "alpha", "providers": {"prov_a": "a/alpha"}},
+            {"canonical": "beta", "providers": {"prov_b": "b/beta"}},
+        ],
+        "limits": {},
+    }
+    scripted = _Scripted()
+    scripted.add(200, _reply())
+    scripted.add(200, _reply())
+    seen: list[str] = []
+    real_handler = scripted.handler
+
+    def handler_recording(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return real_handler(request)
+
+    scripted.handler = handler_recording  # type: ignore[method-assign]
+    client = _client(
+        scripted,
+        models,
+        monkeypatch,
+        {
+            "T15_KEY_A1": "sk-a1",
+            "T15_KEY_A2": "sk-a2",
+            "T15_KEY_B1": "sk-b1",
+            "T15_KEY_B2": "sk-b2",
+        },
+        provider_url=override,
+    )
+    first = client.generate(_MESSAGES, "alpha")
+    second = client.generate(_MESSAGES, "beta")
+    assert seen == [
+        f"{override}/chat/completions",
+        f"{override}/chat/completions",
+    ]
+    assert first.api_url == override
+    assert second.api_url == override
+    assert scripted.bodies[0]["model"] == "a/alpha"  # aliases unchanged
+    assert scripted.bodies[1]["model"] == "b/beta"
+    assert scripted.auths == ["Bearer sk-a1", "Bearer sk-b1"]  # rings
+
+
+def test_provider_url_trailing_slash_is_normalized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: a trailing slash in the override doubling the
+    # path separator (exactly one /chat/completions append).
+    scripted = _Scripted()
+    scripted.add(200, _reply())
+    seen: list[str] = []
+    real_handler = scripted.handler
+
+    def handler_recording(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return real_handler(request)
+
+    scripted.handler = handler_recording  # type: ignore[method-assign]
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+        provider_url="https://x/v1/",
+    )
+    client.generate(_MESSAGES, "zephyr")
+    assert seen == ["https://x/v1/chat/completions"]
+
+
+def test_reasoning_tokens_reported_separately_are_included(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A reasoning count LARGER than completion_tokens cannot be a
+    # subset — the provider reported it separately; it counts in.
+    usage = {
+        "completion_tokens": 50,
+        "completion_tokens_details": {"reasoning_tokens": 120},
+    }
+    scripted = _Scripted()
+    scripted.add(200, _reply(usage=usage))
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.output_tokens == 170
+    # usage_raw stays the whole provider dict (the rule adds no key).
+    assert resp.usage_raw == {
+        "completion_tokens": 50,
+        "completion_tokens_details": {"reasoning_tokens": 120},
+        "estimated_fields": ["prompt_tokens"],
+    }
+
+
+def test_reasoning_tokens_inside_completion_are_not_double_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: adding the reasoning detail on top although it is
+    # a subset of the reported completion count.
+    usage = {
+        "completion_tokens": 200,
+        "completion_tokens_details": {"reasoning_tokens": 120},
+    }
+    scripted = _Scripted()
+    scripted.add(200, _reply(usage=usage))
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.output_tokens == 200
+
+
+def test_usage_without_details_is_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: the no-details payload drifting into the new rule
+    # (plain counts stay verbatim, nothing added).
+    usage = {"prompt_tokens": 100, "completion_tokens": 50}
+    scripted = _Scripted()
+    scripted.add(200, _reply(usage=usage))
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.input_tokens == 100
+    assert resp.output_tokens == 50
+    assert resp.usage_raw == usage

@@ -20,7 +20,7 @@ import os
 import time
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -151,6 +151,7 @@ class LLMClient:
         sleep: Callable[[float], None] | None = None,
         min_request_interval_s: float = 4.0,
         clock: Callable[[], float] | None = None,
+        provider_url: str | None = None,
     ) -> None:
         self._backoff_s = backoff_s
         self._sleep = sleep if sleep is not None else time.sleep
@@ -167,6 +168,14 @@ class LLMClient:
         if env_file.is_file():
             self._env_file_values = _parse_env_file(env_file)
         self._providers = self._build_providers(models_json)
+        if provider_url is not None:
+            # T19 (--provider-url): point EVERY provider at one
+            # endpoint; names, model aliases and key rings stay as
+            # configured, and LLMResponse.api_url reports the override.
+            self._providers = [
+                replace(provider, api_url=provider_url)
+                for provider in self._providers
+            ]
         self.rings: dict[str, KeyRing] = {
             provider.name: provider.ring for provider in self._providers
         }
@@ -617,8 +626,9 @@ class LLMClient:
         text = _content_text(content)
         usage = payload.get("usage")
         if isinstance(usage, dict) and usage:
-            # Top-level counts only: detail fields (reasoning, cache)
-            # are subsets and are never added on top. A MISSING count
+            # Top-level counts: cache detail fields are subsets and are
+            # never added on top, and a reasoning detail is added only
+            # when it cannot be a subset (rule below). A MISSING count
             # is estimated at chars/4 and named in estimated_fields; a
             # PRESENT count (even a literal 0) stays verbatim, so
             # under-reporting stays visible to sanity_check_usage.
@@ -638,6 +648,14 @@ class LLMClient:
                 output_tokens = _as_int(
                     completion, "completion_tokens", provider.name
                 )
+            details = usage.get("completion_tokens_details")
+            if isinstance(details, dict):
+                reasoning = details.get("reasoning_tokens")
+                if isinstance(reasoning, int) and reasoning > output_tokens:
+                    # A reasoning count larger than the completion
+                    # count cannot be a subset — the provider reported
+                    # it separately (T19).
+                    output_tokens += reasoning
             if estimated:
                 usage_raw["estimated_fields"] = estimated
         else:
