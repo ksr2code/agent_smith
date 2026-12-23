@@ -71,6 +71,15 @@ def _done_result() -> CallToolResult:
     )
 
 
+def _big_result(n_blocks: int) -> CallToolResult:
+    """A multiline result well over the 8,000-char cap, trailing \\n."""
+    text = "".join(f"line {i:04d}\n" for i in range(1_000))
+    return CallToolResult(
+        content=[TextContent(type="text", text=text) for _ in range(n_blocks)],
+        isError=False,
+    )
+
+
 def test_two_wire_names_with_one_python_name_fail_closed() -> None:
     with pytest.raises(ValueError) as err:
         ToolDispatcher(FakeManager(), [_tool("a-b"), _tool("a.b")])
@@ -215,6 +224,26 @@ def test_success_maps_the_result_through_format_tool_result() -> None:
     assert fake.calls == [
         ("read-item", {"x": "1"}, pytest.approx(7.5, abs=0.5))
     ]
+
+
+@pytest.mark.parametrize("n_blocks", [1, 3])
+def test_large_results_are_delivered_uncapped(n_blocks: int) -> None:
+    # Guest-fed tool values are uncapped on the dispatch path
+    # (docs/protocol.md §5): get_patch() needs the complete body,
+    # trailing newline included, or the parent must error instead.
+    result = _big_result(n_blocks)
+    texts = [block.text for block in result.content]
+    expected = "\n".join(texts)
+    assert len(expected) > 8_000
+    assert expected.endswith("\n")
+    fake = FakeManager(result=result)
+    dispatcher = ToolDispatcher(fake, [_read_tool()])
+    reply = dispatcher.call(
+        "read-item",
+        ToolArguments(values={"x": "1"}),
+        deadline=time.monotonic() + LATER,
+    )
+    assert reply == ToolReply(is_error=False, text=expected)
 
 
 def test_expired_deadline_returns_an_error_without_calling() -> None:
