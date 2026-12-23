@@ -30,7 +30,7 @@ def _blocked_module(value: object) -> bool:
 
 
 class SafeModuleProxy:
-    """Expose allowed module members and wrap nested modules."""
+    """The proxy exposes allowed members to Python code in the Worker."""
 
     __slots__ = ("_is_module_allowed", "_module")
 

@@ -13,11 +13,11 @@ from sandbox.config import load_config
 
 
 class ProtocolError(Exception):
-    """End the worker session if a message fails a protocol check."""
+    """The Worker raises this error when a message fails a protocol check."""
 
 
 class _Message(BaseModel):
-    """Require a version and message type, using strict field checks."""
+    """The Worker validates the version, type and fields of each message."""
 
     model_config = ConfigDict(strict=True, extra="forbid")
     v: int
@@ -25,7 +25,7 @@ class _Message(BaseModel):
 
 
 class Tool(BaseModel):
-    """Describe one tool in the tool list carried by Init."""
+    """The parent sends this description of one tool to the Worker."""
 
     model_config = ConfigDict(strict=True, extra="forbid")
     name: str
@@ -44,7 +44,7 @@ class Init(_Message):
     tools: list[Tool]
 
     def settings(self) -> SandboxConfig:
-        """Fill omitted settings from the project's default configuration."""
+        """The Worker fills omitted parent settings with project defaults."""
         defaults = load_config(None).model_dump()
         if self.config.keys() - defaults.keys():
             raise ProtocolError("unknown sandbox setting")
@@ -54,7 +54,7 @@ class Init(_Message):
 
 
 class Execute(_Message):
-    """Request from the parent with code for the worker and its exec_id."""
+    """The parent sends the Worker Python code and its execution ID."""
 
     type: Literal["exec"]
     exec_id: int
@@ -75,7 +75,7 @@ class _Reply(_Message):
 
 
 def receive() -> dict[str, Any]:
-    """Read one complete message before acting on it."""
+    """The Worker reads one complete message from the parent's pipe."""
     line = sys.stdin.buffer.readline()
     if not line.endswith(b"\n"):
         raise ProtocolError("incomplete worker message")
@@ -93,7 +93,7 @@ def receive() -> dict[str, Any]:
 
 
 def send(kind: str, **fields: Any) -> None:
-    """Write one JSON line to the worker's original stdout and flush it.
+    """The Worker sends the parent a JSON line on its original stdout.
 
     For example, print(7) reaches the parent as a stdout message with "7".
     """
@@ -105,9 +105,9 @@ def send(kind: str, **fields: Any) -> None:
 
 
 class ToolCalls:
-    """Send tool requests from the worker subprocess to the parent.
+    """The Worker sends the parent tool requests and matches replies.
 
-    Receive the parent's replies in the worker and match them by ID.
+    The Worker uses execution and call IDs to match the parent's replies.
     """
 
     def __init__(self) -> None:
@@ -116,7 +116,7 @@ class ToolCalls:
         self.failed = False
 
     def make_tool_proxy(self, tool: Tool) -> Callable[..., str]:
-        """Return a function that sends a tool request and reads the reply."""
+        """The Worker builds a tool function that calls through the parent."""
 
         def call(*args: Any, **kwargs: Any) -> str:
             if self.failed:
@@ -153,9 +153,9 @@ class ToolCalls:
         return call
 
     def build(self, tools: list[Tool]) -> dict[str, Callable[..., str]]:
-        """Return a dictionary of Python tool names and callable functions.
+        """The Worker builds Python tool functions from the parent's tool list.
 
-        When called, each function sends a tool request and receives a reply.
+        Each function sends its request to the parent and reads the reply.
         """
         functions = {}
         for tool in tools:
