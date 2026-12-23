@@ -107,9 +107,14 @@ def _read_lines(
                 if index < len(chunks) - 1:
                     enqueue(bytes(partial_line) + b"\n")
                     partial_line.clear()
+    except (OSError, ValueError) as exc:
+        # The main thread must see the read failure before the EOF marker.
+        enqueue(SandboxError(f"failed to read worker stdout: {exc}"))
     finally:
-        # Close the pipe and tell the parent that reading has ended.
-        stdout.close()
+        try:
+            stdout.close()
+        except OSError as exc:
+            enqueue(SandboxError(f"failed to close worker stdout: {exc}"))
         enqueue(b"")
 
 
@@ -405,10 +410,13 @@ class SandboxProcess:
             reply = self._dispatch.call(
                 name, arguments, deadline=task_deadline
             )
-        except (KeyboardInterrupt, SystemExit):
-            # The parent's tool call ended early due to an interrupt or exit.
-            # Stop the Worker while it is still waiting for the tool reply.
-            self._stop()
+        except (KeyboardInterrupt, SystemExit) as interrupt:
+            # Stop the Worker waiting for a reply. If cleanup fails, the
+            # CLI or agent must still receive the original interrupt.
+            try:
+                self._stop()
+            except Exception as cleanup:
+                raise interrupt from cleanup
             raise
         except Exception as exc:  # noqa: BLE001
             # Report any dispatcher failure as a tool error to the worker.
@@ -483,13 +491,19 @@ class SandboxProcess:
             raise SandboxError("invalid exit code field")
 
         if status == "keyboard_interrupt":
-            raise KeyboardInterrupt
-        if status == "system_exit":
+            interrupt: KeyboardInterrupt | SystemExit = KeyboardInterrupt()
+        elif status == "system_exit":
             exit_code = message["exit_code"]
             if type(exit_code) not in (int, str, type(None)):
                 raise SandboxError("invalid exit code")
-            raise SystemExit(exit_code)
-        return ExecutionResult(status, stdout, error, answer)
+            interrupt = SystemExit(exit_code)
+        else:
+            return ExecutionResult(status, stdout, error, answer)
+
+        # The parent saves what the Worker printed before the interrupt
+        # or exit in interrupt.stdout for the CLI or agent to read.
+        interrupt.stdout = stdout  # type: ignore[union-attr]
+        raise interrupt
 
     def shutdown(self) -> None:
         """The parent asks the Worker to exit and cleans up its resources."""

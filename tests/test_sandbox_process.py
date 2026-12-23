@@ -597,10 +597,87 @@ input()
         parent.shutdown()
 
 
-def test_invalid_dispatch_reply() -> None:
-    # A bad dispatcher must not leave the worker waiting for a tool reply.
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_worker_interrupt_preserves_output(
+    interrupt: type[BaseException],
+) -> None:
+    # The parent must pass the Worker's earlier prints to the CLI or agent.
+    parent = SandboxProcess(load_config(None), [], Mock())
+    try:
+        with pytest.raises(interrupt) as caught:
+            parent.execute(
+                f"print('before')\nraise {interrupt.__name__}(3)",
+                task_deadline=time.monotonic() + 10,
+            )
+        assert caught.value.stdout == "before\n"
+        if isinstance(caught.value, SystemExit):
+            assert caught.value.code == 3
+    finally:
+        parent.shutdown()
+
+
+def test_reader_failure_preserves_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Break the parent's read end after the first print. A timeout would
+    # incorrectly blame the Worker for the parent's pipe failure.
+    parent = SandboxProcess(load_config(None), [], Mock())
+    parent.start()
+    try:
+        child = parent._proc
+        assert child is not None and child.stdout is not None
+        pipe = child.stdout
+        decode = parent._decode_event
+
+        def break_pipe(line: bytes) -> dict[str, Any]:
+            message = decode(line)
+            if message["type"] == "stdout":
+                pipe.close()
+            return message
+
+        with monkeypatch.context() as patch:
+            patch.setattr(parent, "_decode_event", break_pipe)
+            with pytest.raises(
+                SandboxError, match="read worker stdout"
+            ) as err:
+                parent.execute(
+                    "print('before', end='')\nwhile True: pass",
+                    task_deadline=time.monotonic() + 3,
+                )
+            assert err.value.stdout == "before"
+        assert child.poll() is not None
+        assert parent._reader is None
+    finally:
+        parent.shutdown()
+
+
+def test_reader_close_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The reader must report a failed close before it queues EOF.
+    parent = SandboxProcess(load_config(None), [], Mock())
+    parent.start()
+    try:
+        child = parent._proc
+        assert child is not None and child.stdout is not None
+        close = child.stdout.close
+
+        def failed_close() -> None:
+            close()
+            raise OSError("close failed")
+
+        monkeypatch.setattr(child.stdout, "close", failed_close)
+        parent._send(time.monotonic() + 5, "shutdown")
+        with pytest.raises(SandboxError, match="close worker stdout"):
+            parent._receive(time.monotonic() + 5)
+        assert parent._receive(time.monotonic() + 5) == b""
+    finally:
+        parent.shutdown()
+
+
+@pytest.mark.parametrize("reply", [None, "invalid"])
+def test_invalid_dispatch_reply(reply: str | None) -> None:
+    # The parent must reject both missing replies and plain strings.
     dispatch = Mock()
-    dispatch.call.return_value = None
+    dispatch.call.return_value = reply
     parent = _tool_parent(dispatch)
     try:
         deadline = time.monotonic() + 10
@@ -631,6 +708,34 @@ def test_dispatch_interrupt(interrupt: BaseException) -> None:
             parent.execute("print(7)", task_deadline=deadline).stdout == "7\n"
         )
     finally:
+        parent.shutdown()
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt(), SystemExit(3)])
+def test_dispatch_interrupt_survives_cleanup_failure(
+    monkeypatch: pytest.MonkeyPatch, interrupt: BaseException
+) -> None:
+    # When the Worker requests read_item(1), the mock dispatcher raises
+    # KeyboardInterrupt in one test run and SystemExit(3) in the other.
+    dispatch = Mock()
+    dispatch.call.side_effect = interrupt
+    parent = _tool_parent(dispatch)
+    failure = OSError("stop failed")
+    try:
+        with monkeypatch.context() as patch:
+            # The parent then tries to stop the waiting Worker.
+            # This replacement makes _stop() raise a second error, OSError.
+            patch.setattr(parent, "_stop", Mock(side_effect=failure))
+            with pytest.raises(type(interrupt)) as caught:
+                parent.execute(
+                    "read_item(1)", task_deadline=time.monotonic() + 10
+                )
+            # pytest must catch the exact interrupt the dispatcher raised.
+            assert caught.value is interrupt
+            # The parent attaches the OSError so pytest can inspect it too.
+            assert caught.value.__cause__ is failure
+    finally:
+        # The patch has ended, so shutdown() uses the real _stop().
         parent.shutdown()
 
 
