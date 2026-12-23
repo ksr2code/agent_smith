@@ -2,6 +2,7 @@
 
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -12,6 +13,7 @@ from mcp_client.dispatcher import ToolDispatcher
 from mcp_client.manager import MCPClientError, MCPClientManager
 
 LATER = 60.0
+HELLO = Path(__file__).resolve().parent / "fixtures" / "hello_server.py"
 
 
 class FakeManager:
@@ -152,6 +154,55 @@ def test_error_replies_never_carry_the_tool_error_tag() -> None:
         assert not reply.text.startswith("[TOOL ERROR]")
 
 
+def test_required_is_honoured_without_properties() -> None:
+    # A schema may carry only `required` — the check must not depend
+    # on `properties` existing.
+    fake = FakeManager(result=_done_result())
+    tool = ToolInfo(
+        name="bare",
+        python_name=derive_python_name("bare"),
+        description="",
+        input_schema={"type": "object", "required": ["x"]},
+        parameter_order=("x",),
+    )
+    dispatcher = ToolDispatcher(fake, [tool])
+    reply = dispatcher.call(
+        "bare", ToolArguments(values={}), deadline=time.monotonic() + LATER
+    )
+    assert reply == ToolReply(
+        is_error=True, text="missing required argument(s): x"
+    )
+    assert fake.calls == []
+    ok = dispatcher.call(
+        "bare",
+        ToolArguments(values={"x": "1", "extra": 2}),
+        deadline=time.monotonic() + LATER,
+    )
+    assert ok.is_error is False  # no properties: extra keys accepted
+    assert len(fake.calls) == 1
+
+
+def test_non_string_required_entries_are_ignored() -> None:
+    # Only str entries can match str keys; mixed entries must not
+    # TypeError in sorted().
+    fake = FakeManager(result=_done_result())
+    tool = ToolInfo(
+        name="odd-required",
+        python_name=derive_python_name("odd-required"),
+        description="",
+        input_schema={"type": "object", "required": ["x", 1, None]},
+        parameter_order=("x",),
+    )
+    dispatcher = ToolDispatcher(fake, [tool])
+    reply = dispatcher.call(
+        "odd-required",
+        ToolArguments(values={"x": "1"}),
+        deadline=time.monotonic() + LATER,
+    )
+    assert reply.is_error is False
+    assert len(fake.calls) == 1
+
+
 def test_success_maps_the_result_through_format_tool_result() -> None:
     fake = FakeManager(result=_done_result())
     dispatcher = ToolDispatcher(fake, [_read_tool()])
@@ -240,9 +291,7 @@ def test_dispatcher_round_trips_hello_over_stdio() -> None:
     """The real manager over stdio: discover, construct, dispatch add."""
     manager = MCPClientManager()
     try:
-        manager.connect_stdio(
-            f"{sys.executable} tests/fixtures/hello_server.py"
-        )
+        manager.connect_stdio(f"{sys.executable} {HELLO}")
         tools = manager.list_tools()
         dispatcher = ToolDispatcher(manager, tools)
         reply = dispatcher.call(
