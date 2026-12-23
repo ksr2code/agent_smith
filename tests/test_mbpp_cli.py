@@ -15,6 +15,7 @@ from agent.task_prompt import build_mbpp_task_prompt
 from llm.client import LLMResponse
 from mcp_client.manager import MCPClientError
 from models import MBPPTaskInput, SolutionOutput
+from sandbox.config import load_config
 from sandbox.process import SandboxProcess
 
 API_URL = "https://example.test/v1"
@@ -30,6 +31,15 @@ TASK = {
     "test_list": ["assert add(1, 2) == 3", "assert add(2, 3) == 5"],
 }
 TESTS = TASK["test_list"]
+
+SWE_TASK = {
+    "instance_id": "sympy__sympy-23534",
+    "problem_statement": "The derivative is wrong for x = 0.",
+    "docker_image": (
+        "swebench/sweb.eval.x86_64.sympy_1776_sympy-23534:latest"
+    ),
+    "eval_script": "echo run-tests",
+}
 
 
 def _response(text: str) -> LLMResponse:
@@ -500,3 +510,198 @@ def test_provider_url_reaches_the_client(
     code = agent_mbpp.main(_argv(tmp_path, output, models_file))
     assert code == 0
     assert init_log == [{"provider_url": None}]
+
+
+def _no_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tripwire: server_command() must never run for an input error."""
+    monkeypatch.setattr(
+        agent_mbpp,
+        "server_command",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("server started before inputs were validated")
+        ),
+    )
+
+
+def test_swebench_task_file_exits_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Catches: a SWE-bench dump accepted by the MBPP CLI — the
+    # instance_id dispatch is refused before any server starts.
+    swe_path = tmp_path / "swe_task.json"
+    swe_path.write_text(json.dumps(SWE_TASK), encoding="utf-8")
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    _no_server(monkeypatch)
+    monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class([], []))
+    code = agent_mbpp.main(
+        _argv(tmp_path, output, models_file, "--task-file", str(swe_path))
+    )
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "not an MBPP task" in captured.err
+    assert not output.exists()
+
+
+def test_unknown_model_exits_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Catches: a name outside the config's models reaching the client
+    # or the run — refused before any server starts.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    _no_server(monkeypatch)
+    monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class([], []))
+    code = agent_mbpp.main(
+        _argv(tmp_path, output, models_file, "--model-name", "no-such-model")
+    )
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "unknown model 'no-such-model'" in captured.err
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("payload", "why"),
+    [
+        ([], "models config must be a JSON object"),
+        (
+            {"models": [], "providers": [], "limits": {}},
+            "limits.mbpp must be present",
+        ),
+        (
+            {
+                "models": [{"canonical": MODEL_NAME, "providers": {}}],
+                "providers": [],
+                "limits": {
+                    "mbpp": {
+                        "max_iterations": "five",
+                        "max_input_tokens": 6000,
+                        "max_output_tokens": 1500,
+                        "max_time_seconds": 120.0,
+                    }
+                },
+            },
+            "limits.mbpp.max_iterations must be a number",
+        ),
+    ],
+    ids=["not-an-object", "missing-limits-mbpp", "non-numeric-limit"],
+)
+def test_invalid_models_config_exits_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    payload: object,
+    why: str,
+) -> None:
+    # Catches: a malformed models config reaching the run — each shape
+    # is refused before any server starts.
+    _write_task(tmp_path)
+    bad = tmp_path / "models_bad.json"
+    bad.write_text(json.dumps(payload), encoding="utf-8")
+    output = tmp_path / "solution.json"
+    _no_server(monkeypatch)
+    monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class([], []))
+    code = agent_mbpp.main(_argv(tmp_path, output, bad))
+    assert code == 1, why
+    captured = capsys.readouterr()
+    assert "models config" in captured.err
+    assert not output.exists()
+
+
+def test_invalid_sandbox_config_exits_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Catches: a sandbox config that cannot be loaded reaching the run
+    # — a missing file and invalid JSON are both refused before any
+    # server starts.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    missing = tmp_path / "missing_sandbox.json"
+    bad_json = tmp_path / "sandbox_bad.json"
+    bad_json.write_text("{not json", encoding="utf-8")
+    _no_server(monkeypatch)
+    monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class([], []))
+    for broken in (missing, bad_json):
+        code = agent_mbpp.main(
+            _argv(
+                tmp_path,
+                output,
+                models_file,
+                "--sandbox-config",
+                str(broken),
+            )
+        )
+        assert code == 1, f"{broken} should exit 1"
+        captured = capsys.readouterr()
+        assert "cannot load the sandbox config" in captured.err
+        assert not output.exists()
+
+
+def test_sandbox_config_flag_is_used(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: the --sandbox-config flag dropped between argparse and
+    # the sandbox — the built SandboxProcess must carry exactly the
+    # file's settings. The fast MCP path (a stub manager, an LLM with
+    # no replies) keeps this off the real server.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    sandbox_file = tmp_path / "sandbox.json"
+    sandbox_file.write_text(
+        json.dumps({"max_memory_mb": 256}), encoding="utf-8"
+    )
+    built: list[object] = []
+
+    class RecordingSandbox:
+        def __init__(
+            self, cfg: object, tools: object, dispatcher: object
+        ) -> None:
+            built.append(cfg)
+
+        def shutdown(self) -> None:
+            pass
+
+    class FastManager:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def connect_stdio(self, command: str) -> None:
+            pass  # pretend the session opened
+
+        def list_tools(self) -> list[object]:
+            return []
+
+        def list_resources(self) -> list[object]:
+            return []
+
+        def list_prompts(self) -> list[object]:
+            return []
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(agent_mbpp, "MCPClientManager", FastManager)
+    monkeypatch.setattr(agent_mbpp, "SandboxProcess", RecordingSandbox)
+    monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class([], []))
+    code = agent_mbpp.main(
+        _argv(
+            tmp_path,
+            output,
+            models_file,
+            "--sandbox-config",
+            str(sandbox_file),
+        )
+    )
+    assert code == 0
+    assert built == [load_config(sandbox_file)]

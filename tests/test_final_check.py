@@ -69,14 +69,13 @@ def test_wrong_answer_is_vetoed() -> None:
 
 
 def test_masked_import_is_caught() -> None:
-    # Catches: a persistent sandbox letting the model's own namespace
-    # satisfy an import the answer never made.
+    # Catches: a masked import — an answer that never made the import
+    # it needs — slipping through: both validator calls are vetoed and
+    # the model's own namespace is never involved. The persistent-
+    # sandbox case (each check in a fresh namespace) is pinned by
+    # test_fresh_namespace_cannot_mask_a_missing_import.
     validator = _validator([], ["assert f() == 2"])
     answer = "def f(): return math.sqrt(4)"
-    # The double call pins that the model's own namespace is never
-    # involved: both calls are vetoed. That each check runs in a
-    # fresh sandbox is pinned by
-    # test_fresh_namespace_cannot_mask_a_missing_import.
     assert validator(answer) is False
     assert validator(answer) is False
 
