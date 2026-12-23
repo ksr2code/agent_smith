@@ -67,7 +67,12 @@ class ToolDispatcher:
             return ToolReply(
                 is_error=True, text=f"{type(exc).__name__}: {exc}"
             )
-        return ToolReply(is_error=False, text=format_tool_result(result))
+        # Guest-fed tool values are uncapped on the dispatch path
+        # (docs/protocol.md §5): a complete patch or an explicit error.
+        # Observation caps apply only when formatting for the LLM.
+        return ToolReply(
+            is_error=False, text=format_tool_result(result, cap=None)
+        )
 
 
 def _validate(values: JsonObject, schema: JsonObject) -> str | None:
