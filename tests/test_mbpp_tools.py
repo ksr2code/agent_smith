@@ -176,7 +176,9 @@ def _proc_state(pid: int) -> str | None:
             for line in status:
                 if line.startswith("State:"):
                     return line.split()[1][0]
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # The pid can vanish between the liveness check and this read;
+        # a vanished pid is exactly the "gone" outcome.
         return None
     return ""
 
