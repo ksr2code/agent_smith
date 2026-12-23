@@ -15,6 +15,7 @@ from agent.task_prompt import build_mbpp_task_prompt
 from llm.client import LLMResponse
 from mcp_client.manager import MCPClientError
 from models import MBPPTaskInput, SolutionOutput
+from sandbox.process import SandboxProcess
 
 API_URL = "https://example.test/v1"
 MODEL_NAME = "gemini-3.5-flash"
@@ -309,6 +310,34 @@ def test_teardown_failure_preserves_the_artifact(
     assert sol.error is not None
     assert "discovery failed" in sol.error
     assert "close exploded" not in sol.error
+
+
+def test_shutdown_failure_preserves_the_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: a failing sandbox shutdown crashing the CLI, being read
+    # as a task error, or masking the saved artifact.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path, max_iterations=1)
+    output = tmp_path / "solution.json"
+    monkeypatch.setattr(
+        agent_mbpp,
+        "LLMClient",
+        _llm_class([_reply("print(1)")], []),  # never submits
+    )
+
+    class RaisingShutdown(SandboxProcess):
+        def shutdown(self) -> None:
+            super().shutdown()
+            raise RuntimeError("shutdown exploded")
+
+    monkeypatch.setattr(agent_mbpp, "SandboxProcess", RaisingShutdown)
+    code = agent_mbpp.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.error is not None and "Budget exhausted" in sol.error
+    assert "shutdown exploded" not in sol.error
 
 
 def test_unwritable_output_exits_one(
