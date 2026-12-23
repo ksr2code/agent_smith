@@ -302,7 +302,30 @@ def test_grader_validate_never_raises_on_task_failure(tmp_path: Path) -> None:
     assert verdict.returncode == 1
     assert verdict.overall is False
     cmd, _cwd, _env, _timeout = runner.calls[0]
-    assert cmd[-1] == "--skip-metrics"
-    assert str(task_file.resolve()) in cmd
-    assert str(solution_file.resolve()) in cmd
+    assert cmd == [
+        "uv",
+        "run",
+        "moulinette_eval",
+        "validate",
+        "mbpp",
+        str(task_file.resolve()),
+        str(solution_file.resolve()),
+        "--skip-metrics",
+    ]
     assert FAILED_OUTPUT in log_to.read_text(encoding="utf-8")
+
+    plain = FakeRunner(
+        CommandResult(
+            returncode=1, stdout=FAILED_OUTPUT, stderr="", timed_out=False
+        )
+    )
+    Grader(grader_dir, run=plain).validate("mbpp", task_file, solution_file)
+    assert plain.calls[0][0] == [
+        "uv",
+        "run",
+        "moulinette_eval",
+        "validate",
+        "mbpp",
+        str(task_file.resolve()),
+        str(solution_file.resolve()),
+    ]

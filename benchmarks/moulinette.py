@@ -256,9 +256,7 @@ class Grader:
             "moulinette_eval",
             "validate",
             benchmark,
-            "--task-file",
             str(task_file.resolve()),
-            "--solution-file",
             str(solution_file.resolve()),
         ]
         if skip_metrics:
