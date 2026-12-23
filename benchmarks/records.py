@@ -174,8 +174,12 @@ def runs_used(ledger: Path) -> int:
     for line in ledger.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
-        entry = json.loads(line)
-        if entry.get("event") == "start":
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            used += 1  # a torn line counts as used, conservatively
+            continue
+        if not isinstance(entry, dict) or entry.get("event") == "start":
             used += 1
         elif entry.get("event") == "manual":
             used += int(entry.get("n", 0))

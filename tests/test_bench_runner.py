@@ -1,14 +1,18 @@
 """The batch runner: planning, budget, dirty-tree guard, run recording."""
 
 import json
+import shutil
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import bench_helpers
 import pytest
 
+from benchmarks import runner as bench_runner
 from benchmarks.records import (
     append_event,
     load_record,
@@ -226,6 +230,188 @@ def test_a_harness_error_becomes_an_infra_record(tmp_path: Path) -> None:
     assert (keys[1].dir_under(cfg.artifacts_dir) / "result.json").is_file()
 
 
+def test_a_dataset_read_failure_becomes_an_infra_record(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [1], 3)
+    real = bench_runner.dataset_digest
+    calls = {"n": 0}
+
+    def flaky(moulinette: Path) -> str:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("disk")
+        return real(moulinette)
+
+    monkeypatch.setattr(bench_runner, "dataset_digest", flaky)
+    grader = bench_helpers.FakeGrader(
+        validate_results={"solution.json": bench_helpers.passing_verdict()}
+    )
+    agent = bench_helpers.make_fake_agent(
+        solutions={
+            key.task_id: (
+                0,
+                False,
+                bench_helpers.solution_dict(
+                    success=True, task_id=str(key.task_id)
+                ),
+            )
+            for key in keys
+        }
+    )
+    result = run_batch(cfg, keys, grader=grader, agent=agent)
+    assert [record.outcome for record in result.records] == [
+        "pass",
+        "infra",
+        "pass",
+    ]
+    assert result.records[1].detail.startswith("harness error:")
+    assert result.exit_code == 1
+
+
+def test_an_unwritable_ledger_never_spends_a_run(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [1], 1)
+    real = bench_runner.append_event
+
+    def refuse(ledger: Path, event: dict) -> None:
+        if event["event"] == "start":
+            raise OSError("ledger unwritable")
+        real(ledger, event)
+
+    monkeypatch.setattr(bench_runner, "append_event", refuse)
+    agent = bench_helpers.make_fake_agent()
+    with pytest.raises(OSError):
+        run_one(
+            cfg,
+            keys[0],
+            grader=bench_helpers.FakeGrader(),
+            agent=agent,
+            commit="abc1234",
+            dirty=False,
+        )
+    assert agent.calls == []
+    assert runs_used(cfg.ledger_path) == 0
+
+
+class _InterruptDuringGraceProc:
+    """Popen double whose grace wait is hit by a second Ctrl-C."""
+
+    def __init__(self) -> None:
+        self.pid = 4242
+
+    def wait(self, timeout: float | None = None) -> int:
+        if timeout is not None:
+            raise KeyboardInterrupt
+        return 0
+
+
+def test_kill_group_reaches_sigkill_through_a_second_interrupt(
+    monkeypatch,
+) -> None:
+    sent: list[signal.Signals] = []
+    monkeypatch.setattr(
+        bench_runner,
+        "os",
+        SimpleNamespace(killpg=lambda pid, sig: sent.append(sig)),
+    )
+    bench_runner._kill_group(_InterruptDuringGraceProc())
+    assert sent == [signal.SIGTERM, signal.SIGKILL]
+
+
+def test_a_probe_failure_keeps_the_real_outcome(tmp_path: Path) -> None:
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [1], 1)
+    key = keys[0]
+    run_dir = key.dir_under(cfg.artifacts_dir)
+    sidecar = {
+        "arm": "mcp",
+        "checks": 1,
+        "rejections": 1,
+        "infra_failures": 0,
+        "durations_ms": [10],
+        "rejected": [{"check": 1, "answer": "def one():\n    return 1"}],
+    }
+    grader = bench_helpers.FakeGrader(
+        validate_results={
+            str(run_dir / "solution.json"): bench_helpers.passing_verdict(),
+            "rejected_check_1.json": RuntimeError("probe boom"),
+        }
+    )
+    agent = bench_helpers.make_fake_agent(
+        solutions={
+            key.task_id: (
+                0,
+                False,
+                bench_helpers.solution_dict(
+                    success=True, task_id=str(key.task_id)
+                ),
+            )
+        },
+        final_checks={key.task_id: sidecar},
+    )
+    record = run_one(
+        cfg, key, grader=grader, agent=agent, commit="abc1234", dirty=False
+    )
+    assert record.outcome == "pass"
+    assert record.false_rejections is None
+
+
+def test_a_dump_failure_appends_no_start_event(tmp_path: Path) -> None:
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [1], 1)
+    grader = bench_helpers.FakeGrader(dump_error={keys[0].task_id: "no net"})
+    agent = bench_helpers.make_fake_agent(
+        solutions={
+            keys[0].task_id: (
+                0,
+                False,
+                bench_helpers.solution_dict(success=True),
+            )
+        }
+    )
+    result = run_batch(cfg, keys, grader=grader, agent=agent)
+    events = [
+        json.loads(line)
+        for line in cfg.ledger_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [event["event"] for event in events] == ["finish"]
+    assert events[0]["run_id"] == keys[0].run_id
+    assert result.records[0].outcome == "infra"
+
+
+def test_a_malformed_sidecar_becomes_an_infra_record(tmp_path: Path) -> None:
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [1], 3)
+    grader = bench_helpers.FakeGrader(
+        validate_results={"solution.json": bench_helpers.passing_verdict()}
+    )
+    agent = bench_helpers.make_fake_agent(
+        solutions={
+            key.task_id: (
+                0,
+                False,
+                bench_helpers.solution_dict(
+                    success=True, task_id=str(key.task_id)
+                ),
+            )
+            for key in keys
+        },
+        final_checks={keys[1].task_id: [1, 2]},
+    )
+    result = run_batch(cfg, keys, grader=grader, agent=agent)
+    assert [record.outcome for record in result.records] == [
+        "pass",
+        "infra",
+        "pass",
+    ]
+    assert result.records[1].detail.startswith("harness error:")
+    assert result.exit_code == 1
+
+
 def test_interrupt_writes_the_row_then_stops(tmp_path: Path) -> None:
     cfg = bench_helpers.make_cfg(tmp_path)
     keys = plan_batch(cfg, [1], 3)
@@ -420,6 +606,9 @@ def test_agent_argv_carries_the_arm_and_the_sidecar_path(
     ]
 
 
+@pytest.mark.skipif(
+    shutil.which("pgrep") is None, reason="pgrep is not available"
+)
 def test_spawn_agent_kills_the_whole_group_on_timeout(tmp_path: Path) -> None:
     run_dir = tmp_path / "run"
     argv = [

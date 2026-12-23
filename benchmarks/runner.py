@@ -126,6 +126,7 @@ class _Progress:
     """Per-run state, kept so a failed run still yields a full record."""
 
     dump_error: str | None = None
+    dataset_digest: str = ""
     agent: AgentOutcome | None = None
     solution: SolutionOutput | None = None
     sidecar: dict[str, Any] | None = None
@@ -169,13 +170,14 @@ def spawn_agent(
 
 
 def _kill_group(proc: subprocess.Popen[Any]) -> None:
+    """SIGTERM the group, grace-wait, then SIGKILL whatever is left."""
     with contextlib.suppress(ProcessLookupError):
         os.killpg(proc.pid, signal.SIGTERM)
-    try:
+    with contextlib.suppress(KeyboardInterrupt, subprocess.TimeoutExpired):
         proc.wait(timeout=KILL_GRACE_S)
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(KeyboardInterrupt):
         proc.wait()
 
 
@@ -236,13 +238,31 @@ def run_one(
     started_at = _utc_now()
     progress = _Progress()
     interrupted = False
+    outcome, detail = "", ""
+    dump_ok = False
     try:
-        outcome, detail = _collect(cfg, key, run_dir, grader, agent, progress)
+        _dump_task(cfg, key, run_dir, grader, progress)
+        dump_ok = progress.dump_error is None
+        if not dump_ok:
+            outcome, detail = classify(_facts(progress))
     except KeyboardInterrupt:
         interrupted = True
         outcome, detail = classify(_facts(progress, interrupted=True))
     except Exception as exc:  # noqa: BLE001 — a run never aborts the batch
         outcome, detail = "infra", _harness_detail(exc)
+    if dump_ok:
+        # the ledger start is persistence: an unwritable ledger must stop
+        # the batch before any run is spent
+        append_event(cfg.ledger_path, _start_event(key))
+        try:
+            outcome, detail = _solve(
+                cfg, key, run_dir, grader, agent, progress
+            )
+        except KeyboardInterrupt:
+            interrupted = True
+            outcome, detail = classify(_facts(progress, interrupted=True))
+        except Exception as exc:  # noqa: BLE001 — a run never aborts the batch
+            outcome, detail = "infra", _harness_detail(exc)
     record = _build_record(
         cfg, key, commit, dirty, started_at, progress, outcome, detail
     )
@@ -254,7 +274,21 @@ def run_one(
     return record
 
 
-def _collect(
+def _dump_task(
+    cfg: BenchConfig,
+    key: RunKey,
+    run_dir: Path,
+    grader: Grader,
+    progress: _Progress,
+) -> None:
+    progress.dataset_digest = dataset_digest(cfg.moulinette)
+    try:
+        grader.dump(cfg.benchmark, key.task_id, run_dir / "task.json")
+    except GraderError as exc:
+        progress.dump_error = str(exc)
+
+
+def _solve(
     cfg: BenchConfig,
     key: RunKey,
     run_dir: Path,
@@ -264,15 +298,6 @@ def _collect(
 ) -> tuple[str, str]:
     task_file = run_dir / "task.json"
     solution_file = run_dir / "solution.json"
-    try:
-        grader.dump(cfg.benchmark, key.task_id, task_file)
-    except GraderError as exc:
-        progress.dump_error = str(exc)
-        return classify(_facts(progress))
-    append_event(
-        cfg.ledger_path,
-        {"event": "start", "run_id": key.run_id, "ts": _utc_now()},
-    )
     progress.agent = agent(key, task_file, solution_file, run_dir)
     progress.solution = _load_solution(solution_file)
     progress.sidecar = _load_sidecar(run_dir / "final_check.json")
@@ -357,7 +382,7 @@ def _build_record(
         else [],
         false_rejections=progress.false_rejections,
         agent_args=list(cfg.agent_args),
-        dataset_digest=dataset_digest(cfg.moulinette),
+        dataset_digest=progress.dataset_digest,
     )
 
 
@@ -367,6 +392,10 @@ def _grader_str(verdict: GraderVerdict | None) -> str:
     if verdict.overall is None:
         return "ERROR"
     return "PASSED" if verdict.overall else "FAILED"
+
+
+def _start_event(key: RunKey) -> dict[str, object]:
+    return {"event": "start", "run_id": key.run_id, "ts": _utc_now()}
 
 
 def _finish_event(key: RunKey, record: RunRecord) -> dict[str, object]:
@@ -425,6 +454,20 @@ def _probe_false_rejections(
     raw = _read_json_object(solution_file)
     if raw is None:
         return None
+    try:
+        return _run_probes(cfg, run_dir, grader, task_file, sidecar, raw)
+    except Exception:  # noqa: BLE001 — a probe crash is diagnostic only
+        return None
+
+
+def _run_probes(
+    cfg: BenchConfig,
+    run_dir: Path,
+    grader: Grader,
+    task_file: Path,
+    sidecar: dict[str, Any],
+    raw: dict[str, Any],
+) -> int:
     false_count = 0
     for index, rejection in enumerate(sidecar["rejected"], start=1):
         probe = dict(raw)

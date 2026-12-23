@@ -1,9 +1,11 @@
 """Run records: keys, JSON round trip, ledger counts, devlog rows."""
 
+import os
 from pathlib import Path
 
 import bench_helpers
 
+from benchmarks import records as bench_records
 from benchmarks.records import (
     DEVLOG_COLUMNS,
     RunKey,
@@ -46,10 +48,21 @@ def test_record_round_trip() -> None:
     assert RunRecord.from_dict(record.to_dict()) == record
 
 
-def test_write_record_is_atomic_and_loadable(tmp_path: Path) -> None:
+def test_write_record_is_atomic_and_loadable(
+    tmp_path: Path, monkeypatch
+) -> None:
     record = bench_helpers.make_record()
     path = RunKey("L", "train", 1, 11, "m").dir_under(tmp_path) / "result.json"
+    real_replace = os.replace
+    replaces: list[tuple[Path, Path]] = []
+
+    def recording_replace(src: Path, dst: Path) -> None:
+        replaces.append((src, dst))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(bench_records.os, "replace", recording_replace)
     write_record(record, path)
+    assert replaces == [(path.with_name(".result.json.tmp"), path)]
     assert [entry.name for entry in path.parent.iterdir()] == ["result.json"]
     assert load_record(path) == record
 
@@ -87,6 +100,22 @@ def test_ledger_counts_starts_and_manual_events(tmp_path: Path) -> None:
     append_event(ledger, {"event": "finish", "run_id": "a"})
     append_event(ledger, {"event": "manual", "n": 3})
     assert runs_used(ledger) == 5
+
+
+def test_runs_used_never_raises_and_counts_torn_lines_as_used(
+    tmp_path: Path,
+) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    assert runs_used(ledger) == 0
+    ledger.write_text(
+        '{"event": "start"}\n'
+        'torn line {"event": "sta\n'
+        "\n"
+        "[1, 2]\n"
+        '{"event": "manual", "n": 3}\n',
+        encoding="utf-8",
+    )
+    assert runs_used(ledger) == 6
 
 
 def test_devlog_creates_header_once_and_only_appends(tmp_path: Path) -> None:
