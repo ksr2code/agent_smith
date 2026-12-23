@@ -46,7 +46,7 @@ under "Milestones and gates" — that section stays authoritative.)
 | T15 | LLM client, keys, usage | A | done | merged to main (PR #4, merge 1b70613); 72 tests, ruff/mypy clean; ADR-0006 Accepted; particle-1 slot open (shared-pool 429, follow-up) |
 | T16 | Code extractor | A | done | merged to main (PR #5, merge 74776df); 132 tests, ruff/format/mypy/flake8 clean; ADR-0004 Accepted; the same PR carried the T15 client follow-ups and the atomic solution.json write |
 | T17 | System prompts | A | in-progress | in progress on branch feat/agt-agent-core |
-| T18 | Agent loop + budget | A | todo | critical path |
+| T18 | Agent loop + budget | A | in-progress | in progress on branch feat/agt-agent-loop, stacked on feat/agt-agent-core |
 | T19 | MBPP CLI | A | todo | critical path |
 | T20 | MBPP harness + tuning ≥80% | A | todo | critical path |
 | T21 | SWE-bench layout ADR-0003 | A | todo | — |
