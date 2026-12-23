@@ -1,4 +1,4 @@
-"""Start and stop the sandbox worker from the parent process."""
+"""The parent process manages the sandbox Worker."""
 
 import json
 import os
@@ -14,15 +14,24 @@ from typing import Any
 
 from contracts import ToolArguments, ToolDispatcher, ToolInfo, ToolReply
 from models import SandboxConfig
+from sandbox.output import OUTPUT_CAP, capped_output
 
 _COMMAND = [sys.executable, "-m", "sandbox.worker"]
 _START_TIMEOUT = 10.0
-_OUTPUT_CAP = 10_000
+_REUSE_WAIT = 0.01
+_EOF_EXIT_WAIT = 0.1
+# Limit each JSON message from the Worker to 16 MiB before the newline.
+_MAX_LINE_BYTES = 16 * 1024 * 1024
+# Let the reader queue at most 32 items for the parent's main thread.
+# While the main thread is busy running a tool, the reader (the background
+# thread running _read_lines()) keeps queuing messages. It waits for space
+# only if the inbox is full.
+INBOX_SIZE = 32
 
 
 @dataclass
 class ExecutionResult:
-    """Return one execution's output and any error or final answer."""
+    """The parent returns one Worker execution's result to the CLI or agent."""
 
     status: str
     stdout: str
@@ -31,10 +40,10 @@ class ExecutionResult:
 
 
 class SandboxError(Exception):
-    """Report a worker or protocol failure and any output received so far."""
+    """The parent reports a Worker or protocol failure to the CLI or agent."""
 
     def __init__(self, message: str, stdout: str = "") -> None:
-        """Store the error message and any worker output already received."""
+        """The parent attaches the failure reason and Worker output."""
         # Initialize Exception so str(error) shows the error message.
         super().__init__(message)
         # Keep only the output the parent received this time ("" if none).
@@ -43,17 +52,29 @@ class SandboxError(Exception):
 
 def _read_lines(
     proc: subprocess.Popen[bytes],
-    inbox: queue.Queue[bytes],
+    inbox: queue.Queue[bytes | SandboxError],
     stop: threading.Event,
 ) -> None:
-    """Read the worker's stdout in the parent and queue each line.
+    """The parent's reader thread puts lines from Worker stdout in the inbox.
 
-    Put an empty byte string in the inbox when reading ends.
+    The reader queues empty bytes to signal EOF to the parent's main
+    thread unless the parent has already set the stop event.
     """
     # Get the output pipe and save any unfinished line here.
     stdout = proc.stdout
     assert stdout is not None
     partial_line = bytearray()
+
+    def enqueue(item: bytes | SandboxError) -> None:
+        # The parent sets stop when closing the worker pipes.
+        # Each put waits up to 50 ms for space if the inbox is full.
+        # If put times out, check stop before retrying the same item.
+        while not stop.is_set():
+            try:
+                inbox.put(item, timeout=0.05)
+                return
+            except queue.Full:
+                continue
 
     try:
         # Make pipe reads return immediately when no data is ready.
@@ -72,24 +93,28 @@ def _read_lines(
             # At the end of the pipe, queue any final line without a newline.
             if not data:
                 if partial_line:
-                    inbox.put(bytes(partial_line))
+                    enqueue(bytes(partial_line))
                 break
 
-            # Join the new bytes to the previous batch and split at newlines.
-            partial_line.extend(data)
-            # Save the segment after the last newline for the next read.
-            *complete_lines, partial_line = partial_line.split(b"\n")
-            # Restore each newline and queue the complete line.
-            for line in complete_lines:
-                inbox.put(bytes(line) + b"\n")
+            # Split the bytes read this time at each newline.
+            # Append the first piece to any unfinished line from earlier reads.
+            chunks = data.split(b"\n")
+            for index, chunk in enumerate(chunks):
+                if len(partial_line) + len(chunk) > _MAX_LINE_BYTES:
+                    enqueue(SandboxError("worker message too large"))
+                    return
+                partial_line.extend(chunk)
+                if index < len(chunks) - 1:
+                    enqueue(bytes(partial_line) + b"\n")
+                    partial_line.clear()
     finally:
         # Close the pipe and tell the parent that reading has ended.
         stdout.close()
-        inbox.put(b"")
+        enqueue(b"")
 
 
 class SandboxProcess:
-    """Manage a worker in its own process group."""
+    """The parent runs the Worker in a separate process group."""
 
     def __init__(
         self,
@@ -97,7 +122,7 @@ class SandboxProcess:
         tools: list[ToolInfo],
         tool_dispatch: ToolDispatcher,
     ) -> None:
-        """Store the worker settings and tools, and initialize launch state."""
+        """The parent stores Worker settings and the tool dispatcher."""
         self._cfg = cfg
         self._tools = tools
         self._dispatch = tool_dispatch
@@ -105,12 +130,17 @@ class SandboxProcess:
         self._exec_id = 0
         # Use this Popen object to access the pipes and wait for the worker.
         self._proc: subprocess.Popen[bytes] | None = None
-        self._inbox: queue.Queue[bytes] = queue.Queue()
+        self._inbox: queue.Queue[bytes | SandboxError] = queue.Queue(
+            maxsize=INBOX_SIZE
+        )
         self._reader: threading.Thread | None = None
         self._reader_stop = threading.Event()
 
     def start(self) -> None:
-        """Send the worker its settings and tools, then wait for ready."""
+        """The parent starts a Worker if needed and waits for it to be ready.
+
+        The parent sends a new Worker its settings and tool list.
+        """
         if self._proc is not None:
             # poll() returns None while the worker is running.
             if self._proc.poll() is None:
@@ -118,7 +148,16 @@ class SandboxProcess:
                     raise SandboxError(
                         "worker still needs to exit and be cleaned up"
                     )
-                return
+                # Give the OS up to 10 ms to report a pending Worker exit.
+                try:
+                    self._proc.wait(timeout=_REUSE_WAIT)
+                except subprocess.TimeoutExpired:
+                    # The Worker has no exit status yet. Reuse it if the
+                    # reader thread is still running.
+                    if self._reader is not None and self._reader.is_alive():
+                        return
+            # The Worker exited or its reader stopped. Clean up the old
+            # Worker before starting a new one below.
             self._stop()
 
         deadline = time.monotonic() + _START_TIMEOUT
@@ -136,7 +175,7 @@ class SandboxProcess:
             )
             assert self._proc.stdin is not None
             os.set_blocking(self._proc.stdin.fileno(), False)
-            self._inbox = queue.Queue()
+            self._inbox = queue.Queue(maxsize=INBOX_SIZE)
             self._reader_stop = threading.Event()
             # Create the reader thread with a stop signal for cleanup.
             self._reader = threading.Thread(
@@ -157,7 +196,7 @@ class SandboxProcess:
             self._send(
                 deadline, "init", config=self._cfg.model_dump(), tools=tools
             )
-            line = self._inbox.get(timeout=max(0, deadline - time.monotonic()))
+            line = self._receive(deadline)
             if not line.endswith(b"\n"):
                 raise SandboxError("worker closed before ready")
             message = json.loads(line.decode("utf-8"))
@@ -188,8 +227,21 @@ class SandboxProcess:
                 reason = "worker failed to start"
             raise SandboxError(reason + detail) from exc
 
+    def _receive(self, deadline: float) -> bytes:
+        """Take the next item from the inbox in the parent's main thread.
+
+        Return the message bytes or raise an error queued by the reader.
+        """
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        item = self._inbox.get(timeout=remaining)
+        if isinstance(item, SandboxError):
+            raise item
+        return item
+
     def _send(self, deadline: float, kind: str, **fields: Any) -> None:
-        """Send a protocol message to the worker before the deadline."""
+        """The parent sends a message to Worker stdin before the deadline."""
         assert self._proc is not None and self._proc.stdin is not None
         fd = self._proc.stdin.fileno()
         line = json.dumps({"v": 1, "type": kind, **fields}, allow_nan=False)
@@ -214,9 +266,10 @@ class SandboxProcess:
                     continue
 
     def execute(self, code: str, *, task_deadline: float) -> ExecutionResult:
-        """Run one entry (the submitted code) and wait for its result.
+        """The parent sends Python code from the CLI or agent to the Worker.
 
-        Read replies from the reader queue (self._inbox).
+        The parent's main thread reads replies from the inbox and returns
+        the execution result to the CLI or agent.
         """
         if time.monotonic() >= task_deadline:
             raise SandboxError("task deadline expired before execution")
@@ -230,16 +283,14 @@ class SandboxProcess:
         limit = now + self._cfg.max_execution_time_seconds + 5
         deadline = min(limit, task_deadline)
         output = ""
+        total = 0
         call_ids: set[int] = set()
         try:
             self._send(deadline, "exec", exec_id=self._exec_id, code=code)
             while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError
                 # Worker stdout -> parent reader -> _inbox -> line
                 # Wait up to the remaining time for the next queue item.
-                line = self._inbox.get(timeout=remaining)
+                line = self._receive(deadline)
                 # The reader enqueues b"" when it finishes reading.
                 if not line:
                     raise BrokenPipeError("worker closed before result")
@@ -252,7 +303,8 @@ class SandboxProcess:
                     text = message.get("text")
                     if not isinstance(text, str):
                         raise SandboxError("invalid stdout message")
-                    output += text[: _OUTPUT_CAP - len(output)]
+                    total += len(text)
+                    output += text[: OUTPUT_CAP - len(output)]
                 elif message["type"] == "tool_call":
                     # Pause the execution timer while the parent runs the tool.
                     started = time.monotonic()
@@ -278,7 +330,8 @@ class SandboxProcess:
                     raise SandboxError("unexpected worker message")
         except (queue.Empty, TimeoutError):
             # queue.Empty means inbox.get() timed out waiting for a reply.
-            self._stop()
+            output = capped_output(output, total)
+            self._stop_after_failure(output)
             reason = (
                 "task deadline expired"
                 if deadline == task_deadline
@@ -292,28 +345,47 @@ class SandboxProcess:
                 "Worker variables were reset.",
             )
         except BrokenPipeError as exc:
-            # EOF can arrive just before the OS reports the worker's exit.
-            # Check before _stop() sends signals to a possibly live worker.
+            output = capped_output(output, total)
+            # A running Worker needs an open pipe to send its result.
+            # Wait up to 100 ms for it to exit, within the time left.
+            # If it is still running with a closed pipe, raise SandboxError.
+            # If it has exited, return "killed". Both paths clean up.
             assert self._proc is not None
             try:
                 self._proc.wait(
-                    timeout=min(0.1, max(0, deadline - time.monotonic()))
+                    timeout=min(
+                        _EOF_EXIT_WAIT, max(0, deadline - time.monotonic())
+                    )
                 )
             except subprocess.TimeoutExpired:
                 raise SandboxError(str(exc), output) from exc
             finally:
-                self._stop()
+                self._stop_after_failure(output)
             return ExecutionResult(
                 "killed", output, error="worker exited: variables were reset"
             )
         except (SandboxError, OSError) as exc:
+            output = capped_output(output, total)
+            self._stop_after_failure(output)
+            raise SandboxError(str(exc), output) from exc
+
+    def _stop_after_failure(self, output: str) -> None:
+        """The parent stops the Worker and reports any cleanup failure.
+
+        A cleanup error carries any output the parent already received.
+        """
+        try:
             self._stop()
+        except (SandboxError, OSError) as exc:
             raise SandboxError(str(exc), output) from exc
 
     def _call_tool(
         self, message: dict[str, Any], call_ids: set[int], task_deadline: float
     ) -> ToolReply:
-        """Validate one worker request and call the parent dispatcher."""
+        """The parent checks the Worker request and calls the dispatcher.
+
+        The dispatcher returns the tool reply to the parent.
+        """
         call_id = message.get("call_id")
         name = message.get("name")
         if type(call_id) is not int or call_id in call_ids:
@@ -328,20 +400,29 @@ class SandboxProcess:
             raise SandboxError("invalid tool arguments") from exc
         call_ids.add(call_id)
 
-        # Dispatch with the original tool name and the absolute task deadline.
+        # The parent uses the dispatcher to call tools on the MCP server.
         try:
             reply = self._dispatch.call(
                 name, arguments, deadline=task_deadline
             )
+        except (KeyboardInterrupt, SystemExit):
+            # The parent's tool call ended early due to an interrupt or exit.
+            # Stop the Worker while it is still waiting for the tool reply.
+            self._stop()
+            raise
         except Exception as exc:  # noqa: BLE001
             # Report any dispatcher failure as a tool error to the worker.
             reply = ToolReply(is_error=True, text=str(exc))
+        if not isinstance(reply, ToolReply):
+            return ToolReply(
+                is_error=True, text="[TOOL ERROR] invalid tool reply"
+            )
         if reply.is_error and not reply.text.startswith("[TOOL ERROR]"):
             return ToolReply(is_error=True, text="[TOOL ERROR] " + reply.text)
         return reply
 
     def _decode_event(self, line: bytes) -> dict[str, Any]:
-        """Check the protocol version and execution ID before using a reply."""
+        """The parent decodes and checks messages from the Worker."""
         if not line.endswith(b"\n"):
             raise SandboxError("incomplete worker message")
         try:
@@ -361,10 +442,16 @@ class SandboxProcess:
 
     @staticmethod
     def _result(message: dict[str, Any]) -> ExecutionResult:
-        """Validate a result and propagate interrupts to the caller."""
+        """The parent validates the execution result sent by the Worker.
+
+        The parent returns the result or raises a reported interrupt or
+        exit to the CLI or agent.
+        """
         fields = {"status", "stdout", "error", "final_answer"}
         if not fields.issubset(message):
             raise SandboxError("incomplete worker result")
+        if message.keys() - fields - {"v", "type", "exec_id", "exit_code"}:
+            raise SandboxError("unexpected result field")
         status = message["status"]
         stdout = message["stdout"]
         error = message["error"]
@@ -378,7 +465,7 @@ class SandboxProcess:
         )
         if status not in statuses:
             raise SandboxError("invalid result status")
-        if not isinstance(stdout, str) or len(stdout) > _OUTPUT_CAP:
+        if not isinstance(stdout, str) or len(stdout) > OUTPUT_CAP:
             raise SandboxError("invalid result stdout")
 
         # Each optional value belongs to one status.
@@ -405,7 +492,7 @@ class SandboxProcess:
         return ExecutionResult(status, stdout, error, answer)
 
     def shutdown(self) -> None:
-        """Ask the worker to exit. Calling shutdown again is safe."""
+        """The parent asks the Worker to exit and cleans up its resources."""
         proc = self._proc
         if proc is None:
             return
@@ -423,7 +510,7 @@ class SandboxProcess:
             self._stop()
 
     def _stop(self) -> None:
-        """Stop the worker group, reap the worker, and clean up its pipes."""
+        """The parent stops and reaps the Worker, then cleans up its pipes."""
         proc = self._proc
         if proc is None:  # No worker to clean up.
             return
@@ -464,7 +551,7 @@ class SandboxProcess:
                 self._proc = None
 
     def _close_worker_pipes(self, proc: subprocess.Popen[bytes]) -> None:
-        """Ask the reader to stop and close the worker pipes."""
+        """The parent tells the reader to stop and cleans up Worker pipes."""
         # Ask the reader thread running _read_lines() to stop.
         self._reader_stop.set()
         if proc.stdin is not None:
@@ -506,4 +593,4 @@ class SandboxProcess:
 #   Parent main thread              Parent reader thread
 #   _reader_stop.set() -----------> Exit the loop on this event or EOF.
 #   Close the stdin write end.      Close the stdout read end.
-#   Wait for the reader (join).     Put b"" in _inbox and exit.
+#   Wait for the reader (join).     Signal EOF unless stopped.

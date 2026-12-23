@@ -1,4 +1,4 @@
-"""Exercise the import policy with ordinary standard-library modules."""
+"""The tests check how the Worker handles standard-library imports."""
 
 import builtins
 import collections.abc

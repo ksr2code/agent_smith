@@ -1,4 +1,4 @@
-"""Test the worker lifecycle and execution from the parent process."""
+"""The tests exercise how the parent starts, uses and stops a Worker."""
 
 import os
 import signal
@@ -291,7 +291,7 @@ def test_expired_deadline() -> None:
 
 
 def _tool_parent(dispatch: Mock) -> SandboxProcess:
-    """Give a real worker one tool with a one-second execution limit."""
+    """The test gives the parent one tool and a one-second Worker limit."""
     # Copy the default config and override only the execution time.
     # The parent adds five seconds of grace, for six seconds in total.
     cfg = load_config(None).model_copy(
@@ -428,7 +428,7 @@ print(request, flush=True)
 
 
 def _worker_until_result(last_step: str) -> list[str]:
-    """Stream one output message, then simulate a failure before result."""
+    """The test Worker sends output to the parent, then simulates failure."""
     code = """
 import os
 import time
@@ -466,8 +466,23 @@ def test_worker_death(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(
     ("last_step", "reason"),
     [
+        # The fake Worker closes stdout and sleeps for 20 seconds.
+        # The parent detects EOF in execute() and waits up to 0.1 seconds.
+        # The Worker is still alive, so the parent reports a pipe failure.
         ("os.close(1)\ntime.sleep(20)", "worker closed before result"),
+        # The fake Worker adds "extra" to a valid result. The parent
+        # rejects the unknown field in _result().
+        (
+            """print('{"v":1,"type":"result","exec_id":1,"status":"ok",'
+      '"stdout":"","error":null,"final_answer":null,"extra":1}',
+      flush=True)""",
+            "unexpected result field",
+        ),
+        # The fake Worker writes "{" without a newline. The parent
+        # rejects the unfinished line in _decode_event() before parsing JSON.
         ("os.write(1, b'{')\nos._exit(7)", "incomplete worker message"),
+        # The fake Worker prints "{" with a newline. The parent
+        # reaches json.loads() in _decode_event(), but "{" is invalid JSON.
         ("print('{', flush=True)\nos._exit(7)", "invalid worker message"),
     ],
 )
@@ -495,9 +510,217 @@ def test_worker_dies_between_entries() -> None:
         child = parent._proc
         assert child is not None
         child.kill()
-        child.wait(timeout=2)
         result = parent.execute("print(42)", task_deadline=deadline)
         assert parent._proc is not child
         assert result.status == "ok" and result.stdout == "42\n"
     finally:
         parent.shutdown()
+
+
+def test_task_deadline_stops_python_code_without_tool_calls() -> None:
+    # The Worker prints 20,000 characters, then runs `while True: pass`
+    # until the parent stops it at the 1-second task deadline.
+    # The parent returns the output it received. The output exceeds the
+    # 10,000-character limit, so the parent trims it and adds a notice.
+    parent = SandboxProcess(load_config(None), [], Mock())
+    try:
+        parent.start()
+        start = time.monotonic()
+        result = parent.execute(
+            "print('x' * 20000)\nwhile True: pass", task_deadline=start + 1
+        )
+        assert 0.9 <= time.monotonic() - start < 5
+        assert result.status == "timeout"
+        assert result.error and "task deadline expired" in result.error
+        prefix, note = result.stdout.split("\n")
+        assert len(result.stdout) == 10_000
+        assert note == f"[truncated {20001 - len(prefix)} chars]"
+    finally:
+        parent.shutdown()
+
+
+@pytest.mark.parametrize("size", [10000, 10001])
+def test_output_boundary_on_worker_death(
+    monkeypatch: pytest.MonkeyPatch, size: int
+) -> None:
+    # The test Worker sends one output message, then exits without a result.
+    # The parent adds a notice only when output exceeds 10,000 characters.
+    code = """
+import json
+import os
+
+input()
+print('{"v":1,"type":"ready"}', flush=True)
+input()
+print(json.dumps(dict(v=1, type="stdout", exec_id=1, text="x" * SIZE)),
+      flush=True)
+os._exit(7)
+""".replace("SIZE", str(size))
+    monkeypatch.setattr(process, "_COMMAND", [sys.executable, "-c", code])
+    parent = SandboxProcess(load_config(None), [], Mock())
+    try:
+        result = parent.execute("pass", task_deadline=time.monotonic() + 10)
+        assert result.status == "killed"
+        assert len(result.stdout) == 10000
+        full = "x" * size
+        if size == 10000:
+            assert result.stdout == full
+        else:
+            prefix, note = result.stdout.split("\n")
+            assert prefix == full[: len(prefix)]
+            assert note == f"[truncated {size - len(prefix)} chars]"
+    finally:
+        parent.shutdown()
+
+
+def test_worker_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The test sets three environment variables in the parent process.
+    # The test Worker checks its own environment at startup. It should
+    # inherit PROBE_VISIBLE, while the parent filters out both API key names.
+    monkeypatch.setenv("PROBE_API_KEY", "dummy")
+    monkeypatch.setenv("PROBE_Api_Key_SUFFIX", "dummy")
+    monkeypatch.setenv("PROBE_VISIBLE", "yes")
+    code = """
+import os
+input()
+assert os.environ["PROBE_VISIBLE"] == "yes"
+assert "PROBE_API_KEY" not in os.environ
+assert "PROBE_Api_Key_SUFFIX" not in os.environ
+print('{"v":1,"type":"ready"}', flush=True)
+input()
+"""
+    monkeypatch.setattr(process, "_COMMAND", [sys.executable, "-c", code])
+    parent = SandboxProcess(load_config(None), [], Mock())
+    try:
+        parent.start()
+    finally:
+        parent.shutdown()
+
+
+def test_invalid_dispatch_reply() -> None:
+    # A bad dispatcher must not leave the worker waiting for a tool reply.
+    dispatch = Mock()
+    dispatch.call.return_value = None
+    parent = _tool_parent(dispatch)
+    try:
+        deadline = time.monotonic() + 10
+        result = parent.execute("read_item(1)", task_deadline=deadline)
+        assert result.error == "RuntimeError: [TOOL ERROR] invalid tool reply"
+        assert (
+            parent.execute("print(7)", task_deadline=deadline).stdout == "7\n"
+        )
+    finally:
+        parent.shutdown()
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt(), SystemExit(3)])
+def test_dispatch_interrupt(interrupt: BaseException) -> None:
+    # The mock dispatcher raises KeyboardInterrupt or SystemExit in the
+    # parent process before it can reply to the Worker's tool request.
+    # The parent stops the Worker while it waits for that reply.
+    dispatch = Mock()
+    dispatch.call.side_effect = interrupt
+    parent = _tool_parent(dispatch)
+    try:
+        deadline = time.monotonic() + 10
+        with pytest.raises(type(interrupt)) as caught:
+            parent.execute("read_item(1)", task_deadline=deadline)
+        assert caught.value is interrupt
+        assert parent._proc is None
+        assert (
+            parent.execute("print(7)", task_deadline=deadline).stdout == "7\n"
+        )
+    finally:
+        parent.shutdown()
+
+
+def test_timeout_cleanup_preserves_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A cleanup error must carry the text printed before the timeout.
+    parent = SandboxProcess(load_config(None), [], Mock())
+    parent.start()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                parent, "_stop", Mock(side_effect=OSError("stop failed"))
+            )
+            with pytest.raises(SandboxError, match="stop failed") as caught:
+                parent.execute(
+                    "print('before')\nwhile True: pass",
+                    task_deadline=time.monotonic() + 1,
+                )
+            assert caught.value.stdout == "before\n"
+    finally:
+        parent.shutdown()
+
+
+def test_replaces_worker_with_closed_stdout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    code = """
+import os, time
+input()
+print('{"v":1,"type":"ready"}', flush=True)
+# The test Worker closes file descriptor 1 (stdout) and stays alive.
+# The parent's reader thread exits after it reads EOF from the pipe.
+os.close(1)
+time.sleep(20)
+"""
+    parent = SandboxProcess(load_config(None), [], Mock())
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(process, "_COMMAND", [sys.executable, "-c", code])
+            parent.start()
+        reader = parent._reader
+        assert reader is not None
+        reader.join(timeout=2)
+        assert not reader.is_alive()
+        result = parent.execute("print(7)", task_deadline=time.monotonic() + 3)
+        assert result.stdout == "7\n"
+    finally:
+        parent.shutdown()
+
+
+def test_oversized_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Reject an unterminated line before the writer closes its pipe.
+    monkeypatch.setattr(process, "_MAX_LINE_BYTES", 256)
+    step = "os.write(1, b'x' * 257)\ntime.sleep(10)"
+    monkeypatch.setattr(process, "_COMMAND", _worker_until_result(step))
+    parent = SandboxProcess(load_config(None), [], Mock())
+    try:
+        with pytest.raises(SandboxError, match="too large") as caught:
+            parent.execute("pass", task_deadline=time.monotonic() + 2)
+        assert caught.value.stdout == "before"
+    finally:
+        parent.shutdown()
+
+
+def test_full_inbox_does_not_block_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Give the parent's inbox one slot. After the main thread takes "ready",
+    # "first" fills the inbox and the reader needs space to queue "second".
+    # The parent must still finish shutdown and clean up its reader thread.
+    monkeypatch.setattr(process, "INBOX_SIZE", 1)
+    code = """
+input()
+print('{"v":1,"type":"ready"}')
+print('first')
+print('second', flush=True)
+input()
+"""
+    monkeypatch.setattr(process, "_COMMAND", [sys.executable, "-c", code])
+    parent = SandboxProcess(load_config(None), [], Mock())
+    try:
+        parent.start()
+        deadline = time.monotonic() + 2
+        # The main thread in the parent process sleeps between checks while
+        # the reader thread in the parent process reads from the Worker's
+        # stdout pipe and fills the inbox.
+        while not parent._inbox.full() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert parent._inbox.full()
+    finally:
+        parent.shutdown()
+    assert parent._reader is None

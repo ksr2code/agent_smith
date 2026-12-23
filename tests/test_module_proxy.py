@@ -1,4 +1,4 @@
-"""Check public reads, blocked attributes and read-only module proxies."""
+"""The tests check which module attributes the proxy lets user code read."""
 
 import math
 from types import ModuleType

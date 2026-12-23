@@ -1,4 +1,4 @@
-"""Check configuration before starting a worker."""
+"""The tests check the settings the parent loads for the Worker."""
 
 import json
 from pathlib import Path

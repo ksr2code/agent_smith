@@ -25,6 +25,7 @@ from sandbox.attributes import (
     compile_checked,
 )
 from sandbox.module_proxy import SafeModuleProxy
+from sandbox.output import OUTPUT_CAP, capped_output
 from sandbox.security import REMOVED_BUILTINS
 from sandbox.worker_protocol import (
     Execute,
@@ -39,7 +40,7 @@ from sandbox.worker_protocol import (
 # MetaPathFinder is Python's finder interface. Once in sys.meta_path,
 # this gate gets a find_spec() call whenever Python asks it to find a module.
 class ImportGate(MetaPathFinder):
-    """Check user imports and module loads in the worker."""
+    """The Worker uses this gate to check imports requested by user code."""
 
     def __init__(self, authorized_imports: Iterable[str]) -> None:
         rules = frozenset(authorized_imports)
@@ -65,7 +66,7 @@ class ImportGate(MetaPathFinder):
         fromlist: Sequence[str] | None = (),
         level: int = 0,
     ) -> SafeModuleProxy:
-        """Check the request before Python can return a cached module."""
+        """The Worker checks the requested module, including cached modules."""
         if level != 0:
             raise ImportError("relative import denied")
         self._require_allowed(name)
@@ -90,7 +91,7 @@ class ImportGate(MetaPathFinder):
         return None
 
     def install_finder(self) -> None:
-        """Install after the worker finishes its own startup imports."""
+        """The Worker finishes startup imports before installing its finder."""
         # Load trusted stdlib dependencies before restricting new imports.
         # User imports still go through checked_import, even on cache hits.
         for module in ("heapq", "random", "_strptime"):
@@ -103,7 +104,7 @@ class ImportGate(MetaPathFinder):
 
 
 def make_checked_open(directories: Iterable[str]) -> Callable[..., Any]:
-    """Resolve allowed directories once and check each file before opening."""
+    """The Worker resolves allowed directories and checks each file path."""
     # 1. Save allowed directories as a tuple of absolute paths.
     # realpath follows symlinks.
     roots = tuple(os.path.realpath(path) for path in directories if path)
@@ -136,11 +137,11 @@ _answer: str | None = None
 
 
 class FinalAnswerSignal(BaseException):
-    """Stop the current execution after saving its answer."""
+    """The Worker raises this signal after storing the submitted answer."""
 
 
 def final_answer(answer: str) -> NoReturn:
-    """Keep the first answer even if user code catches the signal."""
+    """The Worker keeps the first answer if user code catches the signal."""
     global _answer
     if _answer is None:
         _answer = str(answer)
@@ -148,7 +149,7 @@ def final_answer(answer: str) -> NoReturn:
 
 
 def take_final_answer() -> str | None:
-    """Collect the answer and clear the slot for the next execution."""
+    """The Worker reads the saved answer and clears it for the next run."""
     global _answer
     answer = _answer
     _answer = None
@@ -161,7 +162,7 @@ def take_final_answer() -> str | None:
 def install_restrictions(
     scope: dict[str, Any], config: SandboxConfig, gate: ImportGate
 ) -> None:
-    """Give user code its own builtins without changing Python's originals."""
+    """The Worker gives user code a restricted copy of Python's builtins."""
     allowed = vars(builtins).copy()
     for name in REMOVED_BUILTINS:
         allowed.pop(name, None)
@@ -182,7 +183,7 @@ def install_restrictions(
 
 
 def _set_limit(kind: int, requested: int) -> None:
-    """Set the active limit for a resource such as CPU time or memory."""
+    """The Worker sets its active limit for CPU time or memory."""
     # kind selects the resource. getrlimit returns (soft, hard).
     # Soft is the active limit. Hard is the highest soft limit we can set.
     _, hard = resource.getrlimit(kind)
@@ -193,7 +194,7 @@ def _set_limit(kind: int, requested: int) -> None:
 
 
 def apply_resource_limits(config: SandboxConfig) -> None:
-    """Apply process limits only inside the worker subprocess."""
+    """The Worker applies CPU and memory limits to its own process."""
     # macOS exposes RLIMIT_AS but does not enforce it reliably.
     if sys.platform != "darwin" and hasattr(resource, "RLIMIT_AS"):
         _set_limit(resource.RLIMIT_AS, config.max_memory_mb * 1024 * 1024)
@@ -208,8 +209,6 @@ def apply_resource_limits(config: SandboxConfig) -> None:
 # --- Run one code submission in the worker subprocess -------------------
 # Local tests also use _execute through run_code.
 
-OUTPUT_CAP = 10_000
-
 
 @dataclass
 class ExecutionResult:
@@ -221,40 +220,30 @@ class ExecutionResult:
 
 
 class _Tee:
-    """Capture print() output up to OUTPUT_CAP.
-
-    Like Unix tee, keep output for the final result and stream it to the
-    parent when a callback is provided.
-    """
+    """The Worker captures prints and can stream them to the parent."""
 
     def __init__(self, stream: Callable[[str], None] | None) -> None:
-        # main() passes a lambda that calls send() for each output chunk.
+        # main() defines stream in sandbox/worker.py:347 as the lambda
+        # passed to _execute(). It sends the Worker's stdout to the parent.
         self.stream = stream
         self.text = ""
         self.total = 0
 
     def write(self, text: str) -> int:
         self.total += len(text)
-        part = text[: OUTPUT_CAP - len(self.text)]
-        if part:
-            self.text += part
-            if self.stream:
-                self.stream(part)
+        self.text += text[: OUTPUT_CAP - len(self.text)]
+        # The parent also needs the full count if no result ever arrives.
+        # Stream bounded chunks, but keep only the prefix in this process.
+        if self.stream:
+            for start in range(0, len(text), OUTPUT_CAP):
+                self.stream(text[start : start + OUTPUT_CAP])
         return len(text)
 
     def flush(self) -> None:
-        """send() already flushes the pipe."""
+        """The Worker's send() flushes each message it sends to the parent."""
 
     def output(self) -> str:
-        if self.total <= OUTPUT_CAP:
-            return self.text
-        # The note itself displaces characters. Include them in the count.
-        kept = OUTPUT_CAP
-        while True:
-            note = f"\n[truncated {self.total - kept} chars]"
-            if kept + len(note) == OUTPUT_CAP:
-                return self.text[:kept] + note
-            kept = OUTPUT_CAP - len(note)
+        return capped_output(self.text, self.total)
 
 
 def _execute(
@@ -262,7 +251,7 @@ def _execute(
     scope: dict[str, Any],
     stream: Callable[[str], None] | None = None,
 ) -> ExecutionResult:
-    """Run one entry and preserve the caller's variables for the next one."""
+    """The sandbox runs user code in the supplied Python scope."""
     output = _Tee(stream)
     result = ExecutionResult("ok", "")
     # While this code runs, print(7) writes to _Tee.
@@ -300,7 +289,7 @@ def _execute(
 def run_code(
     code: str, cfg: SandboxConfig, tools: dict[str, Callable[..., Any]]
 ) -> ExecutionResult:
-    """Run a single local example with a fresh scope and supplied tools."""
+    """Tests run Python code in their own process with a fresh scope."""
     scope: dict[str, Any] = {**tools, "__name__": "__main__"}
     install_restrictions(scope, cfg, ImportGate(cfg.authorized_imports))
     result = _execute(code, scope)
@@ -316,11 +305,12 @@ def run_code(
 
 
 def main() -> None:
-    """Read the parent's JSON messages from stdin and send replies to stdout.
+    """The Worker reads parent requests from stdin and replies on stdout.
 
-    Initialize from the first message and reply with ready. For each exec
-    message, reuse the same scope, stream print output, and send the final
-    result. Exit the loop when the parent sends shutdown.
+    The Worker applies the parent's settings and sends ready. For each
+    exec request, the Worker reuses the scope and sends the parent the
+    print output and execution result. The parent ends the loop by
+    sending shutdown.
     """
     # Check that the first message has the expected init fields and types.
     try:
