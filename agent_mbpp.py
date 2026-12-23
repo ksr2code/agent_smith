@@ -6,13 +6,14 @@ models config, model name, sandbox config) so bad input never spawns
 a server. From the MCP connect onward every failure becomes a FAILED
 ``SolutionOutput`` that is still saved; the exit code stays 0 for any
 handled outcome. Exit codes: 0 = handled, the artifact saved; 1 = an
-input error OR an output that cannot be written; 2 = usage error
-(argparse's own).
+input error OR an output (the solution or the optional final-check
+log) that cannot be written; 2 = usage error (argparse's own).
 """
 
 import argparse
 import contextlib
 import json
+import os
 import shlex
 import sys
 import time
@@ -20,7 +21,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from agent.final_check import build_final_validator
+from agent.final_check import (
+    FINAL_CHECK_ARMS,
+    FinalCheckLog,
+    build_final_validator,
+    build_mcp_final_validator,
+)
 from agent.limits import Budget
 from agent.loop import AgentLoop, ChatModel
 from agent.task_prompt import build_mbpp_task_prompt
@@ -125,6 +131,21 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to the sandbox config JSON (default: built-ins)",
     )
+    parser.add_argument(
+        "--final-check",
+        choices=FINAL_CHECK_ARMS,
+        default="sandbox",
+        help=(
+            "Final-answer validation arm: a fresh sandbox per check "
+            "(default) or the run_tests MCP tool"
+        ),
+    )
+    parser.add_argument(
+        "--final-check-log",
+        type=Path,
+        default=None,
+        help="Optional sidecar JSON with the final-check counters",
+    )
     return parser
 
 
@@ -180,6 +201,21 @@ def _failed_solution(
     )
 
 
+def _write_final_check_log(path: Path, arm: str, log: FinalCheckLog) -> None:
+    """Write the final-check sidecar atomically (tmp sibling,
+    os.replace), like save_solution."""
+    target = Path(path)
+    payload = json.dumps({"arm": arm, **log.to_dict()}, indent=2) + "\n"
+    temp = target.with_suffix(target.suffix + ".tmp")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp.write_text(payload, encoding="utf-8")
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+    os.replace(temp, target)
+
+
 def run_task(
     *,
     task: MBPPTaskInput,
@@ -188,19 +224,23 @@ def run_task(
     limits: Mapping[str, Any],
     model: str,
     output: Path,
+    final_check: str = "sandbox",
+    final_check_log: Path | None = None,
 ) -> SolutionOutput:
-    """Run one MBPP task end to end. Never raises except when the
-    artifact cannot be written — that error is re-raised AFTER the
+    """Run one MBPP task end to end. Never raises except when an
+    output cannot be written — that error is re-raised AFTER the
     suppressed teardown.
 
     Everything from the MCP connect onward becomes a FAILED
     ``SolutionOutput`` (still saved) on failure. The solution is saved
-    BEFORE teardown; teardown errors are suppressed, and only objects
-    that were actually created are torn down.
+    BEFORE teardown, then the optional final-check log; teardown
+    errors are suppressed, and only objects that were actually created
+    are torn down.
     """
     started = time.monotonic()
     mgr: MCPClientManager | None = None
     sbx: SandboxProcess | None = None
+    log = FinalCheckLog()
     solution: SolutionOutput
     try:
         mgr = MCPClientManager()
@@ -209,16 +249,30 @@ def run_task(
         manual = generate_manual(
             tools, mgr.list_resources(), mgr.list_prompts(), cfg
         )
-        sbx = SandboxProcess(cfg, tools, ToolDispatcher(mgr, tools))
+        dispatcher = ToolDispatcher(mgr, tools)
+        sbx = SandboxProcess(cfg, tools, dispatcher)
         budget = Budget(
             limits["max_iterations"],
             limits["max_input_tokens"],
             limits["max_output_tokens"],
             limits["max_time_seconds"],
         )
-        validator = build_final_validator(
-            cfg, task.test_imports, task.test_list, budget.deadline
-        )
+        if final_check == "mcp":
+            validator = build_mcp_final_validator(
+                dispatcher,
+                task.test_imports,
+                task.test_list,
+                budget.deadline,
+                log=log,
+            )
+        else:
+            validator = build_final_validator(
+                cfg,
+                task.test_imports,
+                task.test_list,
+                budget.deadline,
+                log=log,
+            )
         loop = AgentLoop(llm, sbx, manual, limits, model, validator)
         solution = loop.run(
             build_mbpp_task_prompt(task), "mbpp", str(task.task_id)
@@ -229,12 +283,14 @@ def run_task(
         SystemExit,
     ) as exc:
         solution = _failed_solution(task, started, exc)
-    # The artifact write IS the delivery: a failed save is re-raised
+    # The artifact writes ARE the delivery: a failed save is re-raised
     # after the teardown below (BaseException, so an interrupt during
-    # the save is not lost either).
+    # a save is not lost either).
     failure: BaseException | None = None
     try:
         save_solution(solution, output)
+        if final_check_log is not None:
+            _write_final_check_log(final_check_log, final_check, log)
     except BaseException as exc:  # noqa: BLE001 — re-raised below
         failure = exc
     if sbx is not None:
@@ -319,6 +375,8 @@ def main(argv: list[str] | None = None) -> int:
             limits=limits,
             model=args.model_name,
             output=args.output,
+            final_check=args.final_check,
+            final_check_log=args.final_check_log,
         )
     except BaseException as exc:  # noqa: BLE001 — the failed delivery
         return _fail(
