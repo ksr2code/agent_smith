@@ -866,6 +866,7 @@ def test_a_batch_proceeds_after_an_interrupted_one(tmp_path: Path) -> None:
         cfg, [second], grader=grader, agent=agent, sleep=lambda s: None
     )
     assert [record.outcome for record in result.records] == ["pass"]
+    assert (second.dir_under(cfg.artifacts_dir) / "result.json").is_file()
 
 
 def test_the_lock_dies_with_its_holder(tmp_path: Path) -> None:

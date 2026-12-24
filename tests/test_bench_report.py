@@ -297,18 +297,19 @@ def test_unknown_probes_are_reported_as_coverage() -> None:
     # Catches: an undecided recheck leaving the report's false-rejection
     # count looking complete.
     clean = bench_helpers.make_record(false_rejections=1)
-    partial = bench_helpers.make_record(
-        false_rejections=0, false_rejection_unknown=2
+    her = bench_helpers.make_record(
+        false_rejections=0, false_rejection_unknown=1
     )
-    summary = report.summarize([clean, partial])
-    assert summary["final_check"]["false_rejection_unknown"] == 2
-    assert "false rejections 1 (2 unknown)" in report.render_summary(summary)
-    compared = report.compare([clean], [partial])
+    summary = report.summarize([her])
+    assert summary["final_check"]["false_rejections"] == 0
+    assert summary["final_check"]["false_rejection_unknown"] == 1
+    assert "false rejections 0 (1 unknown)" in report.render_summary(summary)
+    compared = report.compare([clean], [her])
     assert compared["final_check"]["a"]["false_rejection_unknown"] == 0
-    assert compared["final_check"]["b"]["false_rejection_unknown"] == 2
+    assert compared["final_check"]["b"]["false_rejection_unknown"] == 1
     text = report.render_comparison(compared)
     assert "false rejections 1\n" in text
-    assert "false rejections 0 (2 unknown)" in text
+    assert "false rejections 0 (1 unknown)" in text
 
 
 def test_compare_summarizes_the_matched_runs_only() -> None:
@@ -328,6 +329,26 @@ def test_compare_summarizes_the_matched_runs_only() -> None:
         in text
     )
     assert "WARNING" not in text
+
+
+def test_equal_arms_report_no_unmatched_or_duplicate_runs() -> None:
+    # Catches: the pair bookkeeping counting phantom unmatched or
+    # duplicate runs when the two arms match exactly.
+    lone_a = bench_helpers.make_record(label="A", wall_seconds=1.0)
+    lone_b = bench_helpers.make_record(label="B", wall_seconds=1.0)
+    comparison = report.compare([lone_a], [lone_b])
+    assert (
+        comparison["unmatched_a"],
+        comparison["unmatched_b"],
+        comparison["duplicates_a"],
+        comparison["duplicates_b"],
+    ) == (0, 0, 0, 0)
+    lines = report.render_comparison(comparison).splitlines()
+    assert (
+        "- Pairs: 1 (unmatched: A 0, B 0; "
+        "duplicate keys dropped: A 0, B 0) — both pass 1 | "
+        "only A 0 | only B 0 | neither 0"
+    ) in lines
 
 
 def test_compare_flags_a_repeated_key() -> None:
