@@ -146,6 +146,34 @@ def test_false_rejections_none_when_not_evaluated() -> None:
     assert "false rejections not evaluated" in text
 
 
+def test_excluding_infra_line_carries_its_own_verdict() -> None:
+    records = [
+        bench_helpers.make_record(task_id=11, outcome="pass"),
+        bench_helpers.make_record(task_id=12, outcome="pass"),
+        bench_helpers.make_record(task_id=13, outcome="pass"),
+        bench_helpers.make_record(
+            task_id=14,
+            outcome="infra",
+            claimed=None,
+            grader="NONE",
+            grader_correctness=None,
+            grader_metrics_valid=None,
+            final_checks=None,
+            final_rejections=0,
+            final_check_ms=[],
+            false_rejections=None,
+        ),
+    ]
+    text = report.render_summary(report.summarize(records))
+    assert "Pass: 3/4 = 75.0%" in text
+    assert "Pass excluding infra: 3/3 = 100.0%" in text
+    assert "target >=80%: NOT met" in text
+    assert (
+        "Pass excluding infra: 3/3 = 100.0% (95% CI 0.438–1.000) — "
+        "target >=80%: met" in text
+    )
+
+
 def test_compare_pairs_by_seed_and_task() -> None:
     arm_a = [
         bench_helpers.make_record(

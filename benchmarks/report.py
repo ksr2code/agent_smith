@@ -156,7 +156,7 @@ def render_summary(summary: dict[str, object]) -> str:
             passes,
             kept,
             ci_kept,
-            bool(targets["pass_rate_met"]),
+            bool(kept and passes / kept >= TARGET_PASS_RATE),
         ),
         (
             f"- Wall time (harness, s): median {walls['median']:.1f} | "
