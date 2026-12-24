@@ -128,9 +128,10 @@ def build_mcp_final_validator(
     ``log``, every attempt records its outcome."""
 
     def validate(answer: str) -> bool:
-        # The budget is spent: accept rather than veto on time.
         if time.monotonic() >= deadline:
-            return True
+            raise FinalCheckDeadlineExceeded(
+                "the task deadline expired before the final check"
+            )
         started = time.monotonic()
         if log is not None:
             log.checks += 1
@@ -147,12 +148,12 @@ def build_mcp_final_validator(
         )
         if log is not None:
             log.durations_ms.append(int((time.monotonic() - started) * 1000))
-        # Dispatcher plumbing failed: never count it against the
-        # answer.
+        # Dispatcher plumbing failed, not a verdict: the loop asks
+        # again.
         if reply.is_error:
             if log is not None:
                 log.infra_failures += 1
-            return True
+            raise FinalCheckUnavailable(reply.text[:300])
         payload: object
         try:
             payload = json.loads(reply.text)
@@ -163,10 +164,12 @@ def build_mcp_final_validator(
             success = payload.get("success")
         if not isinstance(success, bool):
             # Unparsable or non-conforming reply: the tool's plumbing,
-            # never evidence against the answer.
+            # not a verdict.
             if log is not None:
                 log.infra_failures += 1
-            return True
+            raise FinalCheckUnavailable(
+                "run_tests returned an unparsable reply"
+            )
         if log is not None and not success:
             log.rejections += 1
             log.rejected.append({"check": log.checks, "answer": answer})

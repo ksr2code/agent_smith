@@ -228,7 +228,9 @@ def test_sandbox_log_counts_accept_reject_and_infra(
     # Catches: a counter that misses a path, a rejection entry that is
     # not the verbatim answer with its check number, or a check
     # counted after the budget expired (the expired path must touch
-    # nothing at all).
+    # nothing at all). An unrun check is not a verdict: the infra
+    # path raises and counts one infrastructure failure, the expired
+    # path raises without touching the log.
     log = FinalCheckLog()
     tests = ["assert f() == 1"]
     answer = "\n\ndef f(): return 1\n"
@@ -246,25 +248,19 @@ def test_sandbox_log_counts_accept_reject_and_infra(
     validator = build_final_validator(
         load_config(None), [], tests, deadline, log=log
     )
-    accepted = validator(answer)
-    if scenario == "reject":
-        assert accepted is False
-        assert (log.checks, log.rejections, log.infra_failures) == (
-            1,
-            1,
-            0,
-        )
-        assert log.rejected == [{"check": 1, "answer": answer}]
-    elif scenario == "infra":
-        assert accepted is True
+    if scenario == "infra":
+        with pytest.raises(FinalCheckUnavailable):
+            validator(answer)
         assert (log.checks, log.rejections, log.infra_failures) == (
             1,
             0,
             1,
         )
         assert log.rejected == []
+        assert len(log.durations_ms) == 1
     elif scenario == "expired":
-        assert accepted is True
+        with pytest.raises(FinalCheckDeadlineExceeded):
+            validator(answer)
         assert log.to_dict() == {
             "checks": 0,
             "rejections": 0,
@@ -273,14 +269,23 @@ def test_sandbox_log_counts_accept_reject_and_infra(
             "rejected": [],
         }
     else:
-        assert accepted is True
-        assert (log.checks, log.rejections, log.infra_failures) == (
-            1,
-            0,
-            0,
-        )
-        assert log.rejected == []
-    if scenario != "expired":
+        accepted = validator(answer)
+        if scenario == "reject":
+            assert accepted is False
+            assert (log.checks, log.rejections, log.infra_failures) == (
+                1,
+                1,
+                0,
+            )
+            assert log.rejected == [{"check": 1, "answer": answer}]
+        else:
+            assert accepted is True
+            assert (log.checks, log.rejections, log.infra_failures) == (
+                1,
+                0,
+                0,
+            )
+            assert log.rejected == []
         assert len(log.durations_ms) == 1
 
 
@@ -300,11 +305,19 @@ def test_sandbox_log_counts_accept_reject_and_infra(
             False,
             (1, 1, 0),
         ),
-        (ToolReply(is_error=True, text="worker died"), True, (1, 0, 1)),
-        (ToolReply(is_error=False, text="not json"), True, (1, 0, 1)),
+        (
+            ToolReply(is_error=True, text="worker died"),
+            "worker died",
+            (1, 0, 1),
+        ),
+        (
+            ToolReply(is_error=False, text="not json"),
+            "run_tests returned an unparsable reply",
+            (1, 0, 1),
+        ),
         (
             ToolReply(is_error=False, text='{"output": "traceback"}'),
-            True,
+            "run_tests returned an unparsable reply",
             (1, 0, 1),
         ),
     ],
@@ -317,19 +330,33 @@ def test_sandbox_log_counts_accept_reject_and_infra(
     ],
 )
 def test_mcp_validator_vetoes_only_on_a_failed_run(
-    reply: ToolReply, expected: bool, counts: tuple[int, int, int]
+    reply: ToolReply,
+    expected: bool | str,
+    counts: tuple[int, int, int],
 ) -> None:
     # Catches: the MCP arm reading its own plumbing failure (an error
-    # reply or an unparsable/non-conforming one) as a wrong answer, or
-    # a definitive failed run slipping through.
+    # reply or an unparsable/non-conforming one) as an acceptance, or
+    # a definitive failed run slipping through. An unrun check is not
+    # a verdict: the validator raises FinalCheckUnavailable with the
+    # reply's error text (or the fixed unparsable note) and counts
+    # one infrastructure failure, never a rejection.
     dispatcher = FakeDispatcher([reply])
     log = FinalCheckLog()
     validator = build_mcp_final_validator(
         dispatcher, [], ["assert f() == 1"], time.monotonic() + 60, log=log
     )
-    assert validator("def f(): return 1") is expected
+    if isinstance(expected, str):
+        with pytest.raises(FinalCheckUnavailable) as raised:
+            validator("def f(): return 1")
+        assert str(raised.value) == expected
+    else:
+        assert validator("def f(): return 1") is expected
     assert (log.checks, log.rejections, log.infra_failures) == counts
     assert len(log.durations_ms) == 1
+    if counts[1] == 0:
+        assert log.rejected == []
+    else:
+        assert log.rejected == [{"check": 1, "answer": "def f(): return 1"}]
 
 
 def test_mcp_validator_calls_run_tests_with_the_public_tests() -> None:
@@ -360,16 +387,24 @@ def test_mcp_validator_calls_run_tests_with_the_public_tests() -> None:
 
 
 def test_mcp_validator_skips_the_call_after_the_deadline() -> None:
-    # Catches: tool calls spent after the budget is gone.
+    # Catches: tool calls spent after the budget is gone — expiry is
+    # not a verdict, so the validator raises without calling the tool
+    # and without touching the log.
     dispatcher = FakeDispatcher([])
     log = FinalCheckLog()
     validator = build_mcp_final_validator(
         dispatcher, [], ["assert f() == 1"], time.monotonic() - 1, log=log
     )
-    assert validator("def f(): return 1") is True
+    with pytest.raises(FinalCheckDeadlineExceeded):
+        validator("def f(): return 1")
     assert dispatcher.calls == []
-    assert log.checks == 0
-    assert log.durations_ms == []
+    assert log.to_dict() == {
+        "checks": 0,
+        "rejections": 0,
+        "infra_failures": 0,
+        "durations_ms": [],
+        "rejected": [],
+    }
 
 
 def test_mcp_validator_round_trip_with_the_real_tool_server() -> None:

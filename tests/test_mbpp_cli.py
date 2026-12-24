@@ -1035,7 +1035,8 @@ def test_final_check_log_is_written_only_when_asked(
 ) -> None:
     # Catches: a sidecar written without the flag, a wrong arm label,
     # or counters that do not match the run (a vetoed sandbox check,
-    # and an MCP check saved by its own plumbing failure).
+    # and an MCP check that could not run — which must not fake an
+    # acceptance but end the run through the budget).
     _write_task(tmp_path)
     models_file = _write_models(tmp_path, max_iterations=1)
     output = tmp_path / "solution.json"
@@ -1102,7 +1103,14 @@ def test_final_check_log_is_written_only_when_asked(
         )
     )
     assert code == 0
-    assert _load(output).success is True  # the unknown tool is infra
+    # The unrun check is not a verdict: the answer stays unaccepted,
+    # the run ends through the budget, and the observation names the
+    # cause.
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.error is not None and "Budget exhausted" in sol.error
+    assert "could not run" in sol.steps[0].sandbox_output
+    assert "unknown tool: run_tests" in sol.steps[0].sandbox_output
     data = json.loads(log_path.read_text(encoding="utf-8"))
     durations = data.pop("durations_ms")
     assert data == {
@@ -1113,6 +1121,33 @@ def test_final_check_log_is_written_only_when_asked(
         "rejected": [],
     }
     assert len(durations) == 1
+
+
+def test_mcp_arm_healthy_validator_accepts_a_correct_submission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Control: with a healthy run_tests verdict, the MCP arm accepts a
+    # correct submission end to end.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path, max_iterations=1)
+    output = tmp_path / "solution.json"
+    monkeypatch.setattr(agent_mbpp, "MCPClientManager", _fast_manager())
+    monkeypatch.setattr(agent_mbpp, "SandboxProcess", _light_sandbox([]))
+    monkeypatch.setattr(
+        agent_mbpp,
+        "build_mcp_final_validator",
+        lambda *args, **kwargs: lambda answer: True,
+    )
+    monkeypatch.setattr(
+        agent_mbpp, "LLMClient", _llm_class([_submit_reply()], [])
+    )
+    code = agent_mbpp.main(
+        _argv(tmp_path, output, models_file, "--final-check", "mcp")
+    )
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is True
+    assert _FINAL_ANSWER in sol.solution
 
 
 def test_unwritable_final_check_log_exits_1_after_the_solution_is_saved(
