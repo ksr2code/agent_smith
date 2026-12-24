@@ -215,11 +215,15 @@ def plan_batch(
 ) -> list[RunKey]:
     pool = split_ids(cfg.moulinette, cfg.split)
     keys: list[RunKey] = []
+    seen: set[RunKey] = set()
     for seed in seeds:
         for task_id in pick_ids(pool, n_tasks, seed):
             key = RunKey(cfg.label, cfg.split, seed, task_id, cfg.model)
+            if key in seen:
+                continue
             if (key.dir_under(cfg.artifacts_dir) / "result.json").is_file():
                 continue
+            seen.add(key)
             keys.append(key)
     return keys
 
@@ -510,6 +514,10 @@ def run_batch(
         raise DirtyTree(f"test split refused on a dirty tree at {commit}")
     records: list[RunRecord] = []
     for index, key in enumerate(pending):
+        # a duplicate in the plan, or a concurrent batch, may have
+        # finished this key while earlier runs of this batch were going
+        if (key.dir_under(cfg.artifacts_dir) / "result.json").is_file():
+            continue
         record = run_one(
             cfg, key, grader=grader, agent=agent, commit=commit, dirty=dirty
         )

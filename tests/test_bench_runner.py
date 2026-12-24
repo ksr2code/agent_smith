@@ -57,6 +57,49 @@ def test_plan_batch_skips_keys_with_a_record(tmp_path: Path) -> None:
     assert len(again) == 2
 
 
+def test_plan_batch_dedupes_repeated_seeds(tmp_path: Path) -> None:
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [3, 3], 2)
+    once = plan_batch(cfg, [3], 2)
+    assert keys == once
+    assert [key.task_id for key in keys] == sorted(key.task_id for key in keys)
+
+
+def test_run_batch_runs_a_duplicated_key_once(tmp_path: Path) -> None:
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [1], 1)
+    duplicated = [keys[0], keys[0]]
+    grader = bench_helpers.FakeGrader(
+        validate_results={"solution.json": bench_helpers.passing_verdict()}
+    )
+    agent = bench_helpers.make_fake_agent(
+        solutions={
+            keys[0].task_id: (
+                0,
+                False,
+                bench_helpers.solution_dict(success=True),
+            )
+        }
+    )
+    result = run_batch(cfg, duplicated, grader=grader, agent=agent)
+    assert agent.calls == [keys[0].task_id]
+    assert [record.outcome for record in result.records] == ["pass"]
+    devlog = cfg.devlog_path.read_text(encoding="utf-8")
+    assert devlog.count(keys[0].run_id) == 1
+    events = [
+        json.loads(line)
+        for line in cfg.ledger_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [event["event"] for event in events] == ["start", "finish"]
+    run_dir = keys[0].dir_under(cfg.artifacts_dir)
+    saved = (run_dir / "result.json").read_bytes()
+    before = _snapshot(tmp_path)
+    assert run_batch(cfg, duplicated, grader=grader, agent=agent).records == []
+    assert agent.calls == [keys[0].task_id]
+    assert _snapshot(tmp_path) == before
+    assert (run_dir / "result.json").read_bytes() == saved
+
+
 def test_run_batch_refuses_to_exceed_the_budget_before_any_run(
     tmp_path: Path,
 ) -> None:

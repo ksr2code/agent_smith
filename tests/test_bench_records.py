@@ -118,6 +118,17 @@ def test_runs_used_never_raises_and_counts_torn_lines_as_used(
     assert runs_used(ledger) == 6
 
 
+def test_runs_used_counts_an_unreadable_manual_n_as_one(
+    tmp_path: Path,
+) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text(
+        '{"event": "manual", "n": null}\n{"event": "manual", "n": "two"}\n',
+        encoding="utf-8",
+    )
+    assert runs_used(ledger) == 2
+
+
 def test_devlog_creates_header_once_and_only_appends(tmp_path: Path) -> None:
     path = tmp_path / "devlog.md"
     table_header = "| " + " | ".join(DEVLOG_COLUMNS) + " |"

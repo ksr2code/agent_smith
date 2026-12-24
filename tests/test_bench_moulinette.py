@@ -211,6 +211,20 @@ def test_parse_validate_fail_closed(text: str, expected: bool | None) -> None:
     assert parse_validate_output(text)["overall"] is expected
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ("Overall: FAILED", "Overall: PASSED", True),
+        ("Overall: PASSED", "Overall: FAILED", False),
+    ],
+)
+def test_parse_validate_uses_the_last_overall_line(
+    first: str, second: str, expected: bool
+) -> None:
+    text = f"{first}\nsome interim grader output\n{second}\n"
+    assert parse_validate_output(text)["overall"] is expected
+
+
 def test_parse_validate_collects_limit_errors() -> None:
     parsed = parse_validate_output(LIMIT_ERRORS_OUTPUT)
     assert parsed["errors"] == (
@@ -247,6 +261,28 @@ def test_parse_validate_flags_grader_infrastructure(
     )
     parsed = parse_validate_output(text)
     assert (parsed["infra_detail"] is not None) is found
+
+
+def test_grader_validate_writes_the_log_when_the_grader_never_runs(
+    tmp_path: Path,
+) -> None:
+    grader_dir = _make_grader(tmp_path / "grader")
+
+    def refuse(cmd: list[str], **kwargs: object) -> CommandResult:
+        raise OSError("no uv on PATH")
+
+    grader = Grader(grader_dir, run=refuse)
+    task_file = tmp_path / "task.json"
+    task_file.write_text("{}", encoding="utf-8")
+    solution_file = tmp_path / "solution.json"
+    solution_file.write_text("{}", encoding="utf-8")
+    log_to = tmp_path / "logs" / "validate.txt"
+    verdict = grader.validate("mbpp", task_file, solution_file, log_to=log_to)
+    assert verdict.overall is None
+    assert verdict.returncode == -1
+    text = log_to.read_text(encoding="utf-8")
+    assert "moulinette_eval" in text
+    assert "no uv on PATH" in text
 
 
 def test_grader_dump_command_shape(tmp_path: Path) -> None:

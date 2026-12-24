@@ -269,6 +269,12 @@ class Grader:
                 timeout=VALIDATE_TIMEOUT_S,
             )
         except OSError as exc:
+            if log_to is not None:
+                log_to.parent.mkdir(parents=True, exist_ok=True)
+                log_to.write_text(
+                    "$ " + " ".join(cmd) + "\n" + f"{exc}\n",
+                    encoding="utf-8",
+                )
             return GraderVerdict(
                 returncode=-1,
                 overall=None,

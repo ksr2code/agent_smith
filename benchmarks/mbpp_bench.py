@@ -96,8 +96,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if message is not None:
         print(f"error: {message}", file=sys.stderr)
         return 2
+    key_refusal = _api_key_refusal(repo, args.model)
+    if key_refusal is not None:
+        print(f"error: {key_refusal}", file=sys.stderr)
+        return 2
     config = args.config if args.config is not None else repo / "models.json"
-    limits = read_limits(config, "mbpp")
+    try:
+        limits = read_limits(config, "mbpp")
+    except (OSError, ValueError) as exc:
+        print(f"error: cannot read the models config: {exc}", file=sys.stderr)
+        return 2
     cfg = BenchConfig(
         repo_root=repo,
         artifacts_dir=args.artifacts_dir,
@@ -140,13 +148,13 @@ def _run_refusal(
     """Why the batch may not start, or None when it may."""
     try:
         splits = _dataset_splits(moulinette)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         return f"cannot read the dataset: {exc}"
     if args.split not in splits:
         return f"unknown split {args.split!r}: dataset has {', '.join(splits)}"
     try:
         pool = split_ids(moulinette, args.split)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         return f"cannot read the dataset: {exc}"
     if not 1 <= args.n_tasks <= len(pool):
         return (
@@ -270,13 +278,13 @@ def _dataset_check(moulinette: Path | None) -> tuple[bool, str]:
         return (False, "dataset: FAIL no grader dir")
     try:
         names = _dataset_splits(moulinette)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         return (False, f"dataset: FAIL cannot read the dataset: {exc}")
     parts = []
     for name in names:
         try:
             parts.append(f"{name}={len(split_ids(moulinette, name))}")
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, KeyError, TypeError) as exc:
             return (False, f"dataset: FAIL split {name}: {exc}")
     return (True, "dataset: OK " + " ".join(parts))
 
@@ -310,6 +318,7 @@ def _model_keys_check(repo: Path, model: str | None) -> tuple[bool, str]:
         if isinstance(item, dict) and "name" in item
     }
     names = list(entry.get("providers", {}))
+    env_names = _model_key_env_names(data, model)
     states: list[str] = []
     for name in names:
         provider = providers.get(name)
@@ -318,10 +327,54 @@ def _model_keys_check(repo: Path, model: str | None) -> tuple[bool, str]:
         for env_name in provider.get("keys_env", []):
             state = "set" if os.environ.get(env_name) else "unset"
             states.append(f"{env_name} {state}")
+    if env_names and not any(os.environ.get(name) for name in env_names):
+        message = (
+            f"model keys: FAIL {model} via {', '.join(names)}: "
+            f"set one of {', '.join(env_names)} ({', '.join(states)})"
+        )
+        return (False, message)
     return (
         True,
         f"model keys: OK {model} via {', '.join(names)} ({', '.join(states)})",
     )
+
+
+def _model_key_env_names(data: dict[str, Any], model: str) -> list[str]:
+    """The key env var names of every provider serving the model."""
+    entry = next(
+        (
+            item
+            for item in data.get("models", [])
+            if isinstance(item, dict) and item.get("canonical") == model
+        ),
+        None,
+    )
+    if entry is None:
+        return []
+    providers = {
+        item["name"]: item
+        for item in data.get("providers", [])
+        if isinstance(item, dict) and "name" in item
+    }
+    env_names: list[str] = []
+    for name in entry.get("providers", {}):
+        provider = providers.get(name)
+        if provider is None:
+            continue
+        env_names.extend(provider.get("keys_env", []))
+    return env_names
+
+
+def _api_key_refusal(repo: Path, model: str) -> str | None:
+    """Why the model has no resolvable API key, or None when it has one."""
+    try:
+        data = _models_config(repo)
+    except (OSError, ValueError, TypeError):
+        return None  # models.json problems are _run_refusal's report
+    env_names = _model_key_env_names(data, model)
+    if not env_names or any(os.environ.get(name) for name in env_names):
+        return None
+    return f"no API key for model {model!r}: set one of {', '.join(env_names)}"
 
 
 def _agent_cli_check(repo: Path) -> tuple[bool, str]:
@@ -493,7 +546,15 @@ def _add_run(sub: _SubParsersAction, repo: Path) -> None:
         help="Extra agent CLI flag, repeatable",
     )
     parser.add_argument(
-        "--config", type=Path, default=None, help="The models config"
+        "--config",
+        type=Path,
+        default=None,
+        help=(
+            "Models config read only for limits.mbpp.max_time_seconds, "
+            "the agent kill timeout; the harness never forwards it to "
+            "the agent, which reads the repository's models.json unless "
+            "you pass --agent-arg --config=..."
+        ),
     )
     parser.add_argument("--pause", type=float, default=3.0)
     parser.add_argument("--provider-cooldown", type=float, default=60.0)

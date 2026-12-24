@@ -95,6 +95,11 @@ def _run_argv(root: Path, art: Path, devlog: Path, *extra: str) -> list[str]:
     ]
 
 
+def _set_dummy_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "dummy-key-for-set-detection")
+    monkeypatch.delenv("GOOGLE_API_KEY_2", raising=False)
+
+
 def test_run_refuses_over_budget_with_exit_2(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -105,6 +110,7 @@ def test_run_refuses_over_budget_with_exit_2(
         append_event(art / "ledger.jsonl", {"event": "start", "run_id": used})
     captured: dict[str, Any] = {}
     _patch(monkeypatch, _fake_grader(), captured, _all_solutions())
+    _set_dummy_key(monkeypatch)
     assert mbpp_bench.main(_run_argv(root, art, devlog)) == 2
     assert "exceeds" in capsys.readouterr().err
     assert captured["agent"].calls == []
@@ -118,6 +124,7 @@ def test_run_refuses_a_dirty_test_split_with_exit_2(
     root, art, devlog = _layout(tmp_path)
     captured: dict[str, Any] = {}
     _patch(monkeypatch, _fake_grader(), captured, _all_solutions())
+    _set_dummy_key(monkeypatch)
     monkeypatch.setattr(
         mbpp_bench, "git_state", lambda repo: ("abc1234def", True)
     )
@@ -133,6 +140,7 @@ def test_run_passes_the_arm_and_timeout(
     root, art, devlog = _layout(tmp_path)
     captured: dict[str, Any] = {}
     _patch(monkeypatch, _fake_grader(), captured, _all_solutions())
+    _set_dummy_key(monkeypatch)
     argv = _run_argv(root, art, devlog, "--final-check", "mcp")
     assert mbpp_bench.main(argv) == 0
     assert captured["cfg"].agent_timeout_s == 150.0
@@ -147,6 +155,7 @@ def test_run_exit_code_follows_the_batch(
     root, art, devlog = _layout(tmp_path)
     captured: dict[str, Any] = {}
     _patch(monkeypatch, _fake_grader(), captured, _all_solutions())
+    _set_dummy_key(monkeypatch)
     assert mbpp_bench.main(_run_argv(root, art, devlog)) == 0
     out = capsys.readouterr().out
     lines = [line for line in out.splitlines() if line.startswith("L/")]
@@ -275,6 +284,7 @@ def test_run_interrupt_exits_130_with_a_stderr_note(
     root, art, devlog = _layout(tmp_path)
     captured: dict[str, Any] = {}
     _patch(monkeypatch, _fake_grader(), captured, _all_solutions())
+    _set_dummy_key(monkeypatch)
 
     def interrupt(cfg: Any) -> Any:
         raise KeyboardInterrupt
@@ -599,3 +609,136 @@ def _fake_grader(passing: bool = True) -> bench_helpers.FakeGrader:
     return bench_helpers.FakeGrader(
         validate_results={"solution.json": verdict}
     )
+
+
+def test_run_requires_a_resolvable_api_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, art, devlog = _layout(tmp_path)
+    captured: dict[str, Any] = {}
+    _patch(monkeypatch, _fake_grader(), captured, _all_solutions())
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY_2", raising=False)
+    assert mbpp_bench.main(_run_argv(root, art, devlog)) == 2
+    err = capsys.readouterr().err
+    assert "no API key for model 'gemini-3.5-flash-lite'" in err
+    assert "GOOGLE_API_KEY, GOOGLE_API_KEY_2" in err
+    assert "cfg" not in captured
+    assert not (art / "ledger.jsonl").exists()
+
+
+def test_run_refuses_only_all_empty_key_values(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, art, devlog = _layout(tmp_path)
+    captured: dict[str, Any] = {}
+    _patch(monkeypatch, _fake_grader(), captured, _all_solutions())
+    monkeypatch.setenv("GOOGLE_API_KEY", "")
+    monkeypatch.setenv("GOOGLE_API_KEY_2", "")
+    assert mbpp_bench.main(_run_argv(root, art, devlog)) == 2
+    assert "no API key" in capsys.readouterr().err
+    assert "cfg" not in captured
+    monkeypatch.setenv("GOOGLE_API_KEY_2", "dummy-second-key")
+    assert mbpp_bench.main(_run_argv(root, art, devlog)) == 0
+    assert "Batch: 2 runs" in capsys.readouterr().out
+
+
+def test_run_refuses_a_missing_config_with_exit_2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, art, devlog = _layout(tmp_path)
+    captured: dict[str, Any] = {}
+    _patch(monkeypatch, _fake_grader(), captured, _all_solutions())
+    _set_dummy_key(monkeypatch)
+    argv = _run_argv(
+        root, art, devlog, "--config", str(tmp_path / "nope.json")
+    )
+    assert mbpp_bench.main(argv) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error: ") and err.count("\n") == 1
+    assert "nope.json" in err
+    assert "cfg" not in captured
+    assert not (art / "ledger.jsonl").exists()
+
+
+def test_run_refuses_a_malformed_config_with_exit_2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, art, devlog = _layout(tmp_path)
+    captured: dict[str, Any] = {}
+    _patch(monkeypatch, _fake_grader(), captured, _all_solutions())
+    _set_dummy_key(monkeypatch)
+    config = tmp_path / "broken.json"
+    config.write_text("{not json", encoding="utf-8")
+    argv = _run_argv(root, art, devlog, "--config", str(config))
+    assert mbpp_bench.main(argv) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error: ") and err.count("\n") == 1
+    assert "cannot read the models config" in err
+    assert "cfg" not in captured
+    assert not (art / "ledger.jsonl").exists()
+
+
+def test_run_refuses_a_malformed_dataset_with_exit_2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, art, devlog = _layout(tmp_path)
+    data = root / "moulinette" / "mbpp" / "data" / "sanitized_tasks.json"
+    data.write_text(json.dumps([{"task_id": 5}]), encoding="utf-8")
+    captured: dict[str, Any] = {}
+    _patch(monkeypatch, _fake_grader(), captured, _all_solutions())
+    _set_dummy_key(monkeypatch)
+    assert mbpp_bench.main(_run_argv(root, art, devlog)) == 2
+    err = capsys.readouterr().err
+    assert "cannot read the dataset" in err
+    assert "cfg" not in captured
+    assert not (art / "ledger.jsonl").exists()
+
+
+def test_preflight_fails_when_the_dataset_is_malformed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, art, devlog = _layout(tmp_path)
+    data = root / "moulinette" / "mbpp" / "data" / "sanitized_tasks.json"
+    data.write_text(json.dumps([{"task_id": 5}]), encoding="utf-8")
+    _patch_preflight(monkeypatch, bench_helpers.FakeGrader())
+    code, lines = _preflight(capsys, root, art, devlog)
+    assert code == 1
+    assert lines["dataset:"].startswith("dataset: FAIL")
+    assert "cannot read the dataset" in lines["dataset:"]
+    assert len(lines) == len(PREFLIGHT_PREFIXES)
+
+
+def test_preflight_fails_when_no_model_key_is_set(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, art, devlog = _layout(tmp_path)
+    passing = bench_helpers.passing_verdict()
+    _patch_preflight(
+        monkeypatch,
+        bench_helpers.FakeGrader(validate_results={"solution.json": passing}),
+    )
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY_2", raising=False)
+    code, lines = _preflight(
+        capsys, root, art, devlog, "--model", "gemini-3.5-flash-lite"
+    )
+    assert code == 1
+    assert lines["model keys:"].startswith("model keys: FAIL")
+    assert "GOOGLE_API_KEY unset" in lines["model keys:"]
+    assert "GOOGLE_API_KEY_2 unset" in lines["model keys:"]
+    assert len(lines) == len(PREFLIGHT_PREFIXES)

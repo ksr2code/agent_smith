@@ -182,7 +182,10 @@ def runs_used(ledger: Path) -> int:
         if not isinstance(entry, dict) or entry.get("event") == "start":
             used += 1
         elif entry.get("event") == "manual":
-            used += int(entry.get("n", 0))
+            try:
+                used += int(entry.get("n", 0))
+            except (TypeError, ValueError):
+                used += 1  # an unreadable count still counts as one run
     return used
 
 
