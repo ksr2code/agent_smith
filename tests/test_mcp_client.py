@@ -14,6 +14,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from mcp import ClientSession
+
 import pytest
 
 from mcp_client import manager as manager_module
@@ -306,6 +308,53 @@ def test_http_url_already_ending_in_mcp_is_not_doubled() -> None:
     assert "http://127.0.0.1:1/mcp" in message
     assert "/mcp/mcp" not in message
     assert elapsed < STARTUP_TIMEOUT + 5.0
+
+
+def test_http_does_not_retry_the_same_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: a doomed identical retry for /mcp?query on a dead server.
+    attempts: list[str] = []
+
+    async def failing(
+        self: MCPClientManager, kind: str, target: str
+    ) -> tuple[contextlib.AsyncExitStack, ClientSession]:
+        attempts.append(target)
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(MCPClientManager, "_open_once", failing)
+    manager = MCPClientManager()
+    try:
+        with pytest.raises(MCPClientError) as info:
+            manager.connect_http("http://127.0.0.1:9/mcp?x=1")
+    finally:
+        manager.close()
+    assert attempts == ["http://127.0.0.1:9/mcp?x=1"]
+    assert "cannot connect to http://127.0.0.1:9/mcp?x=1" in str(info.value)
+
+
+def test_http_retry_to_a_different_url_still_happens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: the no-retry guard swallowing a retry that would change
+    # the URL.
+    attempts: list[str] = []
+
+    async def failing(
+        self: MCPClientManager, kind: str, target: str
+    ) -> tuple[contextlib.AsyncExitStack, ClientSession]:
+        attempts.append(target)
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(MCPClientManager, "_open_once", failing)
+    manager = MCPClientManager()
+    try:
+        with pytest.raises(MCPClientError) as info:
+            manager.connect_http("http://127.0.0.1:9/mcp/")
+    finally:
+        manager.close()
+    assert attempts == ["http://127.0.0.1:9/mcp/", "http://127.0.0.1:9/mcp"]
+    assert "cannot reach http://127.0.0.1:9/mcp" in str(info.value)
 
 
 def test_http_trailing_slash_is_not_doubled() -> None:
