@@ -225,7 +225,7 @@ def test_interrupt_during_connect_exits_like_the_session(
     command = (
         f'{sys.executable} -c "import os, sys, time; '
         "open(sys.argv[1], 'w').write(str(os.getpid())); "
-        'time.sleep(30)  # l2b-never-ready"'
+        'time.sleep(30)"'
         f" {marker}"
     )
     proc = subprocess.Popen(
