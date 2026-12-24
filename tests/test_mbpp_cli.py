@@ -91,9 +91,12 @@ def _llm_class(
             self,
             models_json: object,
             provider_url: str | None = None,
+            provider: str | None = None,
             **kwargs: object,
         ) -> None:
-            init_log.append({"provider_url": provider_url})
+            init_log.append(
+                {"provider_url": provider_url, "provider": provider}
+            )
             self._replies = iter(replies)
 
         def generate(
@@ -505,13 +508,70 @@ def test_provider_url_reaches_the_client(
         )
     )
     assert code == 0
-    assert init_log == [{"provider_url": "https://example.test/v1"}]
-    # Without the flag the client gets None: each provider keeps its
+    assert init_log == [
+        {"provider_url": "https://example.test/v1", "provider": None}
+    ]
+    # Without the flags the client gets None: each provider keeps its
     # own api_url from the config.
     init_log.clear()
     code = agent_mbpp.main(_argv(tmp_path, output, models_file))
     assert code == 0
-    assert init_log == [{"provider_url": None}]
+    assert init_log == [{"provider_url": None, "provider": None}]
+
+
+def test_provider_flag_without_url_exits_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Catches: --provider accepted without --provider-url — without an
+    # endpoint override there is nothing to bind, so it is refused as
+    # an input error before any server starts.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    _no_server(monkeypatch)
+    monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class([], []))
+    code = agent_mbpp.main(
+        _argv(tmp_path, output, models_file, "--provider", "google")
+    )
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "--provider" in captured.err
+    assert not output.exists()
+
+
+def test_provider_and_url_flags_reach_the_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: the --provider flag dropped between argparse and the
+    # client constructor.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    init_log: list[dict[str, object]] = []
+    monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class([], init_log))
+    missing = tmp_path / "no_such_server.py"
+    monkeypatch.setattr(
+        agent_mbpp,
+        "server_command",
+        lambda: f"{sys.executable} {missing}",
+    )
+    code = agent_mbpp.main(
+        _argv(
+            tmp_path,
+            output,
+            models_file,
+            "--provider-url",
+            "https://proxy.example/v1",
+            "--provider",
+            "google",
+        )
+    )
+    assert code == 0
+    assert init_log == [
+        {"provider_url": "https://proxy.example/v1", "provider": "google"}
+    ]
 
 
 def _no_server(monkeypatch: pytest.MonkeyPatch) -> None:

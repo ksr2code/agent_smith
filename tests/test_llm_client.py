@@ -1491,46 +1491,117 @@ def test_content_list_without_text_parts_is_empty(
     assert resp.text == ""
 
 
-def test_provider_url_overrides_every_provider_endpoint(
+def test_provider_url_override_never_carries_foreign_credentials(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Discriminates: an override reaching only the primary provider
-    # (EVERY provider's endpoint is replaced; names, aliases and key
-    # rings stay as configured).
-    override = "https://proxy.example/v1"
-    models = {
-        "providers": [
-            {
-                "name": "prov_a",
-                "api_url": _A_URL,
-                "keys_env": ["T15_KEY_A1", "T15_KEY_A2"],
-            },
-            {
-                "name": "prov_b",
-                "api_url": _B_URL,
-                "keys_env": ["T15_KEY_B1", "T15_KEY_B2"],
-            },
-        ],
-        "models": [
-            {"canonical": "alpha", "providers": {"prov_a": "a/alpha"}},
-            {"canonical": "beta", "providers": {"prov_b": "b/beta"}},
-        ],
-        "limits": {},
-    }
+    # Discriminates: the T19 review regression — an override naming
+    # provider A's URL keeping provider B reachable, so a fallback
+    # after A's 401s sent B's key and B's alias to A's endpoint. B
+    # must be unreachable once A's URL is requested.
     scripted = _Scripted()
-    scripted.add(200, _reply())
-    scripted.add(200, _reply())
-    seen: list[str] = []
+    scripted.add(401, {"error": {"message": "bad key"}})
+    scripted.add(401, {"error": {"message": "bad key"}})
+    scripted.add(200, _reply())  # the buggy B attempt — must stay unused
+    seen: list[tuple[str, str | None]] = []
     real_handler = scripted.handler
 
     def handler_recording(request: httpx.Request) -> httpx.Response:
-        seen.append(str(request.url))
+        seen.append((str(request.url), request.headers.get("authorization")))
         return real_handler(request)
 
     scripted.handler = handler_recording  # type: ignore[method-assign]
     client = _client(
         scripted,
-        models,
+        _models_ab(),
+        monkeypatch,
+        {
+            "T15_KEY_A1": "sk-a1",
+            "T15_KEY_A2": "sk-a2",
+            "T15_KEY_B1": "sk-b1",
+            "T15_KEY_B2": "sk-b2",
+        },
+        provider_url=_A_URL,
+    )
+    with pytest.raises(LLMError, match="all providers exhausted"):
+        client.generate(_MESSAGES, "zephyr")
+    assert seen == [
+        (f"{_A_URL}/chat/completions", "Bearer sk-a1"),
+        (f"{_A_URL}/chat/completions", "Bearer sk-a2"),
+    ]
+    assert len(scripted.auths) == 2  # B's keys never fired
+
+
+def test_no_override_fallback_uses_each_providers_own_url_and_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: the binding rule leaking into the normal path —
+    # without an override each provider serves from its own api_url
+    # with its own key.
+    scripted = _Scripted()
+    scripted.add(429, {"error": {"message": "rate limited"}})
+    scripted.add(429, {"error": {"message": "rate limited"}})
+    scripted.add(200, _reply())
+    seen: list[tuple[str, str | None]] = []
+    real_handler = scripted.handler
+
+    def handler_recording(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), request.headers.get("authorization")))
+        return real_handler(request)
+
+    scripted.handler = handler_recording  # type: ignore[method-assign]
+    client = _client(
+        scripted,
+        _models_ab(),
+        monkeypatch,
+        {
+            "T15_KEY_A1": "sk-a1",
+            "T15_KEY_A2": "sk-a2",
+            "T15_KEY_B1": "sk-b1",
+            "T15_KEY_B2": "sk-b2",
+        },
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert seen == [
+        (f"{_A_URL}/chat/completions", "Bearer sk-a1"),
+        (f"{_A_URL}/chat/completions", "Bearer sk-a2"),
+        (f"{_B_URL}/chat/completions", "Bearer sk-b1"),
+    ]
+    assert resp.api_url == _B_URL
+
+
+def test_override_matching_no_provider_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: a custom proxy URL silently inheriting every
+    # provider's key ring — refused; it needs provider=.
+    scripted = _Scripted()
+    with pytest.raises(LLMError, match="matches no configured provider"):
+        _client(
+            scripted,
+            _models_ab(),
+            monkeypatch,
+            {
+                "T15_KEY_A1": "sk-a1",
+                "T15_KEY_A2": "sk-a2",
+                "T15_KEY_B1": "sk-b1",
+                "T15_KEY_B2": "sk-b2",
+            },
+            provider_url="https://proxy.example/v1",
+        )
+    assert scripted.auths == []
+
+
+def test_override_with_named_provider_binds_only_that_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: provider= naming whose credentials and alias the
+    # override endpoint must use.
+    override = "https://proxy.example/v1"
+    scripted = _Scripted()
+    scripted.add(200, _reply())
+    client = _client(
+        scripted,
+        _models_ab(),
         monkeypatch,
         {
             "T15_KEY_A1": "sk-a1",
@@ -1539,25 +1610,43 @@ def test_provider_url_overrides_every_provider_endpoint(
             "T15_KEY_B2": "sk-b2",
         },
         provider_url=override,
+        provider="prov_b",
     )
-    first = client.generate(_MESSAGES, "alpha")
-    second = client.generate(_MESSAGES, "beta")
-    assert seen == [
-        f"{override}/chat/completions",
-        f"{override}/chat/completions",
-    ]
-    assert first.api_url == override
-    assert second.api_url == override
-    assert scripted.bodies[0]["model"] == "a/alpha"  # aliases unchanged
-    assert scripted.bodies[1]["model"] == "b/beta"
-    assert scripted.auths == ["Bearer sk-a1", "Bearer sk-b1"]  # rings
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert scripted.auths == ["Bearer sk-b1"]  # provider B's key only
+    assert scripted.bodies[0]["model"] == "b/zephyr-free"  # B's alias
+    assert resp.api_url == override  # the override is what is reported
+
+
+def test_override_unknown_provider_name_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: a typo'd provider= name silently matching
+    # nothing (or everything).
+    scripted = _Scripted()
+    with pytest.raises(LLMError, match="no configured provider named"):
+        _client(
+            scripted,
+            _models_ab(),
+            monkeypatch,
+            {
+                "T15_KEY_A1": "sk-a1",
+                "T15_KEY_A2": "sk-a2",
+                "T15_KEY_B1": "sk-b1",
+                "T15_KEY_B2": "sk-b2",
+            },
+            provider_url="https://proxy.example/v1",
+            provider="nope",
+        )
+    assert scripted.auths == []
 
 
 def test_provider_url_trailing_slash_is_normalized(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Discriminates: a trailing slash in the override doubling the
-    # path separator (exactly one /chat/completions append).
+    # path separator (the override matches after rstrip("/"), is kept
+    # verbatim, and the request appends exactly one /chat/completions).
     scripted = _Scripted()
     scripted.add(200, _reply())
     seen: list[str] = []
@@ -1573,10 +1662,10 @@ def test_provider_url_trailing_slash_is_normalized(
         _models_a(),
         monkeypatch,
         {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
-        provider_url="https://x/v1/",
+        provider_url=f"{_A_URL}/",
     )
     client.generate(_MESSAGES, "zephyr")
-    assert seen == ["https://x/v1/chat/completions"]
+    assert seen == ["https://a.example/v1/chat/completions"]
 
 
 def test_reasoning_tokens_reported_separately_are_included(

@@ -152,6 +152,7 @@ class LLMClient:
         min_request_interval_s: float = 4.0,
         clock: Callable[[], float] | None = None,
         provider_url: str | None = None,
+        provider: str | None = None,
     ) -> None:
         self._backoff_s = backoff_s
         self._sleep = sleep if sleep is not None else time.sleep
@@ -169,19 +170,38 @@ class LLMClient:
             self._env_file_values = _parse_env_file(env_file)
         self._providers = self._build_providers(models_json)
         if provider_url is not None:
-            # T19 (--provider-url): point EVERY provider at one
-            # endpoint; names, model aliases and key rings stay as
-            # configured, and LLMResponse.api_url reports the override.
-            self._providers = [
-                replace(provider, api_url=provider_url)
-                for provider in self._providers
-            ]
+            self._providers = self._bind_override(provider_url, provider)
         self.rings: dict[str, KeyRing] = {
             provider.name: provider.ring for provider in self._providers
         }
         self._providers_by_name: dict[str, _Provider] = {
             provider.name: provider for provider in self._providers
         }
+
+    def _bind_override(
+        self, provider_url: str, provider: str | None
+    ) -> list[_Provider]:
+        """Bind the endpoint override to one provider's credentials."""
+        if provider is not None:
+            kept = [p for p in self._providers if p.name == provider]
+            if not kept:
+                raise LLMError(
+                    f"provider_url override: no configured provider "
+                    f"named '{provider}'"
+                )
+        else:
+            kept = [
+                p
+                for p in self._providers
+                if p.api_url.rstrip("/") == provider_url.rstrip("/")
+            ]
+            if not kept:
+                raise LLMError(
+                    f"provider_url {provider_url} matches no configured "
+                    f"provider api_url; pass provider=<name> to say "
+                    f"whose credentials and model alias to use there"
+                )
+        return [replace(p, api_url=provider_url) for p in kept]
 
     def _resolve_key(self, env_name: str) -> str | None:
         """Resolve one env-var name; the real environment wins."""

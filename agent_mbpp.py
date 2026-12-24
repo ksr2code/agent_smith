@@ -100,8 +100,17 @@ def _build_parser() -> argparse.ArgumentParser:
         "--provider-url",
         default=None,
         help=(
-            "Point every provider at this OpenAI-compatible base URL "
-            "(default: each provider's api_url from the config)"
+            "Bind this OpenAI-compatible base URL to the configured "
+            "provider whose api_url matches it, or the one named by "
+            "--provider (default: each provider's own api_url)"
+        ),
+    )
+    parser.add_argument(
+        "--provider",
+        default=None,
+        help=(
+            "with --provider-url: the configured provider whose "
+            "credentials and model alias to use at that URL"
         ),
     )
     parser.add_argument(
@@ -285,8 +294,17 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(
             "--provider-url is empty; give a base URL or omit the flag"
         )
+    if args.provider is not None and args.provider_url is None:
+        return _fail(
+            "--provider needs --provider-url; without an endpoint "
+            "override each provider uses its own api_url"
+        )
     try:
-        llm = LLMClient(config, provider_url=args.provider_url)
+        llm = LLMClient(
+            config,
+            provider_url=args.provider_url,
+            provider=args.provider,
+        )
     except Exception as exc:  # noqa: BLE001 — an input error, reported
         return _fail(f"cannot build the LLM client: {exc}")
 
