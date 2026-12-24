@@ -753,7 +753,11 @@ def test_ledger_manual_event_waits_for_the_lock(
     argv = ["ledger", "--artifacts-dir", str(art), "--add-manual", "2"]
     with bench_records.batch_lock(art):
         assert mbpp_bench.main(argv) == 2
-    assert "another batch or ledger update holds" in capsys.readouterr().err
+    lock = art / ".batch.lock"
+    assert capsys.readouterr().err == (
+        f"error: another batch or ledger update holds {lock}; "
+        "one at a time per artifacts directory\n"
+    )
     assert not (art / "ledger.jsonl").exists()
     assert mbpp_bench.main(argv) == 0
     assert runs_used(art / "ledger.jsonl") == 2
@@ -772,7 +776,11 @@ def test_run_waits_for_the_lock_and_spends_nothing(
     _set_dummy_key(monkeypatch)
     with bench_records.batch_lock(art):
         assert mbpp_bench.main(_run_argv(root, art, devlog)) == 2
-    assert "another batch or ledger update holds" in capsys.readouterr().err
+    lock = art / ".batch.lock"
+    assert capsys.readouterr().err == (
+        f"error: another batch or ledger update holds {lock}; "
+        "one at a time per artifacts directory\n"
+    )
     assert captured["agent"].calls == []
     assert not (art / "ledger.jsonl").exists()
 

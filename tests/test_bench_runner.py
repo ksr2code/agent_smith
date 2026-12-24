@@ -815,7 +815,11 @@ def test_one_slot_left_two_contenders_the_same_key(tmp_path: Path) -> None:
         thread.join(10)
     assert errors == []
     assert not thread.is_alive()
-    assert str(refused.value).startswith("another batch or ledger update")
+    lock = cfg.artifacts_dir / ".batch.lock"
+    assert str(refused.value) == (
+        f"another batch or ledger update holds {lock}; "
+        "one at a time per artifacts directory"
+    )
     assert calls == ["holder"]
     assert [record.outcome for record in results[0].records] == ["pass"]
     assert [event["event"] for event in _ledger_events(cfg)] == [

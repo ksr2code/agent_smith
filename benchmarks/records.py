@@ -214,7 +214,7 @@ def batch_lock(root: Path) -> Iterator[None]:
             if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
                 raise
             raise BatchLocked(
-                f"another batch or ledger update holds {path}; one at "
+                f"another batch or ledger update holds {path}; one at a "
                 "time per artifacts directory"
             ) from exc
         yield
