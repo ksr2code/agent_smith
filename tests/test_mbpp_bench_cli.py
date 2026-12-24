@@ -8,6 +8,7 @@ import bench_helpers
 import pytest
 
 from benchmarks import mbpp_bench
+from benchmarks import records as bench_records
 from benchmarks.moulinette import GraderError
 from benchmarks.records import append_event, runs_used, write_record
 
@@ -742,3 +743,35 @@ def test_preflight_fails_when_no_model_key_is_set(
     assert "GOOGLE_API_KEY unset" in lines["model keys:"]
     assert "GOOGLE_API_KEY_2 unset" in lines["model keys:"]
     assert len(lines) == len(PREFLIGHT_PREFIXES)
+
+
+def test_ledger_manual_event_waits_for_the_lock(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Catches: a manual event written while a batch holds the ledger.
+    art = tmp_path / "artifacts"
+    argv = ["ledger", "--artifacts-dir", str(art), "--add-manual", "2"]
+    with bench_records.batch_lock(art):
+        assert mbpp_bench.main(argv) == 2
+    assert "another batch or ledger update holds" in capsys.readouterr().err
+    assert not (art / "ledger.jsonl").exists()
+    assert mbpp_bench.main(argv) == 0
+    assert runs_used(art / "ledger.jsonl") == 2
+
+
+def test_run_waits_for_the_lock_and_spends_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Catches: a second batch on one artifacts directory running its
+    # agent while the first is active.
+    root, art, devlog = _layout(tmp_path)
+    captured: dict[str, Any] = {}
+    _patch(monkeypatch, _fake_grader(), captured, _all_solutions())
+    _set_dummy_key(monkeypatch)
+    with bench_records.batch_lock(art):
+        assert mbpp_bench.main(_run_argv(root, art, devlog)) == 2
+    assert "another batch or ledger update holds" in capsys.readouterr().err
+    assert captured["agent"].calls == []
+    assert not (art / "ledger.jsonl").exists()

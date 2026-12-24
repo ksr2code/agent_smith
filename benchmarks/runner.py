@@ -20,6 +20,7 @@ from benchmarks.records import (
     RunRecord,
     append_devlog_rows,
     append_event,
+    batch_lock,
     runs_used,
     write_record,
 )
@@ -498,39 +499,47 @@ def run_batch(
     git_state_fn: Callable[[Path], tuple[str, bool]] = git_state,
     on_record: Callable[[RunRecord], None] | None = None,
 ) -> BatchResult:
-    pending = [
-        key
-        for key in keys
-        if not (key.dir_under(cfg.artifacts_dir) / "result.json").is_file()
-    ]
-    used = runs_used(cfg.ledger_path)
-    if used + len(pending) > cfg.max_total_runs:
-        raise BudgetExceeded(
-            f"budget exceeded: {used} used + {len(pending)} planned > "
-            f"{cfg.max_total_runs} max (remaining {cfg.max_total_runs - used})"
-        )
-    commit, dirty = git_state_fn(cfg.repo_root)
-    if dirty and cfg.split == "test" and not cfg.allow_dirty:
-        raise DirtyTree(f"test split refused on a dirty tree at {commit}")
-    records: list[RunRecord] = []
-    for index, key in enumerate(pending):
-        # a duplicate in the plan, or a concurrent batch, may have
-        # finished this key while earlier runs of this batch were going
-        if (key.dir_under(cfg.artifacts_dir) / "result.json").is_file():
-            continue
-        record = run_one(
-            cfg, key, grader=grader, agent=agent, commit=commit, dirty=dirty
-        )
-        records.append(record)
-        if on_record is not None:
-            on_record(record)
-        if index + 1 < len(pending):
-            pause = (
-                cfg.provider_cooldown_s
-                if record.outcome == "provider"
-                else cfg.pause_s
+    """Run the unrecorded keys under the artifacts directory's lock."""
+    with batch_lock(cfg.ledger_path.parent):
+        pending = [
+            key
+            for key in keys
+            if not (key.dir_under(cfg.artifacts_dir) / "result.json").is_file()
+        ]
+        used = runs_used(cfg.ledger_path)
+        if used + len(pending) > cfg.max_total_runs:
+            raise BudgetExceeded(
+                f"budget exceeded: {used} used + {len(pending)} planned > "
+                f"{cfg.max_total_runs} max "
+                f"(remaining {cfg.max_total_runs - used})"
             )
-            sleep(pause)
+        commit, dirty = git_state_fn(cfg.repo_root)
+        if dirty and cfg.split == "test" and not cfg.allow_dirty:
+            raise DirtyTree(f"test split refused on a dirty tree at {commit}")
+        records: list[RunRecord] = []
+        for index, key in enumerate(pending):
+            # a duplicate in the plan, or a concurrent batch, may have
+            # finished this key while earlier runs of this batch were going
+            if (key.dir_under(cfg.artifacts_dir) / "result.json").is_file():
+                continue
+            record = run_one(
+                cfg,
+                key,
+                grader=grader,
+                agent=agent,
+                commit=commit,
+                dirty=dirty,
+            )
+            records.append(record)
+            if on_record is not None:
+                on_record(record)
+            if index + 1 < len(pending):
+                pause = (
+                    cfg.provider_cooldown_s
+                    if record.outcome == "provider"
+                    else cfg.pause_s
+                )
+                sleep(pause)
     passed = all(record.outcome == "pass" for record in records)
     return BatchResult(records, 0 if passed else 1)
 

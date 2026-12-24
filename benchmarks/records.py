@@ -1,9 +1,12 @@
 """Run records, the budget ledger and the append-only devlog."""
 
 import dataclasses
+import errno
+import fcntl
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -187,6 +190,32 @@ def runs_used(ledger: Path) -> int:
             except (TypeError, ValueError):
                 used += 1  # an unreadable count still counts as one run
     return used
+
+
+LOCK_NAME = ".batch.lock"
+
+
+class BatchLocked(RuntimeError):
+    """Another batch or ledger update holds the artifacts directory."""
+
+
+@contextmanager
+def batch_lock(root: Path) -> Iterator[None]:
+    """Hold one artifacts directory for a single writer."""
+    path = root / LOCK_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Closing the stream frees the lock, also when the process dies.
+    with path.open("a", encoding="utf-8") as stream:
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise
+            raise BatchLocked(
+                f"another batch or ledger update holds {path}; one at "
+                "time per artifacts directory"
+            ) from exc
+        yield
 
 
 def append_devlog_rows(path: Path, records: Sequence[RunRecord]) -> None:

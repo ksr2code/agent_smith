@@ -57,5 +57,7 @@ grader's literal `Overall: PASSED`. Outcomes: `pass`, `logic` (claimed
 success the grader rejects within limits), `budget`, `latency`, `crash`,
 `provider`, `infra`. Runs are never re-run or overwritten under the same
 label; the ledger under the artifacts directory enforces a ceiling of
-task runs (`--max-total-runs`, default 120). Tune on the `train` split;
+task runs (`--max-total-runs`, default 120). One batch, or one manual
+`ledger` update, runs at a time per artifacts directory; a second is
+refused while `.batch.lock` is held. Tune on the `train` split;
 `test` requires a clean tree (`--allow-dirty` overrides).

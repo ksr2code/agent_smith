@@ -5,6 +5,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,14 +13,19 @@ from types import SimpleNamespace
 import bench_helpers
 import pytest
 
+from benchmarks import records as bench_records
 from benchmarks import runner as bench_runner
 from benchmarks.records import (
+    RunKey,
     append_event,
     load_record,
     runs_used,
     write_record,
 )
 from benchmarks.runner import (
+    AgentOutcome,
+    BatchResult,
+    BenchConfig,
     BudgetExceeded,
     DirtyTree,
     git_state,
@@ -730,3 +736,157 @@ def test_read_limits_reads_the_named_benchmark(tmp_path: Path) -> None:
     assert read_limits(path, "mbpp") == limits
     with pytest.raises(ValueError, match="swebench"):
         read_limits(path, "swebench")
+
+
+def _ledger_events(cfg: BenchConfig) -> list[dict[str, object]]:
+    text = cfg.ledger_path.read_text(encoding="utf-8")
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def test_one_slot_left_two_contenders_the_same_key(tmp_path: Path) -> None:
+    # Catches: two batches both passing the budget check before either
+    # writes a start event, so one slot is spent twice.
+    cfg = bench_helpers.make_cfg(tmp_path, max_total_runs=1)
+    (key,) = plan_batch(cfg, [1], 1)
+    run_dir = key.dir_under(cfg.artifacts_dir)
+    finishing = bench_helpers.make_fake_agent(
+        solutions={
+            key.task_id: (
+                0,
+                False,
+                bench_helpers.solution_dict(
+                    success=True, task_id=str(key.task_id)
+                ),
+            )
+        }
+    )
+    grader = bench_helpers.FakeGrader(
+        validate_results={
+            str(run_dir / "solution.json"): bench_helpers.passing_verdict()
+        }
+    )
+    inside = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+    errors: list[BaseException] = []
+    results: list[BatchResult] = []
+
+    def holder(k: RunKey, *paths: Path) -> AgentOutcome:
+        calls.append("holder")
+        inside.set()
+        release.wait(10)
+        return finishing(k, *paths)
+
+    def latecomer(k: RunKey, *paths: Path) -> AgentOutcome:
+        calls.append("latecomer")
+        raise AssertionError("the latecomer ran the agent")
+
+    def contend() -> None:
+        try:
+            results.append(
+                run_batch(
+                    cfg,
+                    [key],
+                    grader=grader,
+                    agent=holder,
+                    sleep=lambda s: None,
+                )
+            )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=contend)
+    thread.start()
+    try:
+        assert inside.wait(10), "the holder never reached its agent"
+        with pytest.raises(bench_records.BatchLocked) as refused:
+            run_batch(
+                cfg,
+                [key],
+                grader=grader,
+                agent=latecomer,
+                sleep=lambda s: None,
+            )
+    finally:
+        release.set()
+        thread.join(10)
+    assert errors == []
+    assert not thread.is_alive()
+    assert str(refused.value).startswith("another batch or ledger update")
+    assert calls == ["holder"]
+    assert [record.outcome for record in results[0].records] == ["pass"]
+    assert [event["event"] for event in _ledger_events(cfg)] == [
+        "start",
+        "finish",
+    ]
+    found = list(cfg.artifacts_dir.glob("*/*/runs/*/*/result.json"))
+    assert found == [run_dir / "result.json"]
+
+
+def test_a_batch_proceeds_after_an_interrupted_one(tmp_path: Path) -> None:
+    # Catches: an interrupted batch keeping the artifacts directory
+    # locked for the next one.
+    cfg = bench_helpers.make_cfg(tmp_path)
+    first, second = plan_batch(cfg, [1], 2)
+    grader = bench_helpers.FakeGrader(
+        validate_results={
+            str(second.dir_under(cfg.artifacts_dir) / "solution.json"): (
+                bench_helpers.passing_verdict()
+            )
+        }
+    )
+
+    def interrupt(k: RunKey, *paths: Path) -> AgentOutcome:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        run_batch(
+            cfg, [first], grader=grader, agent=interrupt, sleep=lambda s: None
+        )
+    assert (cfg.artifacts_dir / ".batch.lock").is_file()
+    agent = bench_helpers.make_fake_agent(
+        solutions={
+            second.task_id: (
+                0,
+                False,
+                bench_helpers.solution_dict(
+                    success=True, task_id=str(second.task_id)
+                ),
+            )
+        }
+    )
+    result = run_batch(
+        cfg, [second], grader=grader, agent=agent, sleep=lambda s: None
+    )
+    assert [record.outcome for record in result.records] == ["pass"]
+
+
+def test_the_lock_dies_with_its_holder(tmp_path: Path) -> None:
+    # Catches: the lock file of a killed batch refusing every later one.
+    root = tmp_path / "artifacts"
+    root.mkdir()
+    script = (
+        "import fcntl, sys, time\n"
+        "stream = open(sys.argv[1], 'a')\n"
+        "fcntl.flock(stream, fcntl.LOCK_EX)\n"
+        "print('locked', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-c", script, str(root / ".batch.lock")],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "locked"
+        with (
+            pytest.raises(bench_records.BatchLocked),
+            bench_records.batch_lock(root),
+        ):
+            pass
+    finally:
+        holder.kill()
+        holder.wait(10)
+    with bench_records.batch_lock(root):
+        pass

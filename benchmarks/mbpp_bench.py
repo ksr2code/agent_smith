@@ -18,9 +18,11 @@ from benchmarks.moulinette import (
     repo_root,
 )
 from benchmarks.records import (
+    BatchLocked,
     RunRecord,
     append_devlog_rows,
     append_event,
+    batch_lock,
     iter_records,
     rows_missing_from_devlog,
     runs_used,
@@ -82,6 +84,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     except GraderNotFound as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except BatchLocked as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
@@ -223,10 +228,11 @@ def _cmd_ledger(args: argparse.Namespace) -> int:
         )
         return 2
     if args.add_manual is not None:
-        append_event(
-            ledger,
-            {"event": "manual", "n": args.add_manual, "note": args.note},
-        )
+        with batch_lock(args.artifacts_dir):
+            append_event(
+                ledger,
+                {"event": "manual", "n": args.add_manual, "note": args.note},
+            )
     used = runs_used(ledger)
     left = args.max_total_runs - used
     print(f"ledger: {used}/{args.max_total_runs} used, {left} remaining")
