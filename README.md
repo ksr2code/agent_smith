@@ -16,7 +16,46 @@ limits.
 - `docs/planning/IMPLEMENTATION_PLAN.md` — task-by-task specification and acceptance gates
 - `docs/planning/TEAM_WORKFLOW.md` — how we work: ownership, reviews, routine
 
-## Setup (placeholder — expanded as the project grows)
+## Setup
 
-uv sync
-make test
+```bash
+uv sync          # Python 3.10 project environment
+make test        # unit tests (no network, no LLM calls)
+```
+
+### Grader (moulinette)
+
+The grader lives NEXT TO this repository — the exam's own layout
+(`--moulinette-path`); inside the repository the enclosing `.gitignore`
+makes its build produce an empty wheel. Put it at `../moulinette`, or
+point `MOULINETTE_DIR` (or `--moulinette-dir`) at it:
+
+```bash
+git clone <moulinette-url> ../moulinette && (cd ../moulinette && uv sync)
+```
+
+`validate` needs a Docker-compatible daemon. On Fedora with rootless
+podman: `systemctl --user enable --now podman.socket` and export
+`DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock` (the bench
+harness sets this itself when the socket exists and the variable is
+unset).
+
+## Benchmarks (MBPP)
+
+```bash
+make bench-mbpp ARGS="preflight --model gemini-3.5-flash-lite"
+make bench-mbpp ARGS="run --label try1 --split train --seeds 1 --n-tasks 5 --model gemini-3.5-flash-lite"
+make bench-mbpp ARGS="report --label try1"
+make bench-mbpp ARGS="compare --a try1 --b try2"
+```
+
+Each task run is dump → `python -m agent_mbpp` (own process group, kill
+timeout) → `moulinette_eval validate` → one JSON record under
+`cache/mbpp_bench/<label>/<split>-<seed>/runs/<model>/<task>/` and one
+append-only row in `benchmarks/mbpp_devlog.md`. A run passes only on the
+grader's literal `Overall: PASSED`. Outcomes: `pass`, `logic` (claimed
+success the grader rejects within limits), `budget`, `latency`, `crash`,
+`provider`, `infra`. Runs are never re-run or overwritten under the same
+label; the ledger under the artifacts directory enforces a ceiling of
+task runs (`--max-total-runs`, default 120). Tune on the `train` split;
+`test` requires a clean tree (`--allow-dirty` overrides).
