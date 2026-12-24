@@ -119,6 +119,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         keys,
         grader=grader,
         agent=agent,
+        git_state_fn=git_state,
         on_record=lambda record: print(_run_line(record), flush=True),
     )
     passed = sum(1 for r in result.records if r.outcome == "pass")
