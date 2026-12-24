@@ -195,6 +195,71 @@ def test_mcp_usage_errors_start_no_server(
     )
 
 
+def test_server_dying_after_init_leaves_the_repl_running() -> None:
+    # Catches: a server that dies between connect and list_tools being
+    # treated as fatal instead of a continue-without-tools failure.
+    fixture = (
+        Path(__file__).resolve().parent
+        / "fixtures"
+        / "die_after_init_server.py"
+    )
+    result = _run_sandbox(
+        "--mcp-stdio",
+        f"{sys.executable} {fixture}",
+        user_input='final_answer("42")\nexit\n',
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Continuing without MCP tools." in result.stderr
+    assert result.stdout == "sandbox> [final_answer] 42\nsandbox> "
+
+
+def test_interrupt_during_connect_exits_like_the_session(
+    tmp_path: Path,
+) -> None:
+    # Catches: a Ctrl+C inside the connect window dying from the signal
+    # with a raw traceback instead of one stderr line and exit 130.
+    # The server records its pid in a file, because pgrep -f would also
+    # match the CLI's own command line.
+    marker = tmp_path / "started"
+    entry_point = Path(sys.executable).with_name("sandbox")
+    command = (
+        f'{sys.executable} -c "import os, sys, time; '
+        "open(sys.argv[1], 'w').write(str(os.getpid())); "
+        'time.sleep(30)  # l2b-never-ready"'
+        f" {marker}"
+    )
+    proc = subprocess.Popen(
+        [str(entry_point), "--mcp-stdio", command],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdin is not None
+    try:
+        deadline = time.monotonic() + 10.0
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert marker.exists(), "the server never started"
+        pid = int(marker.read_text(encoding="utf-8"))
+        proc.send_signal(signal.SIGINT)
+        _, stderr = proc.communicate(timeout=10)
+        assert proc.returncode == 130, stderr
+        assert stderr == "\n"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.stdin.close()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.1)
+    raise AssertionError("the server outlived the REPL")
+
+
 @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
 def test_interrupt_during_connect_closes_the_client(
     monkeypatch: pytest.MonkeyPatch, interrupt: type[BaseException]

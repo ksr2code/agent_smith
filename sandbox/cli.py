@@ -168,21 +168,24 @@ def main(argv: list[str] | None = None) -> None:
         parser.error(str(exc))
     _mcp_usage_error(parser, args)
 
-    # The MCP server's tools become functions inside the Worker.
-    tools: list[ToolInfo] = []
-    dispatcher: _NoToolsDispatcher | ToolDispatcher = _NoToolsDispatcher()
+    # The client is closed by the finally below once it exists; from
+    # the first connect onward every failure takes the session's exit
+    # paths.
     manager: MCPClientManager | None = None
-    if args.mcp_server is not None:
-        manager, tools = _connect_tools("--mcp-server", args.mcp_server)
-    elif args.mcp_stdio is not None:
-        manager, tools = _connect_tools("--mcp-stdio", args.mcp_stdio)
-    if manager is not None:
-        dispatcher = ToolDispatcher(manager, tools)
-    # Escape characters that the terminal's encoding cannot represent.
-    if isinstance(sys.stdout, io.TextIOWrapper):
-        sys.stdout.reconfigure(errors="backslashreplace")
-    parent = SandboxProcess(cfg, tools, dispatcher)
     try:
+        # The MCP server's tools become functions inside the Worker.
+        tools: list[ToolInfo] = []
+        dispatcher: _NoToolsDispatcher | ToolDispatcher = _NoToolsDispatcher()
+        if args.mcp_server is not None:
+            manager, tools = _connect_tools("--mcp-server", args.mcp_server)
+        elif args.mcp_stdio is not None:
+            manager, tools = _connect_tools("--mcp-stdio", args.mcp_stdio)
+        if manager is not None:
+            dispatcher = ToolDispatcher(manager, tools)
+        # Escape characters that the terminal's encoding cannot represent.
+        if isinstance(sys.stdout, io.TextIOWrapper):
+            sys.stdout.reconfigure(errors="backslashreplace")
+        parent = SandboxProcess(cfg, tools, dispatcher)
         _run_session(parent)
     except BrokenPipeError:
         # A downstream reader closed stdout. Redirect Python's final flush.
