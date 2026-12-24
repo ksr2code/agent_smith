@@ -4,25 +4,36 @@ persistent sandbox can mask a missing import), or through the
 run_tests MCP tool of the already-connected server.
 
 Veto rule (both arms): an answer is accepted if and only if its fresh
-run passes. The validator vetoes on a definitive failed run. It does
-NOT veto (returns True) when the task deadline has expired, or when
-its own plumbing fails — SandboxError on the sandbox arm, an error
-reply or an unparsable/non-conforming tool answer on the MCP arm.
-Those are infrastructure failures, not evidence against the answer.
+run passes ("error", "timeout" and "killed" veto). A plumbing failure
+— SandboxError on the sandbox arm, an error or unparsable reply on
+the MCP arm — or an expired deadline is not a verdict: the validator
+raises FinalCheckUnavailable so the model is asked again; acceptance
+still requires an actual ok.
 """
 
 import contextlib
 import json
 import time
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
-from agent.loop import FinalValidator
 from contracts import ToolArguments, ToolDispatcher, ToolReply
 from mcp_tools_mbpp import _assemble
 from models import SandboxConfig
 from sandbox.process import SandboxError, SandboxProcess
 
+if TYPE_CHECKING:
+    from agent.loop import FinalValidator
+
 FINAL_CHECK_ARMS = ("sandbox", "mcp")
+
+
+class FinalCheckUnavailable(SandboxError):
+    """The check itself could not run; not evidence against the answer."""
+
+
+class FinalCheckDeadlineExceeded(FinalCheckUnavailable):
+    """The task deadline passed before the check could run."""
 
 
 @dataclass
@@ -62,15 +73,16 @@ def build_final_validator(
     deadline: float,
     *,
     log: FinalCheckLog | None = None,
-) -> FinalValidator:
+) -> "FinalValidator":
     """Build a check that re-runs the grader-ordered tests on one
     answer in a fresh sandbox per call. With ``log``, every attempt
     records its outcome."""
 
     def validate(answer: str) -> bool:
-        # The budget is spent: accept rather than veto on time.
         if time.monotonic() >= deadline:
-            return True
+            raise FinalCheckDeadlineExceeded(
+                "the task deadline expired before the final check"
+            )
         started = time.monotonic()
         if log is not None:
             log.checks += 1
@@ -80,12 +92,13 @@ def build_final_validator(
                 _assemble(answer, test_imports, test_list),
                 task_deadline=deadline,
             )
-        except SandboxError:
-            # Worker or protocol failure: never count it against the
-            # answer.
+        except SandboxError as exc:
+            # Plumbing failure, not a verdict: the loop asks again.
             if log is not None:
                 log.infra_failures += 1
-            return True
+            raise FinalCheckUnavailable(
+                str(exc) or type(exc).__name__
+            ) from exc
         finally:
             if log is not None:
                 log.durations_ms.append(
@@ -109,7 +122,7 @@ def build_mcp_final_validator(
     deadline: float,
     *,
     log: FinalCheckLog | None = None,
-) -> FinalValidator:
+) -> "FinalValidator":
     """Build a check that re-runs the public tests on one answer
     through the run_tests tool of the connected MCP server. With
     ``log``, every attempt records its outcome."""

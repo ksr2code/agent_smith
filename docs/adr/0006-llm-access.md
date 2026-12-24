@@ -105,3 +105,11 @@ unchanged:
   — before the key is yielded back to the ring. The ladder text
   above says a five-attempt cap; the shipped (tested) code counts
   the initial attempt separately.
+
+## Amendment — 2026-12-24: an explicit endpoint is bound to one provider
+
+An endpoint override (`--provider-url`) keeps only the provider(s)
+whose configured `api_url` matches it — or the one named by the new
+`--provider` flag — and drops the rest from the client: a fallback
+must never carry one provider's credential (and model alias) to
+another provider's endpoint.

@@ -1,8 +1,9 @@
 """Tests for the final validator (T19): grader-exact assembly, a
-fresh sandbox per check, and the veto rule (accept only on status
-"ok"; never veto on an expired deadline, SandboxError or a sandbox
-that fails to start). The T20 tests add the MCP arm (the run_tests
-tool as the checker) and the optional final-check log.
+fresh sandbox per check, and the verdict rule (accept only on status
+"ok"; an expired deadline or a plumbing failure is not a verdict —
+the validator raises FinalCheckUnavailable instead). The T20 tests
+add the MCP arm (the run_tests tool as the checker, the same rule)
+and the optional final-check log.
 """
 
 import subprocess
@@ -16,7 +17,9 @@ import pytest
 
 import agent.final_check
 from agent.final_check import (
+    FinalCheckDeadlineExceeded,
     FinalCheckLog,
+    FinalCheckUnavailable,
     build_final_validator,
     build_mcp_final_validator,
 )
@@ -144,27 +147,38 @@ def test_timeout_is_vetoed() -> None:
 def test_expired_deadline_never_executes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Catches: sandbox work started after the budget's deadline.
+    # Catches: sandbox work started after the budget's deadline — or
+    # expiry answered with an acceptance instead of a raise.
     cls, built, seen = _recording()
     monkeypatch.setattr(agent.final_check, "SandboxProcess", cls)
     validator = build_final_validator(
         load_config(None), [], ["assert f() == 1"], time.monotonic() - 1
     )
-    assert validator("def f(): return 1") is True
+    with pytest.raises(FinalCheckDeadlineExceeded):
+        validator("def f(): return 1")
     assert built == []
     assert seen == []
 
 
-def test_sandbox_start_failure_does_not_veto(
+def test_sandbox_start_failure_raises_and_still_cleans_up(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Catches: an infrastructure failure misread as a wrong answer.
+    # Catches: an infrastructure failure misread as a verdict, or a
+    # skipped teardown after it.
+    shutdowns: list[SandboxProcess] = []
+
     def broken_start(self: SandboxProcess) -> None:
         raise SandboxError("worker did not start")
 
+    def recording_shutdown(self: SandboxProcess) -> None:
+        shutdowns.append(self)
+
     monkeypatch.setattr(SandboxProcess, "start", broken_start)
+    monkeypatch.setattr(SandboxProcess, "shutdown", recording_shutdown)
     validator = _validator([], ["assert f() == 1"])
-    assert validator("def f(): return 1") is True
+    with pytest.raises(FinalCheckUnavailable):
+        validator("def f(): return 1")
+    assert len(shutdowns) == 1
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="ps sweep")

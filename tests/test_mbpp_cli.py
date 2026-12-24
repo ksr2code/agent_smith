@@ -19,7 +19,7 @@ from llm.client import LLMResponse
 from mcp_client.manager import MCPClientError
 from models import MBPPTaskInput, SolutionOutput
 from sandbox.config import load_config
-from sandbox.process import ExecutionResult, SandboxProcess
+from sandbox.process import ExecutionResult, SandboxError, SandboxProcess
 
 API_URL = "https://example.test/v1"
 MODEL_NAME = "gemini-3.5-flash"
@@ -92,9 +92,12 @@ def _llm_class(
             self,
             models_json: object,
             provider_url: str | None = None,
+            provider: str | None = None,
             **kwargs: object,
         ) -> None:
-            init_log.append({"provider_url": provider_url})
+            init_log.append(
+                {"provider_url": provider_url, "provider": provider}
+            )
             self._replies = iter(replies)
 
         def generate(
@@ -117,7 +120,8 @@ def _write_task(tmp_path: Path) -> Path:
     return path
 
 
-def _write_models(tmp_path: Path, **limit_overrides: object) -> Path:
+def _models_payload(**limit_overrides: object) -> dict[str, object]:
+    """A valid models config dict, with limits.mbpp overridden."""
     mbpp: dict[str, object] = {
         "max_iterations": 5,
         "max_input_tokens": 6000,
@@ -125,7 +129,7 @@ def _write_models(tmp_path: Path, **limit_overrides: object) -> Path:
         "max_time_seconds": 120.0,
     }
     mbpp.update(limit_overrides)
-    data = {
+    return {
         "models": [
             {
                 "canonical": MODEL_NAME,
@@ -141,6 +145,10 @@ def _write_models(tmp_path: Path, **limit_overrides: object) -> Path:
         ],
         "limits": {"mbpp": mbpp},
     }
+
+
+def _write_models(tmp_path: Path, **limit_overrides: object) -> Path:
+    data = _models_payload(**limit_overrides)
     path = tmp_path / "models.json"
     path.write_text(json.dumps(data), encoding="utf-8")
     return path
@@ -506,13 +514,70 @@ def test_provider_url_reaches_the_client(
         )
     )
     assert code == 0
-    assert init_log == [{"provider_url": "https://example.test/v1"}]
-    # Without the flag the client gets None: each provider keeps its
+    assert init_log == [
+        {"provider_url": "https://example.test/v1", "provider": None}
+    ]
+    # Without the flags the client gets None: each provider keeps its
     # own api_url from the config.
     init_log.clear()
     code = agent_mbpp.main(_argv(tmp_path, output, models_file))
     assert code == 0
-    assert init_log == [{"provider_url": None}]
+    assert init_log == [{"provider_url": None, "provider": None}]
+
+
+def test_provider_flag_without_url_exits_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Catches: --provider accepted without --provider-url — without an
+    # endpoint override there is nothing to bind, so it is refused as
+    # an input error before any server starts.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    _no_server(monkeypatch)
+    monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class([], []))
+    code = agent_mbpp.main(
+        _argv(tmp_path, output, models_file, "--provider", "google")
+    )
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "--provider" in captured.err
+    assert not output.exists()
+
+
+def test_provider_and_url_flags_reach_the_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: the --provider flag dropped between argparse and the
+    # client constructor.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    init_log: list[dict[str, object]] = []
+    monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class([], init_log))
+    missing = tmp_path / "no_such_server.py"
+    monkeypatch.setattr(
+        agent_mbpp,
+        "server_command",
+        lambda: f"{sys.executable} {missing}",
+    )
+    code = agent_mbpp.main(
+        _argv(
+            tmp_path,
+            output,
+            models_file,
+            "--provider-url",
+            "https://proxy.example/v1",
+            "--provider",
+            "google",
+        )
+    )
+    assert code == 0
+    assert init_log == [
+        {"provider_url": "https://proxy.example/v1", "provider": "google"}
+    ]
 
 
 def _no_server(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -614,6 +679,45 @@ def test_invalid_models_config_exits_one(
     assert code == 1, why
     captured = capsys.readouterr()
     assert "models config" in captured.err
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("payload", "needle"),
+    [
+        (_models_payload(max_iterations=1.5), "max_iterations"),
+        (_models_payload(max_time_seconds=float("nan")), "max_time_seconds"),
+        (
+            {
+                **_models_payload(),
+                "models": [{"canonical": [MODEL_NAME], "providers": {}}],
+            },
+            "canonical",
+        ),
+    ],
+    ids=["float-iterations", "nan-time-limit", "list-canonical"],
+)
+def test_malformed_config_values_exit_one_before_any_server(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    payload: object,
+    needle: str,
+) -> None:
+    # Catches: a limit or model field of the wrong type or value
+    # reaching the Budget or the client — refused before any server
+    # starts, one clear message naming the file and the field.
+    _write_task(tmp_path)
+    bad = tmp_path / "models_bad.json"
+    bad.write_text(json.dumps(payload), encoding="utf-8")
+    output = tmp_path / "solution.json"
+    _no_server(monkeypatch)
+    monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class([], []))
+    code = agent_mbpp.main(_argv(tmp_path, output, bad))
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "models config" in captured.err
+    assert needle in captured.err
     assert not output.exists()
 
 
@@ -1043,3 +1147,83 @@ def test_unwritable_final_check_log_exits_1_after_the_solution_is_saved(
     assert "cannot save" in captured.err
     assert output.exists()
     assert not log_path.exists()
+
+
+def _submit(code: str) -> LLMResponse:
+    """One iteration: define the function and submit it directly."""
+    block = "code = " + json.dumps(code) + "\nfinal_answer(code)"
+    return _reply(block)
+
+
+def test_unverifiable_submission_is_never_marked_successful(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: the T19 review regression — a validation worker that
+    # cannot start saved a WRONG answer with success=true. The check
+    # must refuse to fake a verdict: the run ends in the budget stop,
+    # the artifact stays failed, and the observation names the cause.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path, max_iterations=1)
+    output = tmp_path / "solution.json"
+
+    class BrokenStart(SandboxProcess):
+        def start(self) -> None:
+            raise SandboxError("worker did not start")
+
+    monkeypatch.setattr(agent.final_check, "SandboxProcess", BrokenStart)
+    monkeypatch.setattr(
+        agent_mbpp,
+        "LLMClient",
+        _llm_class([_submit("def add(a, b):\n    return 0")], []),
+    )
+    code = agent_mbpp.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.error is not None and "Budget exhausted" in sol.error
+    assert len(sol.steps) == 1
+    assert sol.steps[0].input_tokens > 0
+    assert sol.steps[0].output_tokens > 0
+    assert "could not run" in sol.steps[0].sandbox_output
+    assert "worker did not start" in sol.steps[0].sandbox_output
+
+
+def test_healthy_check_accepts_a_correct_submission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Control: with a healthy validation worker, the same one-shot
+    # path must still succeed on a correct answer.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path, max_iterations=1)
+    output = tmp_path / "solution.json"
+    monkeypatch.setattr(
+        agent_mbpp,
+        "LLMClient",
+        _llm_class([_submit("def add(a, b):\n    return a + b")], []),
+    )
+    code = agent_mbpp.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is True
+    assert "def add(a, b)" in sol.solution
+
+
+def test_healthy_check_rejects_a_wrong_submission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Control: with a healthy worker, a wrong answer fails through the
+    # ordinary rejection message, never the unavailable note.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path, max_iterations=1)
+    output = tmp_path / "solution.json"
+    monkeypatch.setattr(
+        agent_mbpp,
+        "LLMClient",
+        _llm_class([_submit("def add(a, b):\n    return 0")], []),
+    )
+    code = agent_mbpp.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert "rejected by the final check" in sol.steps[0].sandbox_output
+    assert "could not run" not in sol.steps[0].sandbox_output

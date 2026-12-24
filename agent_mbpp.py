@@ -13,6 +13,7 @@ log) that cannot be written; 2 = usage error (argparse's own).
 import argparse
 import contextlib
 import json
+import math
 import os
 import shlex
 import sys
@@ -106,8 +107,17 @@ def _build_parser() -> argparse.ArgumentParser:
         "--provider-url",
         default=None,
         help=(
-            "Point every provider at this OpenAI-compatible base URL "
-            "(default: each provider's api_url from the config)"
+            "Bind this OpenAI-compatible base URL to the configured "
+            "provider whose api_url matches it, or the one named by "
+            "--provider (default: each provider's own api_url)"
+        ),
+    )
+    parser.add_argument(
+        "--provider",
+        default=None,
+        help=(
+            "with --provider-url: the configured provider whose "
+            "credentials and model alias to use at that URL"
         ),
     )
     parser.add_argument(
@@ -169,10 +179,49 @@ def _load_models_config(path: Path) -> dict[str, Any]:
             raise TypeError(
                 f"models config {path}: limits.mbpp.{key} must be a number"
             )
+    iterations = mbpp["max_iterations"]
+    if not isinstance(iterations, int):
+        raise TypeError(
+            f"models config {path}: limits.mbpp.max_iterations must"
+            " be an integer"
+        )
+    if iterations < 1:
+        raise ValueError(
+            f"models config {path}: limits.mbpp.max_iterations must be >= 1"
+        )
+    for key in ("max_input_tokens", "max_output_tokens", "max_time_seconds"):
+        value = mbpp[key]
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(
+                f"models config {path}: limits.mbpp.{key} must be a"
+                " finite number > 0"
+            )
     if not isinstance(data.get("models"), list):
         raise TypeError(f"models config {path}: 'models' must be a list")
     if not isinstance(data.get("providers"), list):
         raise TypeError(f"models config {path}: 'providers' must be a list")
+    for entry in data["models"]:
+        if not isinstance(entry, dict):
+            raise TypeError(
+                f"models config {path}: every models entry must be an object"
+            )
+        canonical = entry.get("canonical")
+        if not isinstance(canonical, str) or not canonical:
+            raise TypeError(
+                f"models config {path}: every models entry needs a"
+                " non-empty string canonical"
+            )
+        if not isinstance(entry.get("providers"), dict):
+            raise TypeError(
+                f"models config {path}: models entry '{canonical}'"
+                " needs an object providers"
+            )
+    for item in data["providers"]:
+        if not isinstance(item, dict):
+            raise TypeError(
+                f"models config {path}: every providers entry must be"
+                " an object"
+            )
     return data
 
 
@@ -341,8 +390,17 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(
             "--provider-url is empty; give a base URL or omit the flag"
         )
+    if args.provider is not None and args.provider_url is None:
+        return _fail(
+            "--provider needs --provider-url; without an endpoint "
+            "override each provider uses its own api_url"
+        )
     try:
-        llm = LLMClient(config, provider_url=args.provider_url)
+        llm = LLMClient(
+            config,
+            provider_url=args.provider_url,
+            provider=args.provider,
+        )
     except Exception as exc:  # noqa: BLE001 — an input error, reported
         return _fail(f"cannot build the LLM client: {exc}")
 
