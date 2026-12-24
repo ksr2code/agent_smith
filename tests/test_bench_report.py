@@ -174,6 +174,38 @@ def test_excluding_infra_line_carries_its_own_verdict() -> None:
     )
 
 
+def test_an_empty_label_is_not_evaluated() -> None:
+    text = report.render_summary(report.summarize([]))
+    assert "Pass: 0/0 — target >=80%: not evaluated" in text
+    assert "Pass excluding infra: 0/0 — target >=80%: not evaluated" in text
+    assert "Wall time (harness, s): - — p95 <= 100 s: not evaluated" in text
+    assert "Tokens in: median - |" in text
+    assert "Requests: median - |" in text
+    assert "NOT met" not in text
+    assert "met" not in text
+
+
+def test_compare_warns_when_the_arms_differ_in_model() -> None:
+    arm_a = [bench_helpers.make_record(label="A", model="m1")]
+    arm_b = [bench_helpers.make_record(label="B", model="m2")]
+    comparison = report.compare(arm_a, arm_b)
+    assert comparison["same_model"] is False
+    assert comparison["same_split"] is True
+    text = report.render_comparison(comparison)
+    assert "WARNING: Arms: model identical — no; split identical — yes" in text
+
+
+def test_compare_identical_arms_are_not_warned() -> None:
+    arm_a = [bench_helpers.make_record(label="A")]
+    arm_b = [bench_helpers.make_record(label="B")]
+    comparison = report.compare(arm_a, arm_b)
+    assert comparison["same_model"] is True
+    assert comparison["same_split"] is True
+    text = report.render_comparison(comparison)
+    assert "- Arms: model identical — yes; split identical — yes" in text
+    assert "WARNING" not in text
+
+
 def test_compare_pairs_by_seed_and_task() -> None:
     arm_a = [
         bench_helpers.make_record(

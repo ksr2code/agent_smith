@@ -135,6 +135,15 @@ def render_summary(summary: dict[str, object]) -> str:
     passes = outcomes["pass"]
     ci_kept = wilson_interval(passes, kept)
     dirty = " (dirty)" if summary["dirty"] else ""
+    evaluated = runs > 0
+    if evaluated:
+        wall_line = (
+            f"- Wall time (harness, s): median {walls['median']:.1f} | "
+            f"p95 {walls['p95']:.1f} | max {walls['max']:.1f} — "
+            f"p95 <= 100 s: {_met(bool(targets['p95_met']))}"
+        )
+    else:
+        wall_line = "- Wall time (harness, s): - — p95 <= 100 s: not evaluated"
     lines = [
         f"# Bench report — {summary['label']}",
         (
@@ -158,23 +167,22 @@ def render_summary(summary: dict[str, object]) -> str:
             ci_kept,
             bool(kept and passes / kept >= TARGET_PASS_RATE),
         ),
-        (
-            f"- Wall time (harness, s): median {walls['median']:.1f} | "
-            f"p95 {walls['p95']:.1f} | max {walls['max']:.1f} — "
-            f"p95 <= 100 s: {_met(bool(targets['p95_met']))}"
-        ),
+        wall_line,
         (
             f"- Agent time (s): median {agent['median']:.1f} | "
             f"max {agent['max']:.1f}"
         ),
         (
-            f"- Tokens in: median {tokens_in['median']:.0f} | "
+            f"- Tokens in: median "
+            f"{_median_text(tokens_in['median'], evaluated)} | "
             f"mean {tokens_in['mean']:.0f} | max {tokens_in['max']:.0f} — "
-            f"out: median {tokens_out['median']:.0f} | "
+            f"out: median "
+            f"{_median_text(tokens_out['median'], evaluated)} | "
             f"mean {tokens_out['mean']:.0f} | max {tokens_out['max']:.0f}"
         ),
         (
-            f"- Requests: median {requests['median']:.0f} | "
+            f"- Requests: median "
+            f"{_median_text(requests['median'], evaluated)} | "
             f"max {requests['max']:.0f} | total {requests['total']:.0f} — "
             f"retries {summary['retries_total']}"
         ),
@@ -203,6 +211,10 @@ def compare(
     keys_a = {(r.seed, r.task_id): r for r in a}
     keys_b = {(r.seed, r.task_id): r for r in b}
     shared = sorted(set(keys_a) & set(keys_b))
+    paired_a = [keys_a[key] for key in shared]
+    paired_b = [keys_b[key] for key in shared]
+    same_model = {r.model for r in paired_a} == {r.model for r in paired_b}
+    same_split = {r.split for r in paired_a} == {r.split for r in paired_b}
     pairs: list[dict[str, object]] = []
     both_pass = only_a = only_b = neither = 0
     for seed, task_id in shared:
@@ -224,6 +236,8 @@ def compare(
     return {
         "label_a": a[0].label if a else "",
         "label_b": b[0].label if b else "",
+        "same_model": same_model,
+        "same_split": same_split,
         "paired": len(pairs),
         "both_pass": both_pass,
         "only_a": only_a,
@@ -243,8 +257,16 @@ def render_comparison(cmp: dict[str, object]) -> str:
     pairs = cast("list[dict[str, object]]", cmp["pairs"])
     medians = cast("dict[str, dict[str, float]]", cmp["medians"])
     final = cast("dict[str, dict[str, object]]", cmp["final_check"])
+    same_model = cast("bool", cmp["same_model"])
+    same_split = cast("bool", cmp["same_split"])
+    arms = (
+        f"Arms: model identical — {_yes_no(same_model)}; "
+        f"split identical — {_yes_no(same_split)}"
+    )
+    prefix = "- " if same_model and same_split else "WARNING: "
     lines = [
         f"# Bench comparison — {cmp['label_a']} vs {cmp['label_b']}",
+        f"{prefix}{arms}",
         (
             f"- Pairs: {cmp['paired']} — both pass {cmp['both_pass']} | "
             f"only A {cmp['only_a']} | only B {cmp['only_b']} | "
@@ -316,7 +338,9 @@ def _final_check_stats(records: Sequence[RunRecord]) -> dict[str, object]:
 def _pass_line(
     name: str, passes: int, runs: int, ci: tuple[float, float], met: bool
 ) -> str:
-    rate = passes / runs if runs else 0.0
+    if runs == 0:
+        return f"- {name}: {passes}/{runs} — target >=80%: not evaluated"
+    rate = passes / runs
     return (
         f"- {name}: {passes}/{runs} = {rate:.1%} "
         f"(95% CI {ci[0]:.3f}–{ci[1]:.3f}) — "
@@ -324,8 +348,16 @@ def _pass_line(
     )
 
 
+def _median_text(value: float, evaluated: bool) -> str:
+    return f"{value:.0f}" if evaluated else "-"
+
+
 def _met(flag: bool) -> str:
     return "met" if flag else "NOT met"
+
+
+def _yes_no(flag: bool) -> str:
+    return "yes" if flag else "no"
 
 
 def _joined(values: object) -> str:
