@@ -5,9 +5,15 @@ import select
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
+from test_mcp_client import _serve_http
+
+HELLO = Path(__file__).resolve().parent / "fixtures" / "hello_server.py"
+REPL = Path(__file__).resolve().parent / "fixtures" / "repl_server.py"
+SLOW = Path(__file__).resolve().parent / "fixtures" / "slow_server.py"
 
 
 def _run_sandbox(
@@ -72,27 +78,175 @@ def test_config_file(tmp_path: Path) -> None:
     assert result.stdout.endswith("sandbox> 42\nsandbox> ")
 
 
-@pytest.mark.parametrize(
-    ("option", "target"),
-    [
-        ("--mcp-stdio", "python mcp_tools_mbpp.py"),
-        ("--mcp-server", "https://example.invalid/mcp"),
-    ],
-)
-def test_reserved_mcp_options_warn_and_keep_cli_running(
-    option: str, target: str, tmp_path: Path
-) -> None:
-    # The CLI must warn and keep running when users request MCP tools.
-    config = tmp_path / "config.json"
-    config.write_text("{}", encoding="utf-8")
+def test_stdio_tools_are_callable_in_the_repl() -> None:
+    # Catches: stubs that drop keyword arguments instead of mapping them.
     result = _run_sandbox(
-        option, target, str(config), user_input='final_answer("42")\nexit\n'
+        "--mcp-stdio",
+        f"{sys.executable} {HELLO}",
+        user_input="print(add(6, 7))\nprint(add(a=6, b=7))\nexit\n",
     )
     assert result.returncode == 0, result.stderr
-    # The CLI accepts the option but has no MCP client yet.
-    assert "No connection was attempted." in result.stderr
+    assert result.stderr == ""
+    assert result.stdout == "sandbox> 13\nsandbox> 13\nsandbox> "
+
+
+def test_failed_tool_call_does_not_poison_the_session() -> None:
+    # Catches: a failed call wedging the session or double-prefixing
+    # the error.
+    user_input = "print(add(6))\nprint(add('x', 7))\nprint(add(1, 2))\nexit\n"
+    result = _run_sandbox(
+        "--mcp-stdio", f"{sys.executable} {HELLO}", user_input=user_input
+    )
+    entries = result.stdout.split("sandbox> ")[1:]
+    assert entries[0] == (
+        "[error] RuntimeError: [TOOL ERROR] missing required argument(s): b\n"
+    )
+    assert entries[1].startswith(
+        "[error] RuntimeError: [TOOL ERROR] tool add failed: "
+    )
+    assert entries[1].count("[TOOL ERROR]") == 1
+    assert entries[2] == "3\n"
+
+
+def test_http_tools_are_callable_in_the_repl() -> None:
+    # Catches: the HTTP flag never reaching a live streamable server.
+    url, server = _serve_http("hello_server.py")
+    try:
+        result = _run_sandbox(
+            "--mcp-server", url, user_input="print(add(6, 7))\nexit\n"
+        )
+    finally:
+        server.should_exit = True
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "sandbox> 13\nsandbox> "
+
+
+@pytest.mark.parametrize("option", ["--mcp-stdio", "--mcp-server"])
+def test_connect_failure_keeps_the_repl_running(
+    option: str, tmp_path: Path
+) -> None:
+    # Catches: a failed connect killing the REPL or keeping the old
+    # placeholder banner.
+    if option == "--mcp-stdio":
+        dead = tmp_path / "dead_server.py"
+        dead.write_text("import sys\nsys.exit(3)\n", encoding="utf-8")
+        target = f"{sys.executable} {dead}"
+    else:
+        # Loopback port 1 refuses connections, the pattern the client
+        # tests already use; it fails fast, never hangs.
+        target = "http://127.0.0.1:1/mcp"
+    result = _run_sandbox(
+        option, target, user_input='final_answer("42")\nexit\n'
+    )
+    assert result.returncode == 0, result.stderr
     assert "Continuing without MCP tools." in result.stderr
+    assert "No connection was attempted." not in result.stderr
     assert result.stdout == "sandbox> [final_answer] 42\nsandbox> "
+
+
+def test_colliding_tool_names_leave_the_repl_without_tools() -> None:
+    # Catches: collision detection dropped or only one colliding stub
+    # removed.
+    result = _run_sandbox(
+        "--mcp-stdio", f"{sys.executable} {REPL}", user_input="a_b(1)\nexit\n"
+    )
+    assert result.returncode == 0, result.stderr
+    assert "collides between MCP tools" in result.stderr
+    assert "Continuing without MCP tools." in result.stderr
+    assert "name 'a_b' is not defined" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("options", "named"),
+    [
+        (("--mcp-stdio", "--mcp-server"), "--mcp-server"),
+        (("--mcp-stdio",), "--mcp-stdio"),
+        (("--mcp-server",), "--mcp-server"),
+    ],
+)
+def test_mcp_usage_errors_start_no_server(
+    options: tuple[str, ...], named: str
+) -> None:
+    # Catches: a blank or doubled option accepted and a server started.
+    values = {
+        "--mcp-stdio": f"{sys.executable} {HELLO}",
+        "--mcp-server": "http://127.0.0.1:9/mcp",
+    }
+    args: list[str] = []
+    for option in options:
+        # The single-option cases pass a blank value; the first case
+        # passes both.
+        args += [option, "" if len(options) == 1 else values[option]]
+    result = _run_sandbox(*args, user_input="exit\n")
+    assert result.returncode == 2
+    assert named in result.stderr
+    assert (
+        subprocess.run(
+            ["pgrep", "-f", "hello_server.py"], check=False
+        ).returncode
+        == 1
+    )
+
+
+def test_server_ends_on_a_nonzero_exit() -> None:
+    # Catches: an exit path that abandons the stdio server process.
+    # The guest cannot import sys on the default allowlist, so the
+    # exit is raised directly, the way test_interrupt_and_system_exit
+    # already pins it.
+    result = _run_sandbox(
+        "--mcp-stdio",
+        f"{sys.executable} {HELLO}",
+        user_input="raise SystemExit(3)\n",
+    )
+    assert result.returncode == 3
+    assert (
+        subprocess.run(
+            ["pgrep", "-f", "hello_server.py"], check=False
+        ).returncode
+        == 1
+    )
+
+
+def test_interrupt_during_a_tool_call_closes_the_server(
+    tmp_path: Path,
+) -> None:
+    # Catches: a Ctrl+C during an in-flight call orphaning the server.
+    # The repl server cannot serve slow (its colliding names leave the
+    # REPL without any tools), so the call runs on the slow server.
+    marker = tmp_path / "started"
+    entry_point = Path(sys.executable).with_name("sandbox")
+    env = dict(os.environ, REPL_SERVER_MARKER=str(marker))
+    proc = subprocess.Popen(
+        [str(entry_point), "--mcp-stdio", f"{sys.executable} {SLOW}"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+    )
+    assert proc.stdin is not None
+    try:
+        proc.stdin.write(b"print(slow(10))\n")
+        proc.stdin.flush()
+        deadline = time.monotonic() + 10.0
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert marker.exists(), "the tool call never started"
+        proc.send_signal(signal.SIGINT)
+        assert proc.wait(timeout=10) == 130
+    finally:
+        proc.kill()
+        proc.stdin.close()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if (
+            subprocess.run(
+                ["pgrep", "-f", "slow_server.py"], check=False
+            ).returncode
+            == 1
+        ):
+            return
+        time.sleep(0.1)
+    raise AssertionError("the server outlived the REPL")
 
 
 @pytest.mark.parametrize(
