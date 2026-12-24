@@ -119,7 +119,8 @@ def _write_task(tmp_path: Path) -> Path:
     return path
 
 
-def _write_models(tmp_path: Path, **limit_overrides: object) -> Path:
+def _models_payload(**limit_overrides: object) -> dict[str, object]:
+    """A valid models config dict, with limits.mbpp overridden."""
     mbpp: dict[str, object] = {
         "max_iterations": 5,
         "max_input_tokens": 6000,
@@ -127,7 +128,7 @@ def _write_models(tmp_path: Path, **limit_overrides: object) -> Path:
         "max_time_seconds": 120.0,
     }
     mbpp.update(limit_overrides)
-    data = {
+    return {
         "models": [
             {
                 "canonical": MODEL_NAME,
@@ -143,6 +144,10 @@ def _write_models(tmp_path: Path, **limit_overrides: object) -> Path:
         ],
         "limits": {"mbpp": mbpp},
     }
+
+
+def _write_models(tmp_path: Path, **limit_overrides: object) -> Path:
+    data = _models_payload(**limit_overrides)
     path = tmp_path / "models.json"
     path.write_text(json.dumps(data), encoding="utf-8")
     return path
@@ -673,6 +678,45 @@ def test_invalid_models_config_exits_one(
     assert code == 1, why
     captured = capsys.readouterr()
     assert "models config" in captured.err
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("payload", "needle"),
+    [
+        (_models_payload(max_iterations=1.5), "max_iterations"),
+        (_models_payload(max_time_seconds=float("nan")), "max_time_seconds"),
+        (
+            {
+                **_models_payload(),
+                "models": [{"canonical": [MODEL_NAME], "providers": {}}],
+            },
+            "canonical",
+        ),
+    ],
+    ids=["float-iterations", "nan-time-limit", "list-canonical"],
+)
+def test_malformed_config_values_exit_one_before_any_server(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    payload: object,
+    needle: str,
+) -> None:
+    # Catches: a limit or model field of the wrong type or value
+    # reaching the Budget or the client — refused before any server
+    # starts, one clear message naming the file and the field.
+    _write_task(tmp_path)
+    bad = tmp_path / "models_bad.json"
+    bad.write_text(json.dumps(payload), encoding="utf-8")
+    output = tmp_path / "solution.json"
+    _no_server(monkeypatch)
+    monkeypatch.setattr(agent_mbpp, "LLMClient", _llm_class([], []))
+    code = agent_mbpp.main(_argv(tmp_path, output, bad))
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "models config" in captured.err
+    assert needle in captured.err
     assert not output.exists()
 
 

@@ -13,6 +13,7 @@ input error OR an output that cannot be written; 2 = usage error
 import argparse
 import contextlib
 import json
+import math
 import shlex
 import sys
 import time
@@ -157,10 +158,49 @@ def _load_models_config(path: Path) -> dict[str, Any]:
             raise TypeError(
                 f"models config {path}: limits.mbpp.{key} must be a number"
             )
+    iterations = mbpp["max_iterations"]
+    if not isinstance(iterations, int):
+        raise TypeError(
+            f"models config {path}: limits.mbpp.max_iterations must"
+            " be an integer"
+        )
+    if iterations < 1:
+        raise ValueError(
+            f"models config {path}: limits.mbpp.max_iterations must be >= 1"
+        )
+    for key in ("max_input_tokens", "max_output_tokens", "max_time_seconds"):
+        value = mbpp[key]
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(
+                f"models config {path}: limits.mbpp.{key} must be a"
+                " finite number > 0"
+            )
     if not isinstance(data.get("models"), list):
         raise TypeError(f"models config {path}: 'models' must be a list")
     if not isinstance(data.get("providers"), list):
         raise TypeError(f"models config {path}: 'providers' must be a list")
+    for entry in data["models"]:
+        if not isinstance(entry, dict):
+            raise TypeError(
+                f"models config {path}: every models entry must be an object"
+            )
+        canonical = entry.get("canonical")
+        if not isinstance(canonical, str) or not canonical:
+            raise TypeError(
+                f"models config {path}: every models entry needs a"
+                " non-empty string canonical"
+            )
+        if not isinstance(entry.get("providers"), dict):
+            raise TypeError(
+                f"models config {path}: models entry '{canonical}'"
+                " needs an object providers"
+            )
+    for item in data["providers"]:
+        if not isinstance(item, dict):
+            raise TypeError(
+                f"models config {path}: every providers entry must be"
+                " an object"
+            )
     return data
 
 
