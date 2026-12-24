@@ -1766,3 +1766,99 @@ def test_usage_without_details_is_unchanged(
     assert resp.input_tokens == 100
     assert resp.output_tokens == 50
     assert resp.usage_raw == usage
+
+
+def test_openrouter_reasoning_subset_is_counted_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # OpenRouter's documented usage: reasoning_tokens is a breakdown
+    # of completion_tokens — subtracting it gives visible output, so
+    # the completion count already contains the reasoning tokens.
+    # https://openrouter.ai/docs/best-practices/reasoning-tokens
+    usage = {
+        "prompt_tokens": 12,
+        "completion_tokens": 302,
+        "completion_tokens_details": {"reasoning_tokens": 301},
+    }
+    scripted = _Scripted()
+    scripted.add(200, _reply(usage=usage))
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.input_tokens == 12
+    assert resp.output_tokens == 302
+
+
+def test_groq_usage_without_reasoning_field_is_verbatim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Groq's documented usage object carries no reasoning field —
+    # reasoning leaves via the message, not the usage counts.
+    # https://console.groq.com/docs/api-reference#chat-create
+    usage = {
+        "prompt_tokens": 18,
+        "completion_tokens": 556,
+        "total_tokens": 574,
+    }
+    scripted = _Scripted()
+    scripted.add(200, _reply(usage=usage))
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.input_tokens == 18
+    assert resp.output_tokens == 556
+    assert "completion_tokens_details" not in resp.usage_raw
+
+
+def test_google_usage_without_reasoning_field_is_verbatim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Google's OpenAI-compatibility docs are silent on reasoning in
+    # the usage object — thoughts are counted only in the native API.
+    # https://ai.google.dev/gemini-api/docs/openai
+    usage = {"prompt_tokens": 100, "completion_tokens": 50}
+    scripted = _Scripted()
+    scripted.add(200, _reply(usage=usage))
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.input_tokens == 100
+    assert resp.output_tokens == 50
+    assert "completion_tokens_details" not in resp.usage_raw
+
+
+def test_nvidia_reasoning_subset_is_counted_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # NVIDIA's documented usage: completion_tokens stays the combined
+    # total of reasoning and content tokens (5 = 2 reasoning + 3 text).
+    # https://docs.nvidia.com/nim/large-language-models/
+    # 2.0.10/get-started/advanced/get-started-nemotron-3.5-lightning
+    usage = {
+        "prompt_tokens": 41,
+        "completion_tokens": 5,
+        "completion_tokens_details": {"reasoning_tokens": 2},
+    }
+    scripted = _Scripted()
+    scripted.add(200, _reply(usage=usage))
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.input_tokens == 41
+    assert resp.output_tokens == 5
