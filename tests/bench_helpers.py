@@ -152,6 +152,9 @@ class FakeGrader:
             raise scripted
         return scripted
 
+    def ping(self) -> None:
+        return None
+
 
 def make_cfg(tmp_path: Path, **overrides: Any) -> BenchConfig:
     root = tmp_path / "grader"
