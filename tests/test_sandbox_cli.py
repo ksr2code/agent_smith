@@ -153,10 +153,16 @@ def test_connect_failure_keeps_the_repl_running(
         option, target, user_input='final_answer("42")\nexit\n'
     )
     assert result.returncode == 0, result.stderr
-    assert result.stderr == (
+    diagnostic = (
         f"sandbox: cannot set up MCP tools: {option}: connection failed."
-        " Continuing without MCP tools.\n"
+        " Continuing without MCP tools."
     )
+    assert "DEMO_ONLY" not in result.stdout + result.stderr
+    if sys.platform.startswith("linux"):
+        # The SDK adds nothing to stderr here.
+        assert result.stderr == diagnostic + "\n"
+    # Another host may print an SDK line; the diagnostic stays one line.
+    assert diagnostic in result.stderr.splitlines()
     assert result.stdout == "sandbox> [final_answer] 42\nsandbox> "
 
 
