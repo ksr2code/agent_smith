@@ -39,6 +39,7 @@ from benchmarks.runner import (
     BenchConfig,
     BudgetExceeded,
     DirtyTree,
+    arm_mismatches,
     git_state,
     plan_batch,
     read_limits,
@@ -139,6 +140,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
         git_state_fn=git_state,
         on_record=lambda record: print(_run_line(record), flush=True),
     )
+    for stored, count in sorted(arm_mismatches(cfg).items()):
+        print(
+            f"warning: {count} completed run(s) under label "
+            f"'{args.label}' were measured with final check "
+            f"'{stored}'; this batch asked for '{args.final_check}'. "
+            "They are kept unchanged — a different arm needs a "
+            "different label.",
+            file=sys.stderr,
+        )
     passed = sum(1 for r in result.records if r.outcome == "pass")
     failed = len(result.records) - passed
     print(

@@ -775,3 +775,30 @@ def test_run_waits_for_the_lock_and_spends_nothing(
     assert "another batch or ledger update holds" in capsys.readouterr().err
     assert captured["agent"].calls == []
     assert not (art / "ledger.jsonl").exists()
+
+
+def test_run_warns_when_the_label_held_the_other_arm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Catches: a label reused for the other final check ending in
+    # silence with nothing re-run.
+    root, art, devlog = _layout(tmp_path)
+    captured: dict[str, Any] = {}
+    _patch(monkeypatch, _fake_grader(), captured, _all_solutions())
+    _set_dummy_key(monkeypatch)
+    argv = _run_argv(root, art, devlog)
+    assert mbpp_bench.main(argv) == 0
+    assert len(captured["agent"].calls) == 2
+    captured.clear()
+    before = sorted(path.read_bytes() for path in art.rglob("result.json"))
+
+    assert mbpp_bench.main([*argv, "--final-check", "mcp"]) == 0
+    err = capsys.readouterr().err
+    assert err.count("warning: 2 completed run(s) under label 'L'") == 1
+    assert "were measured with final check 'sandbox'; this batch asked" in err
+    assert "a different arm needs a different label." in err
+    assert captured["agent"].calls == []
+    after = sorted(path.read_bytes() for path in art.rglob("result.json"))
+    assert after == before

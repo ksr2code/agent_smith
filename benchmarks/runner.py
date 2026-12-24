@@ -21,6 +21,7 @@ from benchmarks.records import (
     append_devlog_rows,
     append_event,
     batch_lock,
+    iter_records,
     runs_used,
     write_record,
 )
@@ -555,6 +556,17 @@ def run_batch(
                 sleep(pause)
     passed = all(record.outcome == "pass" for record in records)
     return BatchResult(records, 0 if passed else 1)
+
+
+def arm_mismatches(cfg: BenchConfig) -> dict[str, int]:
+    """The label's completed runs measured with another final check."""
+    mismatches: dict[str, int] = {}
+    for record in iter_records(cfg.artifacts_dir, cfg.label):
+        if record.final_check != cfg.final_check:
+            mismatches[record.final_check] = (
+                mismatches.get(record.final_check, 0) + 1
+            )
+    return mismatches
 
 
 def _utc_now() -> str:

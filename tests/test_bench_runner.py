@@ -976,3 +976,20 @@ def test_an_undecided_probe_counts_as_unknown(
         record.false_rejections,
         record.false_rejection_unknown,
     ) == expected
+
+
+def test_a_label_measured_with_the_other_arm_is_reported(
+    tmp_path: Path,
+) -> None:
+    # Catches: a label reused for the other final check reading as if
+    # every run used the requested one.
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [1], 3)
+    for key, arm in zip(keys, ["mcp", "mcp", "sandbox"]):
+        record = bench_helpers.make_record(
+            final_check=arm, task_id=key.task_id
+        )
+        write_record(record, key.dir_under(cfg.artifacts_dir) / "result.json")
+    assert bench_runner.arm_mismatches(cfg) == {"mcp": 2}
+    other = bench_helpers.make_cfg(tmp_path, final_check="mcp")
+    assert bench_runner.arm_mismatches(other) == {"sandbox": 1}
