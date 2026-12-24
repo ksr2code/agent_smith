@@ -114,6 +114,24 @@ est-tokens against 1671 remaining — it does not fit, by design; the
 loop's budget guard owns that boundary. Characters-divided-by-four
 estimates only; real usage is recorded by the harness at T20.
 
+## 2026-12-24 — Worker memory limit and the host locale
+
+Under a UTF-8 locale glibc maps the whole `/usr/lib/locale/locale-archive`
+into every process at startup, and the Worker applies `RLIMIT_AS` after
+that mapping exists. Measured on the development host (archive
+233,385,008 bytes): the Worker's address space after its imports is
+268,384 kB with `LANG=en_US.UTF-8` and 40,372 kB with `LC_ALL=C`. At
+`max_memory_mb: 256` the Worker therefore started above its own limit
+and the next allocation failed with `MemoryError`; the two memory-limit
+tests failed in 4 of 5 runs under the UTF-8 locale and passed in 5 of 5
+under `LC_ALL=C`. At the default 512 about 223 MiB of the limit went to
+locale data.
+
+`SandboxProcess.start()` now starts the Worker with `LC_ALL=C` and
+`PYTHONUTF8=1`: no archive mapping, text encodings still UTF-8. How the
+limit is applied is unchanged. On hosts whose locale archive is small
+the old behaviour passed the tests, which is why this stayed hidden.
+
 ## 2026-12-23 — T19 first real run
 
 First real API runs of `python -m agent_mbpp`: task mbpp_11 with
