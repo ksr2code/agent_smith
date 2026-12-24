@@ -274,8 +274,11 @@ def test_compare_pairs_by_seed_and_task() -> None:
     assert comparison["only_a"] == 1
     assert comparison["only_b"] == 0
     assert comparison["neither"] == 0
-    assert comparison["medians"]["a"]["input_tokens"] == 120.0
-    assert comparison["medians"]["b"]["wall_seconds"] == 11.5
+    # The medians come from the two pairs only: (1, 99) in A and
+    # (3, 21) in B have no counterpart.
+    assert (comparison["unmatched_a"], comparison["unmatched_b"]) == (1, 1)
+    assert comparison["medians"]["a"]["input_tokens"] == 110.0
+    assert comparison["medians"]["b"]["wall_seconds"] == 12.0
     text = report.render_comparison(comparison)
     assert "# Bench comparison — A vs B" in text
     rows = [
@@ -306,3 +309,54 @@ def test_unknown_probes_are_reported_as_coverage() -> None:
     text = report.render_comparison(compared)
     assert "false rejections 1\n" in text
     assert "false rejections 0 (2 unknown)" in text
+
+
+def test_compare_summarizes_the_matched_runs_only() -> None:
+    # Catches: a run without a counterpart in the other arm moving the
+    # medians and the final-check counts away from the pairs.
+    common_a = bench_helpers.make_record(label="A", wall_seconds=1.0)
+    common_b = bench_helpers.make_record(label="B", wall_seconds=1.0)
+    lone = bench_helpers.make_record(label="A", task_id=12, wall_seconds=99.0)
+    comparison = report.compare([common_a, lone], [common_b])
+    assert comparison["medians"]["a"]["wall_seconds"] == 1.0
+    assert comparison["medians"]["b"]["wall_seconds"] == 1.0
+    assert comparison["final_check"]["a"]["rejections"] == 1
+    assert (comparison["unmatched_a"], comparison["unmatched_b"]) == (1, 0)
+    text = report.render_comparison(comparison)
+    assert (
+        "Pairs: 1 (unmatched: A 1, B 0; duplicate keys dropped: A 0, B 0)"
+        in text
+    )
+    assert "WARNING" not in text
+
+
+def test_compare_flags_a_repeated_key() -> None:
+    # Catches: two records of one run silently collapsing into one pair.
+    first = bench_helpers.make_record(label="A", wall_seconds=5.0)
+    again = bench_helpers.make_record(label="A", wall_seconds=50.0)
+    other = bench_helpers.make_record(label="B", wall_seconds=5.0)
+    comparison = report.compare([first, again], [other])
+    assert comparison["duplicates_a"] == 1
+    assert comparison["medians"]["a"]["wall_seconds"] == 50.0
+    text = report.render_comparison(comparison)
+    assert (
+        "WARNING: - Pairs: 1 (unmatched: A 0, B 0; "
+        "duplicate keys dropped: A 1, B 0)" in text
+    )
+
+
+def test_compare_flags_a_mixed_arm() -> None:
+    # Catches: two arms that each mix the same two models reading as one.
+    arm_a = [
+        bench_helpers.make_record(label="A", model="m1"),
+        bench_helpers.make_record(label="A", task_id=12, model="m2"),
+    ]
+    arm_b = [
+        bench_helpers.make_record(label="B", model="m1"),
+        bench_helpers.make_record(label="B", task_id=12, model="m2"),
+    ]
+    comparison = report.compare(arm_a, arm_b)
+    assert comparison["same_model"] is False
+    assert "WARNING: Arms: model identical — no" in (
+        report.render_comparison(comparison)
+    )

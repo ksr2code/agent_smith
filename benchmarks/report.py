@@ -214,8 +214,8 @@ def compare(
     shared = sorted(set(keys_a) & set(keys_b))
     paired_a = [keys_a[key] for key in shared]
     paired_b = [keys_b[key] for key in shared]
-    same_model = {r.model for r in paired_a} == {r.model for r in paired_b}
-    same_split = {r.split for r in paired_a} == {r.split for r in paired_b}
+    same_model = _same_single({r.model for r in a}, {r.model for r in b})
+    same_split = _same_single({r.split for r in a}, {r.split for r in b})
     pairs: list[dict[str, object]] = []
     both_pass = only_a = only_b = neither = 0
     for seed, task_id in shared:
@@ -240,17 +240,40 @@ def compare(
         "same_model": same_model,
         "same_split": same_split,
         "paired": len(pairs),
+        "unmatched_a": sum(1 for r in a if (r.seed, r.task_id) not in keys_b),
+        "unmatched_b": sum(1 for r in b if (r.seed, r.task_id) not in keys_a),
+        "duplicates_a": len(a) - len(keys_a),
+        "duplicates_b": len(b) - len(keys_b),
         "both_pass": both_pass,
         "only_a": only_a,
         "only_b": only_b,
         "neither": neither,
         "pairs": pairs,
-        "medians": {"a": _arm_medians(a), "b": _arm_medians(b)},
+        "medians": {"a": _arm_medians(paired_a), "b": _arm_medians(paired_b)},
         "final_check": {
-            "a": _arm_final_check(a),
-            "b": _arm_final_check(b),
+            "a": _arm_final_check(paired_a),
+            "b": _arm_final_check(paired_b),
         },
     }
+
+
+def _same_single(values_a: set[str], values_b: set[str]) -> bool:
+    """True when both sides hold one and the same value, or none."""
+    return values_a == values_b and len(values_a) <= 1
+
+
+def _pairs_line(cmp: dict[str, object]) -> str:
+    """The pair counts, naming the runs the medians leave out."""
+    duplicates_a = cast("int", cmp["duplicates_a"])
+    duplicates_b = cast("int", cmp["duplicates_b"])
+    line = (
+        f"- Pairs: {cmp['paired']} (unmatched: A {cmp['unmatched_a']}, "
+        f"B {cmp['unmatched_b']}; duplicate keys dropped: A {duplicates_a}, "
+        f"B {duplicates_b}) — both pass {cmp['both_pass']} | "
+        f"only A {cmp['only_a']} | only B {cmp['only_b']} | "
+        f"neither {cmp['neither']}"
+    )
+    return f"WARNING: {line}" if duplicates_a or duplicates_b else line
 
 
 def render_comparison(cmp: dict[str, object]) -> str:
@@ -268,11 +291,7 @@ def render_comparison(cmp: dict[str, object]) -> str:
     lines = [
         f"# Bench comparison — {cmp['label_a']} vs {cmp['label_b']}",
         f"{prefix}{arms}",
-        (
-            f"- Pairs: {cmp['paired']} — both pass {cmp['both_pass']} | "
-            f"only A {cmp['only_a']} | only B {cmp['only_b']} | "
-            f"neither {cmp['neither']}"
-        ),
+        _pairs_line(cmp),
         (
             f"- Median input tokens: A "
             f"{medians['a']['input_tokens']:.0f} | "
