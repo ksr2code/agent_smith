@@ -133,6 +133,7 @@ class _Progress:
     sidecar: dict[str, Any] | None = None
     verdict: GraderVerdict | None = None
     false_rejections: int | None = None
+    false_rejection_unknown: int = 0
 
 
 def spawn_agent(
@@ -313,9 +314,13 @@ def _solve(
             solution_file,
             log_to=run_dir / "validate.txt",
         )
-        progress.false_rejections = _probe_false_rejections(
+        probes = _probe_false_rejections(
             cfg, run_dir, grader, task_file, solution_file, progress.sidecar
         )
+        if probes is not None:
+            progress.false_rejections, progress.false_rejection_unknown = (
+                probes
+            )
     return classify(_facts(progress))
 
 
@@ -386,6 +391,7 @@ def _build_record(
         if sidecar
         else [],
         false_rejections=progress.false_rejections,
+        false_rejection_unknown=progress.false_rejection_unknown,
         agent_args=list(cfg.agent_args),
         dataset_digest=progress.dataset_digest,
     )
@@ -453,7 +459,8 @@ def _probe_false_rejections(
     task_file: Path,
     solution_file: Path,
     sidecar: dict[str, Any] | None,
-) -> int | None:
+) -> tuple[int, int] | None:
+    """(false rejections, undecided rechecks), or None when not measured."""
     if sidecar is None or not cfg.check_false_rejections:
         return None
     raw = _read_json_object(solution_file)
@@ -472,8 +479,8 @@ def _run_probes(
     task_file: Path,
     sidecar: dict[str, Any],
     raw: dict[str, Any],
-) -> int:
-    false_count = 0
+) -> tuple[int, int]:
+    false_count = unknown = 0
     for index, rejection in enumerate(sidecar["rejected"], start=1):
         probe = dict(raw)
         probe["solution"] = rejection["answer"]
@@ -481,12 +488,18 @@ def _run_probes(
         probe["error"] = None
         probe_file = run_dir / f"rejected_check_{index}.json"
         probe_file.write_text(json.dumps(probe), encoding="utf-8")
-        verdict = grader.validate(
-            cfg.benchmark, task_file, probe_file, skip_metrics=True
-        )
+        try:
+            verdict = grader.validate(
+                cfg.benchmark, task_file, probe_file, skip_metrics=True
+            )
+        except Exception:  # noqa: BLE001 — a failed probe is undecided
+            unknown += 1
+            continue
         if verdict.overall is True:
             false_count += 1
-    return false_count
+        elif verdict.overall is None:
+            unknown += 1
+    return false_count, unknown
 
 
 def run_batch(

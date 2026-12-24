@@ -15,8 +15,10 @@ import pytest
 
 from benchmarks import records as bench_records
 from benchmarks import runner as bench_runner
+from benchmarks.moulinette import GraderError, GraderVerdict
 from benchmarks.records import (
     RunKey,
+    RunRecord,
     append_event,
     load_record,
     runs_used,
@@ -406,7 +408,8 @@ def test_a_probe_failure_keeps_the_real_outcome(tmp_path: Path) -> None:
         cfg, key, grader=grader, agent=agent, commit="abc1234", dirty=False
     )
     assert record.outcome == "pass"
-    assert record.false_rejections is None
+    assert record.false_rejections == 0
+    assert record.false_rejection_unknown == 1
 
 
 def test_a_dump_failure_appends_no_start_event(tmp_path: Path) -> None:
@@ -890,3 +893,86 @@ def test_the_lock_dies_with_its_holder(tmp_path: Path) -> None:
         holder.wait(10)
     with bench_records.batch_lock(root):
         pass
+
+
+def _run_probed(
+    tmp_path: Path, probes: list[GraderVerdict | Exception]
+) -> RunRecord:
+    """One passing run whose rejected answers are rechecked."""
+    cfg = bench_helpers.make_cfg(tmp_path)
+    (key,) = plan_batch(cfg, [1], 1)
+    run_dir = key.dir_under(cfg.artifacts_dir)
+    sidecar = {
+        "arm": "mcp",
+        "checks": len(probes),
+        "rejections": len(probes),
+        "infra_failures": 0,
+        "durations_ms": [10] * len(probes),
+        "rejected": [
+            {"check": index, "answer": f"def a{index}():\n    return 1"}
+            for index in range(1, len(probes) + 1)
+        ],
+    }
+    validate_results: dict[str, GraderVerdict | Exception] = {
+        str(run_dir / "solution.json"): bench_helpers.passing_verdict()
+    }
+    for index, probe in enumerate(probes, start=1):
+        validate_results[f"rejected_check_{index}.json"] = probe
+    agent = bench_helpers.make_fake_agent(
+        solutions={
+            key.task_id: (
+                0,
+                False,
+                bench_helpers.solution_dict(
+                    success=True, task_id=str(key.task_id)
+                ),
+            )
+        },
+        final_checks={key.task_id: sidecar},
+    )
+    return run_one(
+        cfg,
+        key,
+        grader=bench_helpers.FakeGrader(validate_results=validate_results),
+        agent=agent,
+        commit="abc1234",
+        dirty=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("probes", "expected"),
+    [
+        ([bench_helpers.passing_verdict()], (1, 0)),
+        ([bench_helpers.failing_verdict()], (0, 0)),
+        ([bench_helpers.verdict(overall=None)], (0, 1)),
+        (
+            [
+                bench_helpers.failing_verdict(),
+                bench_helpers.verdict(overall=None),
+                GraderError("grader down"),
+            ],
+            (0, 2),
+        ),
+        (
+            [
+                bench_helpers.passing_verdict(),
+                bench_helpers.verdict(overall=None),
+            ],
+            (1, 1),
+        ),
+    ],
+)
+def test_an_undecided_probe_counts_as_unknown(
+    tmp_path: Path,
+    probes: list[GraderVerdict | Exception],
+    expected: tuple[int, int],
+) -> None:
+    # Catches: a recheck the grader could not decide counting as a clean
+    # "no false rejection", or voiding the whole measurement.
+    record = _run_probed(tmp_path, probes)
+    assert record.outcome == "pass"
+    assert (
+        record.false_rejections,
+        record.false_rejection_unknown,
+    ) == expected

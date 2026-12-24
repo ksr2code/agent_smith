@@ -191,7 +191,8 @@ def render_summary(summary: dict[str, object]) -> str:
             f"{final['rejections']} rejections "
             f"in {final['runs_with_rejection']} runs | "
             f"recovered {final['recovered']} | "
-            f"false rejections {_false_text(final['false_rejections'])} | "
+            f"false rejections {_false_text(final['false_rejections'])}"
+            f"{_unknown_text(final['false_rejection_unknown'])} | "
             f"infra failures {final['infra_failures']} | "
             f"median {cast('float', final['duration_ms_median']):.1f} ms"
         ),
@@ -330,6 +331,9 @@ def _final_check_stats(records: Sequence[RunRecord]) -> dict[str, object]:
             if r.final_rejections >= 1 and r.outcome == "pass"
         ),
         "false_rejections": sum(false_values) if false_values else None,
+        "false_rejection_unknown": sum(
+            r.false_rejection_unknown for r in records
+        ),
         "infra_failures": sum(r.final_infra_failures for r in records),
         "duration_ms_median": _median(durations),
     }
@@ -397,6 +401,9 @@ def _arm_final_check(records: Sequence[RunRecord]) -> dict[str, object]:
             if r.final_rejections >= 1 and r.outcome == "pass"
         ),
         "false_rejections": sum(false_values) if false_values else None,
+        "false_rejection_unknown": sum(
+            r.false_rejection_unknown for r in records
+        ),
     }
 
 
@@ -406,7 +413,12 @@ def _arm_final_line(name: str, stats: dict[str, object]) -> str:
         f"in {stats['runs_with_rejection']} runs | "
         f"recovered {stats['recovered']} | "
         f"false rejections {_false_text(stats['false_rejections'])}"
+        f"{_unknown_text(stats['false_rejection_unknown'])}"
     )
+
+
+def _unknown_text(count: object) -> str:
+    return f" ({count} unknown)" if count else ""
 
 
 def _pair_cell(record: RunRecord) -> dict[str, object]:

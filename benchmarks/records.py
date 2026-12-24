@@ -47,7 +47,8 @@ row is backed by the artifact directory named in its last column (under
 the bench cache, not committed). `fc` = final checks/rejections/
 infrastructure failures (`-` when the run kept no final-check log);
 `recovered` = a rejected answer was followed by an accepted one;
-`false_rej` = rejected answers the grader would have accepted;
+`false_rej` = rejected answers the grader would have accepted (`(N
+unknown)` = rechecks the grader could not decide);
 `grader` = the moulinette's `Overall` line (PASSED/FAILED; ERROR = it
 crashed, NONE = not run).
 """
@@ -126,6 +127,7 @@ class RunRecord:
     final_infra_failures: int = 0
     final_check_ms: list[int] = dataclasses.field(default_factory=list)
     false_rejections: int | None = None
+    false_rejection_unknown: int = 0
     agent_args: list[str] = dataclasses.field(default_factory=list)
     dataset_digest: str = ""
 
@@ -270,7 +272,7 @@ def _row(record: RunRecord) -> str:
         _seconds(record.wall_seconds),
         _fc(record),
         _recovered(record),
-        _num(record.false_rejections),
+        _false_rej(record),
         _artifact(record),
     ]
     return "| " + " | ".join(_clean(cell) for cell in cells) + " |"
@@ -283,6 +285,13 @@ def _clean(text: str) -> str:
 def _started_utc(record: RunRecord) -> str:
     moment = datetime.fromisoformat(record.started_at)
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _false_rej(record: RunRecord) -> str:
+    cell = _num(record.false_rejections)
+    if record.false_rejection_unknown:
+        cell += f" ({record.false_rejection_unknown} unknown)"
+    return cell
 
 
 def _yes_no(value: bool | None) -> str:

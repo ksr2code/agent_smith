@@ -288,3 +288,21 @@ def test_compare_pairs_by_seed_and_task() -> None:
     assert "pass" in rows[0] and "logic" not in rows[0]
     assert rows[1].startswith("| 1 | 12 |")
     assert "pass" in rows[1] and "logic" in rows[1]
+
+
+def test_unknown_probes_are_reported_as_coverage() -> None:
+    # Catches: an undecided recheck leaving the report's false-rejection
+    # count looking complete.
+    clean = bench_helpers.make_record(false_rejections=1)
+    partial = bench_helpers.make_record(
+        false_rejections=0, false_rejection_unknown=2
+    )
+    summary = report.summarize([clean, partial])
+    assert summary["final_check"]["false_rejection_unknown"] == 2
+    assert "false rejections 1 (2 unknown)" in report.render_summary(summary)
+    compared = report.compare([clean], [partial])
+    assert compared["final_check"]["a"]["false_rejection_unknown"] == 0
+    assert compared["final_check"]["b"]["false_rejection_unknown"] == 2
+    text = report.render_comparison(compared)
+    assert "false rejections 1\n" in text
+    assert "false rejections 0 (2 unknown)" in text

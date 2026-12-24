@@ -28,7 +28,8 @@ row is backed by the artifact directory named in its last column (under
 the bench cache, not committed). `fc` = final checks/rejections/
 infrastructure failures (`-` when the run kept no final-check log);
 `recovered` = a rejected answer was followed by an accepted one;
-`false_rej` = rejected answers the grader would have accepted;
+`false_rej` = rejected answers the grader would have accepted (`(N
+unknown)` = rechecks the grader could not decide);
 `grader` = the moulinette's `Overall` line (PASSED/FAILED; ERROR = it
 crashed, NONE = not run).
 """
@@ -168,3 +169,23 @@ def test_devlog_row_is_one_line_without_stray_pipes(tmp_path: Path) -> None:
     assert pieces[-1] == ""
     assert len(pieces) == len(DEVLOG_COLUMNS) + 2
     assert "a/b c" in rows[0]
+
+
+def test_unknown_probes_show_in_the_row_and_old_records_still_load(
+    tmp_path: Path,
+) -> None:
+    # Catches: the devlog row hiding an undecided recheck, or a record
+    # written before the count existed failing to load.
+    partial = bench_helpers.make_record(false_rejection_unknown=2)
+    devlog = tmp_path / "devlog.md"
+    append_devlog_rows(devlog, [partial])
+    assert "| 0 (2 unknown) |" in devlog.read_text(encoding="utf-8")
+    clean = bench_helpers.make_record(false_rejections=3)
+    append_devlog_rows(devlog, [clean])
+    assert "| 3 |" in devlog.read_text(encoding="utf-8").splitlines()[-1]
+    old = {
+        name: value
+        for name, value in partial.to_dict().items()
+        if name != "false_rejection_unknown"
+    }
+    assert RunRecord.from_dict(old).false_rejection_unknown == 0
