@@ -1,19 +1,27 @@
 """Tests for the final validator (T19): grader-exact assembly, a
 fresh sandbox per check, and the veto rule (accept only on status
 "ok"; never veto on an expired deadline, SandboxError or a sandbox
-that fails to start).
+that fails to start). The T20 tests add the MCP arm (the run_tests
+tool as the checker) and the optional final-check log.
 """
 
 import subprocess
 import sys
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
 import agent.final_check
-from agent.final_check import build_final_validator
-from contracts import ToolDispatcher, ToolInfo
+from agent.final_check import (
+    FinalCheckLog,
+    build_final_validator,
+    build_mcp_final_validator,
+)
+from contracts import ToolArguments, ToolDispatcher, ToolInfo, ToolReply
+from mcp_client.dispatcher import ToolDispatcher as MCPToolDispatcher
+from mcp_client.manager import MCPClientManager
 from mcp_tools_mbpp import _assemble
 from models import SandboxConfig
 from sandbox.config import load_config
@@ -175,3 +183,207 @@ def test_no_worker_left_after_each_check() -> None:
         assert "sandbox.worker" not in listing.stdout, (
             "a validation worker survived its shutdown"
         )
+
+
+MCP_TOOLS = Path(__file__).resolve().parent.parent / "mcp_tools_mbpp.py"
+
+
+class FakeDispatcher:
+    """ToolDispatcher double: canned replies, recorded calls."""
+
+    def __init__(self, replies: list[ToolReply]) -> None:
+        self._replies = iter(replies)
+        self.calls: list[tuple[str, dict[str, object], float]] = []
+
+    def call(
+        self, name: str, arguments: ToolArguments, *, deadline: float
+    ) -> ToolReply:
+        self.calls.append((name, dict(arguments.values), deadline))
+        return next(self._replies)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["accept", "reject", "infra", "expired"],
+    ids=["accepted", "vetoed", "start-failure", "expired-deadline"],
+)
+def test_sandbox_log_counts_accept_reject_and_infra(
+    monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    # Catches: a counter that misses a path, a rejection entry that is
+    # not the verbatim answer with its check number, or a check
+    # counted after the budget expired (the expired path must touch
+    # nothing at all).
+    log = FinalCheckLog()
+    tests = ["assert f() == 1"]
+    answer = "\n\ndef f(): return 1\n"
+    deadline = time.monotonic() + 60
+    if scenario == "reject":
+        answer = "\n\ndef f(): return 2\n"
+    if scenario == "infra":
+
+        def broken_start(self: SandboxProcess) -> None:
+            raise SandboxError("worker did not start")
+
+        monkeypatch.setattr(SandboxProcess, "start", broken_start)
+    if scenario == "expired":
+        deadline = time.monotonic() - 1
+    validator = build_final_validator(
+        load_config(None), [], tests, deadline, log=log
+    )
+    accepted = validator(answer)
+    if scenario == "reject":
+        assert accepted is False
+        assert (log.checks, log.rejections, log.infra_failures) == (
+            1,
+            1,
+            0,
+        )
+        assert log.rejected == [{"check": 1, "answer": answer}]
+    elif scenario == "infra":
+        assert accepted is True
+        assert (log.checks, log.rejections, log.infra_failures) == (
+            1,
+            0,
+            1,
+        )
+        assert log.rejected == []
+    elif scenario == "expired":
+        assert accepted is True
+        assert log.to_dict() == {
+            "checks": 0,
+            "rejections": 0,
+            "infra_failures": 0,
+            "durations_ms": [],
+            "rejected": [],
+        }
+    else:
+        assert accepted is True
+        assert (log.checks, log.rejections, log.infra_failures) == (
+            1,
+            0,
+            0,
+        )
+        assert log.rejected == []
+    if scenario != "expired":
+        assert len(log.durations_ms) == 1
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected", "counts"),
+    [
+        (
+            ToolReply(is_error=False, text='{"success": true}'),
+            True,
+            (1, 0, 0),
+        ),
+        (
+            ToolReply(
+                is_error=False,
+                text='{"success": false, "output": "AssertionError"}',
+            ),
+            False,
+            (1, 1, 0),
+        ),
+        (ToolReply(is_error=True, text="worker died"), True, (1, 0, 1)),
+        (ToolReply(is_error=False, text="not json"), True, (1, 0, 1)),
+        (
+            ToolReply(is_error=False, text='{"output": "traceback"}'),
+            True,
+            (1, 0, 1),
+        ),
+    ],
+    ids=[
+        "success",
+        "failed-run",
+        "error-reply",
+        "unparsable",
+        "no-success-key",
+    ],
+)
+def test_mcp_validator_vetoes_only_on_a_failed_run(
+    reply: ToolReply, expected: bool, counts: tuple[int, int, int]
+) -> None:
+    # Catches: the MCP arm reading its own plumbing failure (an error
+    # reply or an unparsable/non-conforming one) as a wrong answer, or
+    # a definitive failed run slipping through.
+    dispatcher = FakeDispatcher([reply])
+    log = FinalCheckLog()
+    validator = build_mcp_final_validator(
+        dispatcher, [], ["assert f() == 1"], time.monotonic() + 60, log=log
+    )
+    assert validator("def f(): return 1") is expected
+    assert (log.checks, log.rejections, log.infra_failures) == counts
+    assert len(log.durations_ms) == 1
+
+
+def test_mcp_validator_calls_run_tests_with_the_public_tests() -> None:
+    # Catches: a renamed tool, a dropped deadline object, copied lists
+    # turned into something else, or a None test_imports instead of [].
+    deadline = time.monotonic() + 60
+    answer = "\n\ndef f(): return 1\n"
+    success = ToolReply(is_error=False, text='{"success": true}')
+    dispatcher = FakeDispatcher([success])
+    validator = build_mcp_final_validator(
+        dispatcher, ["import math"], ["assert f() == 1"], deadline
+    )
+    assert validator(answer) is True
+    name, values, sent_deadline = dispatcher.calls[0]
+    assert name == "run_tests"
+    assert values == {
+        "code": answer,
+        "test_list": ["assert f() == 1"],
+        "test_imports": ["import math"],
+    }
+    assert sent_deadline is deadline
+    empty = FakeDispatcher([success])
+    validator = build_mcp_final_validator(
+        empty, [], ["assert f() == 1"], deadline
+    )
+    assert validator(answer) is True
+    assert empty.calls[0][1]["test_imports"] == []
+
+
+def test_mcp_validator_skips_the_call_after_the_deadline() -> None:
+    # Catches: tool calls spent after the budget is gone.
+    dispatcher = FakeDispatcher([])
+    log = FinalCheckLog()
+    validator = build_mcp_final_validator(
+        dispatcher, [], ["assert f() == 1"], time.monotonic() - 1, log=log
+    )
+    assert validator("def f(): return 1") is True
+    assert dispatcher.calls == []
+    assert log.checks == 0
+    assert log.durations_ms == []
+
+
+def test_mcp_validator_round_trip_with_the_real_tool_server() -> None:
+    # Catches: a validator that cannot parse the real mbpp-tools
+    # reply, or a server process left behind after the checks.
+    manager = MCPClientManager()
+    try:
+        manager.connect_stdio(f"{sys.executable} {MCP_TOOLS}")
+        dispatcher = MCPToolDispatcher(manager, manager.list_tools())
+        validator = build_mcp_final_validator(
+            dispatcher,
+            [],
+            ["assert add(1, 2) == 3"],
+            time.monotonic() + 30.0,
+        )
+        assert validator("def add(a, b): return a + b") is True
+        assert validator("def add(a, b): return a - b") is False
+    finally:
+        manager.close()
+    if sys.platform != "linux":
+        return
+    listing = subprocess.run(
+        ["ps", "-eo", "args"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    # A failed ps must fail the test, not read as "no server".
+    assert listing.returncode == 0
+    assert "mcp_tools_mbpp" not in listing.stdout, (
+        "the mbpp tools server survived the manager close"
+    )
