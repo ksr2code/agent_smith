@@ -91,8 +91,12 @@ def main(argv: list[str] | None = None) -> int:
 
 def _cmd_run(args: argparse.Namespace) -> int:
     repo = repo_root()
-    config = args.config if args.config is not None else repo / "models.json"
     moulinette = moulinette_dir(args.moulinette_dir)
+    message = _run_refusal(args, moulinette, repo)
+    if message is not None:
+        print(f"error: {message}", file=sys.stderr)
+        return 2
+    config = args.config if args.config is not None else repo / "models.json"
     limits = read_limits(config, "mbpp")
     cfg = BenchConfig(
         repo_root=repo,
@@ -128,6 +132,39 @@ def _cmd_run(args: argparse.Namespace) -> int:
         f"Batch: {len(result.records)} runs, {passed} passed, {failed} failed"
     )
     return result.exit_code
+
+
+def _run_refusal(
+    args: argparse.Namespace, moulinette: Path, repo: Path
+) -> str | None:
+    """Why the batch may not start, or None when it may."""
+    try:
+        splits = _dataset_splits(moulinette)
+    except (OSError, ValueError) as exc:
+        return f"cannot read the dataset: {exc}"
+    if args.split not in splits:
+        return f"unknown split {args.split!r}: dataset has {', '.join(splits)}"
+    try:
+        pool = split_ids(moulinette, args.split)
+    except (OSError, ValueError) as exc:
+        return f"cannot read the dataset: {exc}"
+    if not 1 <= args.n_tasks <= len(pool):
+        return (
+            f"--n-tasks must be between 1 and {len(pool)} for split "
+            f"{args.split}, got {args.n_tasks}"
+        )
+    try:
+        data = _models_config(repo)
+    except (OSError, ValueError, TypeError) as exc:
+        return f"cannot read models.json: {exc}"
+    names = {
+        str(item.get("canonical"))
+        for item in data.get("models", [])
+        if isinstance(item, dict)
+    }
+    if args.model not in names:
+        return f"model {args.model!r} not in models.json"
+    return None
 
 
 def _run_line(record: RunRecord) -> str:
@@ -170,6 +207,13 @@ def _cmd_sync(args: argparse.Namespace) -> int:
 
 def _cmd_ledger(args: argparse.Namespace) -> int:
     ledger = args.artifacts_dir / "ledger.jsonl"
+    if args.add_manual is not None and args.add_manual <= 0:
+        print(
+            f"error: --add-manual must be a positive count, "
+            f"got {args.add_manual}",
+            file=sys.stderr,
+        )
+        return 2
     if args.add_manual is not None:
         append_event(
             ledger,
@@ -224,15 +268,23 @@ def _daemon_check(grader: Grader | None) -> tuple[bool, str]:
 def _dataset_check(moulinette: Path | None) -> tuple[bool, str]:
     if moulinette is None:
         return (False, "dataset: FAIL no grader dir")
-    sizes = []
-    for split in ("train", "val", "test"):
+    try:
+        names = _dataset_splits(moulinette)
+    except (OSError, ValueError) as exc:
+        return (False, f"dataset: FAIL cannot read the dataset: {exc}")
+    parts = []
+    for name in names:
         try:
-            sizes.append(f"{split}={len(split_ids(moulinette, split))}")
-        except (OSError, ValueError):
-            continue
-    if not sizes:
-        return (False, "dataset: FAIL no split readable")
-    return (True, "dataset: OK " + " ".join(sizes))
+            parts.append(f"{name}={len(split_ids(moulinette, name))}")
+        except (OSError, ValueError) as exc:
+            return (False, f"dataset: FAIL split {name}: {exc}")
+    return (True, "dataset: OK " + " ".join(parts))
+
+
+def _dataset_splits(moulinette: Path) -> list[str]:
+    path = moulinette / DATASET_RELATIVE
+    tasks = json.loads(path.read_text(encoding="utf-8"))
+    return sorted({str(task["split"]) for task in tasks})
 
 
 def _model_keys_check(repo: Path, model: str | None) -> tuple[bool, str]:
@@ -321,10 +373,11 @@ def _grader_check(
         verdict = grader.validate("mbpp", task_file, solution_file)
     except (GraderError, OSError, ValueError, KeyError) as exc:
         return (False, f"grader check: FAIL {exc}")
-    if verdict.overall is None:
-        return (False, "grader check: FAIL no Overall line in the output")
-    word = "PASSED" if verdict.overall else "FAILED"
-    return (True, f"grader check: OK Overall: {word}")
+    if verdict.overall is True:
+        return (True, "grader check: OK Overall: PASSED")
+    if verdict.overall is False:
+        return (False, "grader check: FAIL Overall: FAILED")
+    return (False, "grader check: FAIL no Overall line in the output")
 
 
 def _models_config(repo: Path) -> dict[str, Any]:

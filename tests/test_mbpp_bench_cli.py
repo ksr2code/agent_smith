@@ -20,10 +20,20 @@ def _layout(tmp_path: Path) -> tuple[Path, Path, Path]:
     (root / "moulinette" / "__main__.py").touch()
     data = root / "moulinette" / "mbpp" / "data" / "sanitized_tasks.json"
     tasks = json.loads(data.read_text(encoding="utf-8"))
+    tasks.append({"task_id": 5, "split": "fewshot"})
     for task in tasks:
         task["code"] = "def add(a, b):\n    return a + b"
     data.write_text(json.dumps(tasks), encoding="utf-8")
     return root, cfg.artifacts_dir, cfg.devlog_path
+
+
+def _bare_root(tmp_path: Path) -> Path:
+    """A grader dir that resolves but holds no dataset."""
+    root = tmp_path / "bare-grader"
+    (root / "moulinette").mkdir(parents=True)
+    (root / "pyproject.toml").touch()
+    (root / "moulinette" / "__main__.py").touch()
+    return root
 
 
 def _all_solutions() -> dict[int, tuple[int, bool, dict[str, Any] | None]]:
@@ -70,7 +80,7 @@ def _run_argv(root: Path, art: Path, devlog: Path, *extra: str) -> list[str]:
         "--n-tasks",
         "2",
         "--model",
-        "m",
+        "gemini-3.5-flash-lite",
         "--moulinette-dir",
         str(root),
         "--artifacts-dir",
@@ -233,6 +243,122 @@ def test_ledger_reports_and_adds_manual_events(
     assert "ledger: 1/120 used, 119 remaining" in capsys.readouterr().out
 
 
+def test_ledger_refuses_zero_manual_events(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, art, _ = _layout(tmp_path)
+    append_event(art / "ledger.jsonl", {"event": "start", "run_id": "x"})
+    before = (art / "ledger.jsonl").read_text(encoding="utf-8")
+    argv = ["ledger", "--artifacts-dir", str(art), "--add-manual", "0"]
+    assert mbpp_bench.main(argv) == 2
+    assert "--add-manual" in capsys.readouterr().err
+    assert (art / "ledger.jsonl").read_text(encoding="utf-8") == before
+
+
+def test_ledger_refuses_negative_manual_events(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, art, _ = _layout(tmp_path)
+    append_event(art / "ledger.jsonl", {"event": "start", "run_id": "x"})
+    before = (art / "ledger.jsonl").read_text(encoding="utf-8")
+    argv = ["ledger", "--artifacts-dir", str(art), "--add-manual", "-1"]
+    assert mbpp_bench.main(argv) == 2
+    assert "--add-manual" in capsys.readouterr().err
+    assert (art / "ledger.jsonl").read_text(encoding="utf-8") == before
+
+
+def test_run_interrupt_exits_130_with_a_stderr_note(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, art, devlog = _layout(tmp_path)
+    captured: dict[str, Any] = {}
+    _patch(monkeypatch, _fake_grader(), captured, _all_solutions())
+
+    def interrupt(cfg: Any) -> Any:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mbpp_bench, "agent_command_for", interrupt)
+    assert mbpp_bench.main(_run_argv(root, art, devlog)) == 130
+    assert "interrupted" in capsys.readouterr().err
+    assert not (art / "ledger.jsonl").exists()
+
+
+def test_run_refuses_a_missing_grader_dir_with_exit_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, art, devlog = _layout(tmp_path)
+    absent = tmp_path / "nowhere"
+    assert mbpp_bench.main(_run_argv(absent, art, devlog)) == 2
+    assert "no moulinette grader" in capsys.readouterr().err
+    assert not (art / "ledger.jsonl").exists()
+
+
+def test_run_refuses_an_unknown_split_with_the_splits_listed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, art, devlog = _layout(tmp_path)
+    captured: dict[str, Any] = {}
+    _patch(monkeypatch, _fake_grader(), captured, _all_solutions())
+    argv = _run_argv(root, art, devlog, "--split", "nope")
+    assert mbpp_bench.main(argv) == 2
+    err = capsys.readouterr().err
+    assert "'nope'" in err and "dataset has" in err
+    assert "cfg" not in captured
+    assert not (art / "ledger.jsonl").exists()
+
+
+def test_run_refuses_zero_tasks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, art, devlog = _layout(tmp_path)
+    captured: dict[str, Any] = {}
+    _patch(monkeypatch, _fake_grader(), captured, _all_solutions())
+    argv = _run_argv(root, art, devlog, "--n-tasks", "0")
+    assert mbpp_bench.main(argv) == 2
+    err = capsys.readouterr().err
+    assert "--n-tasks" in err and "1" in err
+    assert "cfg" not in captured
+    assert not (art / "ledger.jsonl").exists()
+
+
+def test_run_refuses_more_tasks_than_the_pool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, art, devlog = _layout(tmp_path)
+    captured: dict[str, Any] = {}
+    _patch(monkeypatch, _fake_grader(), captured, _all_solutions())
+    argv = _run_argv(root, art, devlog, "--n-tasks", "99")
+    assert mbpp_bench.main(argv) == 2
+    err = capsys.readouterr().err
+    assert "--n-tasks" in err and "6" in err
+    assert "cfg" not in captured
+    assert not (art / "ledger.jsonl").exists()
+
+
+def test_run_refuses_an_unknown_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, art, devlog = _layout(tmp_path)
+    captured: dict[str, Any] = {}
+    _patch(monkeypatch, _fake_grader(), captured, _all_solutions())
+    argv = _run_argv(root, art, devlog, "--model", "no-such-model")
+    assert mbpp_bench.main(argv) == 2
+    err = capsys.readouterr().err
+    assert "'no-such-model'" in err and "models.json" in err
+    assert "cfg" not in captured
+    assert not (art / "ledger.jsonl").exists()
+
+
 class _DeadDaemon(bench_helpers.FakeGrader):
     def ping(self) -> None:
         raise GraderError("daemon down")
@@ -253,6 +379,45 @@ def _patch_preflight(
     monkeypatch.setenv("GOOGLE_API_KEY", "dummy-value-for-set-detection")
 
 
+PREFLIGHT_PREFIXES = (
+    "grader dir:",
+    "docker daemon:",
+    "dataset:",
+    "model keys:",
+    "agent cli:",
+    "git state:",
+    "budget:",
+    "grader check:",
+)
+
+
+def _preflight(
+    capsys: pytest.CaptureFixture[str],
+    root: Path,
+    art: Path,
+    devlog: Path,
+    *extra: str,
+) -> tuple[int, dict[str, str]]:
+    argv = [
+        "preflight",
+        "--moulinette-dir",
+        str(root),
+        "--artifacts-dir",
+        str(art),
+        "--devlog",
+        str(devlog),
+        *extra,
+    ]
+    code = mbpp_bench.main(argv)
+    lines: dict[str, str] = {}
+    for line in capsys.readouterr().out.splitlines():
+        for prefix in PREFLIGHT_PREFIXES:
+            if line.startswith(prefix):
+                assert prefix not in lines, f"duplicate line for {prefix}"
+                lines[prefix] = line
+    return code, lines
+
+
 def test_preflight_prints_one_line_per_check(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -269,49 +434,160 @@ def test_preflight_prints_one_line_per_check(
     _patch_preflight(
         monkeypatch, bench_helpers.FakeGrader(validate_results=dict(results))
     )
-    argv = [
-        "preflight",
-        "--model",
-        "gemini-3.5-flash-lite",
-        "--moulinette-dir",
-        str(root),
-        "--artifacts-dir",
-        str(art),
-        "--devlog",
-        str(devlog),
-    ]
-    assert mbpp_bench.main(argv) == 0
-    out = capsys.readouterr().out
-    prefixes = (
-        "grader dir:",
-        "docker daemon:",
-        "dataset:",
-        "model keys:",
-        "agent cli:",
-        "git state:",
-        "budget:",
-        "grader check:",
+    code, lines = _preflight(
+        capsys, root, art, devlog, "--model", "gemini-3.5-flash-lite"
     )
-    for prefix in prefixes:
-        lines = [line for line in out.splitlines() if line.startswith(prefix)]
-        assert len(lines) == 1 and "OK" in lines[0], (prefix, out)
-    keys_line = next(
-        line for line in out.splitlines() if line.startswith("model keys:")
-    )
+    assert code == 0
+    assert len(lines) == len(PREFLIGHT_PREFIXES)
+    for prefix in PREFLIGHT_PREFIXES:
+        assert "OK" in lines[prefix], (prefix, lines)
+    assert "fewshot=1" in lines["dataset:"]
+    keys_line = lines["model keys:"]
     assert "GOOGLE_API_KEY set" in keys_line
     assert "GOOGLE_API_KEY_2 unset" in keys_line
-    assert "dummy-value" not in out
-    assert "grader check: OK Overall: PASSED" in out
+    assert "dummy-value" not in " ".join(lines.values())
+    assert lines["grader check:"] == "grader check: OK Overall: PASSED"
     assert (art / "preflight" / "task.json").is_file()
     assert (art / "preflight" / "solution.json").is_file()
 
     _patch_preflight(monkeypatch, _DeadDaemon(validate_results=dict(results)))
-    assert mbpp_bench.main(argv) == 1
-    out = capsys.readouterr().out
-    daemon = next(
-        line for line in out.splitlines() if line.startswith("docker daemon:")
+    code, lines = _preflight(
+        capsys, root, art, devlog, "--model", "gemini-3.5-flash-lite"
     )
-    assert daemon.startswith("docker daemon: FAIL")
+    assert code == 1
+    assert lines["docker daemon:"].startswith("docker daemon: FAIL")
+
+
+def test_preflight_fails_when_the_grader_dir_is_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, art, devlog = _layout(tmp_path)
+    incomplete = tmp_path / "incomplete"
+    incomplete.mkdir()
+    _patch_preflight(monkeypatch, bench_helpers.FakeGrader())
+    code, lines = _preflight(capsys, incomplete, art, devlog)
+    assert code == 1
+    assert lines["grader dir:"].startswith("grader dir: FAIL")
+    assert len(lines) == len(PREFLIGHT_PREFIXES)
+
+
+def test_preflight_fails_when_the_dataset_is_unreadable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = _bare_root(tmp_path)
+    _, art, devlog = _layout(tmp_path)
+    _patch_preflight(monkeypatch, bench_helpers.FakeGrader())
+    code, lines = _preflight(capsys, root, art, devlog)
+    assert code == 1
+    assert lines["dataset:"].startswith("dataset: FAIL")
+    assert "cannot read the dataset" in lines["dataset:"]
+    assert len(lines) == len(PREFLIGHT_PREFIXES)
+
+
+def test_preflight_fails_when_the_model_is_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, art, devlog = _layout(tmp_path)
+    passing = bench_helpers.passing_verdict()
+    _patch_preflight(
+        monkeypatch,
+        bench_helpers.FakeGrader(validate_results={"solution.json": passing}),
+    )
+    code, lines = _preflight(
+        capsys, root, art, devlog, "--model", "no-such-model"
+    )
+    assert code == 1
+    assert "no-such-model not in models.json" in lines["model keys:"]
+    assert len(lines) == len(PREFLIGHT_PREFIXES)
+
+
+def test_preflight_fails_when_models_json_is_unreadable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, art, devlog = _layout(tmp_path)
+    passing = bench_helpers.passing_verdict()
+    _patch_preflight(
+        monkeypatch,
+        bench_helpers.FakeGrader(validate_results={"solution.json": passing}),
+    )
+
+    def refuse(repo: Path) -> dict[str, Any]:
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(mbpp_bench, "_models_config", refuse)
+    code, lines = _preflight(
+        capsys, root, art, devlog, "--model", "gemini-3.5-flash-lite"
+    )
+    assert code == 1
+    assert "cannot read models.json" in lines["model keys:"]
+    assert len(lines) == len(PREFLIGHT_PREFIXES)
+
+
+def test_preflight_fails_when_the_agent_cli_check_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, art, devlog = _layout(tmp_path)
+    passing = bench_helpers.passing_verdict()
+    _patch_preflight(
+        monkeypatch,
+        bench_helpers.FakeGrader(validate_results={"solution.json": passing}),
+    )
+    monkeypatch.setattr(mbpp_bench, "agent_cli_help", lambda repo: (1, ""))
+    code, lines = _preflight(
+        capsys, root, art, devlog, "--model", "gemini-3.5-flash-lite"
+    )
+    assert code == 1
+    assert (
+        lines["agent cli:"]
+        == "agent cli: FAIL python -m agent_mbpp --help exits 1"
+    )
+    assert len(lines) == len(PREFLIGHT_PREFIXES)
+
+
+def test_preflight_fails_when_the_grader_check_raises(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, art, devlog = _layout(tmp_path)
+    _patch_preflight(
+        monkeypatch, bench_helpers.FakeGrader(dump_error={11: "boom"})
+    )
+    code, lines = _preflight(
+        capsys, root, art, devlog, "--model", "gemini-3.5-flash-lite"
+    )
+    assert code == 1
+    assert lines["grader check:"].startswith("grader check: FAIL")
+    assert len(lines) == len(PREFLIGHT_PREFIXES)
+
+
+def test_preflight_fails_when_the_grader_check_verdict_is_failed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, art, devlog = _layout(tmp_path)
+    failing = bench_helpers.failing_verdict()
+    _patch_preflight(
+        monkeypatch,
+        bench_helpers.FakeGrader(validate_results={"solution.json": failing}),
+    )
+    code, lines = _preflight(
+        capsys, root, art, devlog, "--model", "gemini-3.5-flash-lite"
+    )
+    assert code == 1
+    assert lines["grader check:"] == "grader check: FAIL Overall: FAILED"
+    assert len(lines) == len(PREFLIGHT_PREFIXES)
 
 
 def _fake_grader(passing: bool = True) -> bench_helpers.FakeGrader:
