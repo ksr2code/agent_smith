@@ -11,6 +11,7 @@ from agent.feedback import (
     EMPTY_OUTPUT,
     ERROR_MARK,
     FINAL_CHECK_FAILED,
+    FINAL_CHECK_UNAVAILABLE,
     MALFORMED_NOTE,
     NO_BLOCK,
     OBSERVATION_PREFIX,
@@ -19,6 +20,10 @@ from agent.feedback import (
     TIMEOUT_NOTE,
     TRUNCATED_NOTE,
     UNKNOWN_ERROR,
+)
+from agent.final_check import (
+    FinalCheckDeadlineExceeded,
+    FinalCheckUnavailable,
 )
 from agent.limits import Budget
 from agent.prompts import build_system_prompt
@@ -281,17 +286,39 @@ class AgentLoop:
                                 # validator call.
                                 loop_error = "Task deadline exceeded"
                                 ended = True
-                            elif self._passes_final(answer):
-                                if self._clock() >= task_deadline:
-                                    # The validator itself crossed the
-                                    # deadline: the answer stays late.
-                                    loop_error = "Task deadline exceeded"
-                                else:
-                                    success = True
-                                    solution = answer
-                                ended = True
                             else:
-                                body, notes = _status_body(result, answer)
+                                try:
+                                    passed = self._passes_final(answer)
+                                except FinalCheckDeadlineExceeded:
+                                    # Budget death inside the check:
+                                    # the task is over.
+                                    loop_error = "Task deadline exceeded"
+                                    ended = True
+                                except FinalCheckUnavailable as exc:
+                                    # Plumbing, not a verdict: the
+                                    # model is asked again; acceptance
+                                    # still requires an actual ok.
+                                    body = result.stdout or ""
+                                    notes = [
+                                        FINAL_CHECK_UNAVAILABLE.format(
+                                            error=_truncate(str(exc), 300)
+                                        )
+                                    ]
+                                else:
+                                    if self._clock() >= task_deadline:
+                                        # The validator itself crossed
+                                        # the deadline: the answer
+                                        # stays late.
+                                        loop_error = "Task deadline exceeded"
+                                        ended = True
+                                    elif passed:
+                                        success = True
+                                        solution = answer
+                                        ended = True
+                                    else:
+                                        body, notes = _status_body(
+                                            result, answer
+                                        )
                         elif result.status == "timeout" and (
                             self._clock() >= task_deadline
                         ):

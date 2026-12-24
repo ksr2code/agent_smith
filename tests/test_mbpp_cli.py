@@ -11,13 +11,14 @@ from pathlib import Path
 
 import pytest
 
+import agent.final_check
 import agent_mbpp
 from agent.task_prompt import build_mbpp_task_prompt
 from llm.client import LLMResponse
 from mcp_client.manager import MCPClientError
 from models import MBPPTaskInput, SolutionOutput
 from sandbox.config import load_config
-from sandbox.process import SandboxProcess
+from sandbox.process import SandboxError, SandboxProcess
 
 API_URL = "https://example.test/v1"
 MODEL_NAME = "gemini-3.5-flash"
@@ -787,3 +788,83 @@ def test_interrupt_during_save_exits_one_naming_the_interrupt(
     assert "cannot save" in captured.err
     assert "KeyboardInterrupt" in captured.err
     assert not output.exists()
+
+
+def _submit(code: str) -> LLMResponse:
+    """One iteration: define the function and submit it directly."""
+    block = "code = " + json.dumps(code) + "\nfinal_answer(code)"
+    return _reply(block)
+
+
+def test_unverifiable_submission_is_never_marked_successful(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: the T19 review regression — a validation worker that
+    # cannot start saved a WRONG answer with success=true. The check
+    # must refuse to fake a verdict: the run ends in the budget stop,
+    # the artifact stays failed, and the observation names the cause.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path, max_iterations=1)
+    output = tmp_path / "solution.json"
+
+    class BrokenStart(SandboxProcess):
+        def start(self) -> None:
+            raise SandboxError("worker did not start")
+
+    monkeypatch.setattr(agent.final_check, "SandboxProcess", BrokenStart)
+    monkeypatch.setattr(
+        agent_mbpp,
+        "LLMClient",
+        _llm_class([_submit("def add(a, b):\n    return 0")], []),
+    )
+    code = agent_mbpp.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.error is not None and "Budget exhausted" in sol.error
+    assert len(sol.steps) == 1
+    assert sol.steps[0].input_tokens > 0
+    assert sol.steps[0].output_tokens > 0
+    assert "could not run" in sol.steps[0].sandbox_output
+    assert "worker did not start" in sol.steps[0].sandbox_output
+
+
+def test_healthy_check_accepts_a_correct_submission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Control: with a healthy validation worker, the same one-shot
+    # path must still succeed on a correct answer.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path, max_iterations=1)
+    output = tmp_path / "solution.json"
+    monkeypatch.setattr(
+        agent_mbpp,
+        "LLMClient",
+        _llm_class([_submit("def add(a, b):\n    return a + b")], []),
+    )
+    code = agent_mbpp.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is True
+    assert "def add(a, b)" in sol.solution
+
+
+def test_healthy_check_rejects_a_wrong_submission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Control: with a healthy worker, a wrong answer fails through the
+    # ordinary rejection message, never the unavailable note.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path, max_iterations=1)
+    output = tmp_path / "solution.json"
+    monkeypatch.setattr(
+        agent_mbpp,
+        "LLMClient",
+        _llm_class([_submit("def add(a, b):\n    return 0")], []),
+    )
+    code = agent_mbpp.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert "rejected by the final check" in sol.steps[0].sandbox_output
+    assert "could not run" not in sol.steps[0].sandbox_output

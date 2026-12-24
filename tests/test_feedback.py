@@ -32,6 +32,11 @@ EXPECTED = {
         " pass the task's public tests. Fix the code and submit it"
         " again with final_answer(code)."
     ),
+    "FINAL_CHECK_UNAVAILABLE": (
+        "The final check could not run ({error}), so your answer has"
+        " not been checked. Submit the same code again with"
+        " final_answer(code)."
+    ),
     "BLANK_ANSWER_NOTE": (
         "Your final answer was empty. Submit the solution itself with"
         " final_answer(code), or final_answer(get_patch()) for SWE-bench."
@@ -56,6 +61,7 @@ EXPECTED = {
         "TRUNCATED_NOTE",
         "STRATEGY_NUDGE",
         "FINAL_CHECK_FAILED",
+        "FINAL_CHECK_UNAVAILABLE",
         "BLANK_ANSWER_NOTE",
         "SYNTAX_ERROR_NOTE",
         "ERROR_MARK",

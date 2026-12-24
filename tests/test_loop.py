@@ -8,6 +8,7 @@ import pytest
 
 from agent import feedback
 from agent.extract import extract_code
+from agent.final_check import FinalCheckDeadlineExceeded, FinalCheckUnavailable
 from agent.loop import AgentLoop
 from agent.prompts import build_system_prompt
 from llm.client import LLMError, LLMResponse
@@ -111,6 +112,21 @@ class _Validator:
     def __call__(self, solution: str) -> bool:
         self.received.append(solution)
         return self.verdicts.pop(0)
+
+
+class _ScriptedValidator:
+    """Scripted final check: exceptions in the list are raised."""
+
+    def __init__(self, outcomes: list[object]) -> None:
+        self.outcomes = list(outcomes)
+        self.received: list[str] = []
+
+    def __call__(self, solution: str) -> bool:
+        self.received.append(solution)
+        item = self.outcomes.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return bool(item)
 
 
 def _response(
@@ -438,6 +454,87 @@ def test_final_check_rejection_continues_then_recovers() -> None:
         "role": "user",
         "content": "Observation:\n" + feedback.FINAL_CHECK_FAILED,
     }
+
+
+def test_unavailable_check_asks_again_and_a_later_ok_is_accepted() -> None:
+    # Catches: a check plumbing failure misread as a verdict — the
+    # model must be asked again and acceptance still needs a real ok.
+    validator = _ScriptedValidator(
+        [FinalCheckUnavailable("worker did not start"), True]
+    )
+    llm = _LLM(
+        [
+            _response(_reply_text("final_answer(code)"), retries=3),
+            _response(_reply_text("final_answer(code)"), retries=5),
+        ]
+    )
+    sbx = _Sandbox(
+        [
+            _Result("final", final_answer="first try"),
+            _Result("final", final_answer="second try"),
+        ]
+    )
+    out = _run(llm, sbx, final_validator=validator)
+    note = feedback.FINAL_CHECK_UNAVAILABLE.format(
+        error="worker did not start"
+    )
+    assert validator.received == ["first try", "second try"]
+    assert llm.calls[1]["messages"][-1] == {
+        "role": "user",
+        "content": "Observation:\n" + note,
+    }
+    assert out.steps[0].sandbox_output == note
+    assert out.success is True
+    assert out.solution == "second try"
+    assert out.error is None
+    assert out.total_requests == 10  # one + retries of BOTH steps
+    assert out.total_input_tokens == 200
+    assert out.total_output_tokens == 40
+
+
+def test_always_unavailable_check_ends_in_an_honest_budget_stop() -> None:
+    # Catches: an unverified answer accepted, or the paid step lost,
+    # when the check can never run.
+    validator = _ScriptedValidator([FinalCheckUnavailable("down")])
+    llm = _LLM([_reply("final_answer(code)")])
+    sbx = _Sandbox([_Result("final", final_answer="the answer")])
+    out = _run(
+        llm,
+        sbx,
+        final_validator=validator,
+        limits=dict(LIMITS, max_iterations=1),
+    )
+    assert out.success is False
+    assert out.error == "Budget exhausted: iteration limit reached"
+    assert len(out.steps) == 1
+    assert out.steps[0].input_tokens == 100
+    assert out.steps[0].output_tokens == 20
+    assert "down" in out.steps[0].sandbox_output
+
+
+def test_check_deadline_exceeded_ends_the_task() -> None:
+    # Catches: the validator's own deadline raise escaping or being
+    # mislabeled as a provider failure.
+    validator = _ScriptedValidator([FinalCheckDeadlineExceeded("late")])
+    llm = _LLM([_reply("final_answer(code)")])
+    sbx = _Sandbox([_Result("final", final_answer="the answer")])
+    out = _run(llm, sbx, final_validator=validator)
+    assert out.success is False
+    assert out.error == "Task deadline exceeded"
+    assert len(out.steps) == 1
+    assert out.steps[0].sandbox_output == "[final_answer] the answer"
+
+
+def test_other_validator_failures_still_fail_the_loop() -> None:
+    # Catches: an unexpected validator crash silently accepted.
+    def broken(_answer: str) -> bool:
+        raise ValueError("bad validator")
+
+    llm = _LLM([_reply("final_answer(code)")])
+    sbx = _Sandbox([_Result("final", final_answer="the answer")])
+    out = _run(llm, sbx, final_validator=broken)
+    assert out.success is False
+    assert out.error == "Agent loop failed: ValueError: bad validator"
 
 
 def test_raising_validator_still_records_the_paid_step() -> None:
