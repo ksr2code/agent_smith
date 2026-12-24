@@ -300,16 +300,25 @@ def test_unknown_probes_are_reported_as_coverage() -> None:
     her = bench_helpers.make_record(
         false_rejections=0, false_rejection_unknown=1
     )
+    another = bench_helpers.make_record(
+        false_rejections=0, false_rejection_unknown=2, task_id=12
+    )
+    other = bench_helpers.make_record(task_id=12)
     summary = report.summarize([her])
     assert summary["final_check"]["false_rejections"] == 0
     assert summary["final_check"]["false_rejection_unknown"] == 1
     assert "false rejections 0 (1 unknown)" in report.render_summary(summary)
+    summed = report.summarize([her, another, clean])
+    assert summed["final_check"]["false_rejection_unknown"] == 3
     compared = report.compare([clean], [her])
     assert compared["final_check"]["a"]["false_rejection_unknown"] == 0
     assert compared["final_check"]["b"]["false_rejection_unknown"] == 1
     text = report.render_comparison(compared)
     assert "false rejections 1\n" in text
     assert "false rejections 0 (1 unknown)" in text
+    mixed = report.compare([clean, other], [her, another])
+    assert mixed["final_check"]["b"]["false_rejection_unknown"] == 3
+    assert mixed["duplicates_b"] == 0
 
 
 def test_compare_summarizes_the_matched_runs_only() -> None:
