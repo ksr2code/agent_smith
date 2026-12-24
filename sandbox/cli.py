@@ -118,11 +118,18 @@ def _connect_tools(
     """Connect to one MCP server, or report and continue without it."""
     manager = MCPClientManager()
     try:
-        if option == "--mcp-server":
-            manager.connect_http(target)
-        else:
-            manager.connect_stdio(target)
-        tools = manager.list_tools()
+        try:
+            if option == "--mcp-server":
+                manager.connect_http(target)
+            else:
+                manager.connect_stdio(target)
+            tools = manager.list_tools()
+        except Exception as exc:  # noqa: BLE001
+            # The target and the SDK's text may carry a token: stderr
+            # gets the option and a reason, nothing else.
+            timed_out = "timed out" in str(exc)
+            reason = "timed out" if timed_out else "connection failed"
+            raise ValueError(f"{option}: {reason}") from None
         # Building the dispatcher rejects colliding python names.
         ToolDispatcher(manager, tools)
     except (KeyboardInterrupt, SystemExit):

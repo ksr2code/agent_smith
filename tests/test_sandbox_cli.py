@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from test_mcp_client import _serve_http
 
-from mcp_client.manager import MCPClientManager
+from mcp_client.manager import MCPClientError, MCPClientManager
 from sandbox import cli
 
 HELLO = Path(__file__).resolve().parent / "fixtures" / "hello_server.py"
@@ -128,23 +128,115 @@ def test_http_tools_are_callable_in_the_repl() -> None:
 def test_connect_failure_keeps_the_repl_running(
     option: str, tmp_path: Path
 ) -> None:
-    # Catches: a failed connect killing the REPL or keeping the old
-    # placeholder banner.
+    # Catches: a failed connect killing the REPL, keeping the old
+    # placeholder banner, or printing the raw target to stderr.
     if option == "--mcp-stdio":
         dead = tmp_path / "dead_server.py"
         dead.write_text("import sys\nsys.exit(3)\n", encoding="utf-8")
-        target = f"{sys.executable} {dead}"
+        target = f"{sys.executable} {dead} --token DEMO_ONLY_STDIO"
     else:
         # Loopback port 1 refuses connections, the pattern the client
         # tests already use; it fails fast, never hangs.
-        target = "http://127.0.0.1:1/mcp"
+        target = "http://127.0.0.1:1/mcp?token=DEMO_ONLY_HTTP"
     result = _run_sandbox(
         option, target, user_input='final_answer("42")\nexit\n'
     )
     assert result.returncode == 0, result.stderr
-    assert "Continuing without MCP tools." in result.stderr
-    assert "No connection was attempted." not in result.stderr
+    assert result.stderr == (
+        f"sandbox: cannot set up MCP tools: {option}: connection failed."
+        " Continuing without MCP tools.\n"
+    )
     assert result.stdout == "sandbox> [final_answer] 42\nsandbox> "
+
+
+@pytest.mark.parametrize(
+    ("option", "failing", "error_type", "message", "reason"),
+    [
+        (
+            "--mcp-server",
+            "connect_http",
+            MCPClientError,
+            "cannot connect to {target}: timed out after 30 s",
+            "timed out",
+        ),
+        (
+            "--mcp-server",
+            "connect_http",
+            MCPClientError,
+            "cannot connect to {target}: Cancelled via cancel scope 7f00",
+            "connection failed",
+        ),
+        (
+            "--mcp-stdio",
+            "connect_stdio",
+            MCPClientError,
+            "cannot connect to {target}: [Errno 2] No such file",
+            "connection failed",
+        ),
+        (
+            "--mcp-server",
+            "list_tools",
+            MCPClientError,
+            "lost the session at {target}",
+            "connection failed",
+        ),
+        (
+            "--mcp-stdio",
+            "connect_stdio",
+            RuntimeError,
+            "boom at {target}",
+            "connection failed",
+        ),
+    ],
+)
+def test_connect_failure_diagnostic_omits_the_target(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    option: str,
+    failing: str,
+    error_type: type[Exception],
+    message: str,
+    reason: str,
+) -> None:
+    # Catches: the raw target or the SDK's exception text reaching
+    # stderr, or a failed connect leaving the client open.
+    target = "http://h/mcp?token=DEMO_ONLY_UNIT"
+    closed: list[MCPClientManager] = []
+    real_close = MCPClientManager.close
+    connect = "connect_http" if option == "--mcp-server" else "connect_stdio"
+
+    def quiet(self: MCPClientManager, *args: str) -> None:
+        return None
+
+    def failing_method(self: MCPClientManager, *args: str) -> None:
+        raise error_type(message.format(target=target))
+
+    def record(self: MCPClientManager) -> None:
+        # The real close also runs so the loop thread cannot leak.
+        closed.append(self)
+        real_close(self)
+
+    monkeypatch.setattr(
+        MCPClientManager,
+        connect,
+        failing_method if failing == connect else quiet,
+    )
+    monkeypatch.setattr(
+        MCPClientManager,
+        "list_tools",
+        failing_method if failing == "list_tools" else quiet,
+    )
+    monkeypatch.setattr(MCPClientManager, "close", record)
+
+    assert cli._connect_tools(option, target) == (None, [])
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        f"sandbox: cannot set up MCP tools: {option}: {reason}."
+        " Continuing without MCP tools.\n"
+    )
+    assert "DEMO_ONLY_UNIT" not in captured.err
+    assert len(closed) == 1
 
 
 def test_colliding_tool_names_leave_the_repl_without_tools() -> None:
@@ -174,8 +266,11 @@ def test_mcp_usage_errors_start_no_server(
 ) -> None:
     # Catches: a blank, whitespace-only or doubled option accepted and
     # a server started.
+    # A marker of this test only, so another session's server never
+    # matches the leak check.
+    marker = _leak_marker()
     values = {
-        "--mcp-stdio": f"{sys.executable} {HELLO}",
+        "--mcp-stdio": f"{sys.executable} {HELLO} {marker}",
         "--mcp-server": "http://127.0.0.1:9/mcp",
     }
     args: list[str] = []
@@ -187,12 +282,7 @@ def test_mcp_usage_errors_start_no_server(
     assert result.returncode == 2
     for name in named:
         assert name in result.stderr
-    assert (
-        subprocess.run(
-            ["pgrep", "-f", "hello_server.py"], check=False
-        ).returncode
-        == 1
-    )
+    assert _server_gone(marker), "a server survived the usage error"
 
 
 def test_server_dying_after_init_leaves_the_repl_running() -> None:
