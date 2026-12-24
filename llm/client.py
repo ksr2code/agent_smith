@@ -20,7 +20,7 @@ import os
 import time
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -151,6 +151,8 @@ class LLMClient:
         sleep: Callable[[float], None] | None = None,
         min_request_interval_s: float = 4.0,
         clock: Callable[[], float] | None = None,
+        provider_url: str | None = None,
+        provider: str | None = None,
     ) -> None:
         self._backoff_s = backoff_s
         self._sleep = sleep if sleep is not None else time.sleep
@@ -167,12 +169,40 @@ class LLMClient:
         if env_file.is_file():
             self._env_file_values = _parse_env_file(env_file)
         self._providers = self._build_providers(models_json)
+        if provider_url is not None:
+            self._providers = self._bind_override(provider_url, provider)
         self.rings: dict[str, KeyRing] = {
             provider.name: provider.ring for provider in self._providers
         }
         self._providers_by_name: dict[str, _Provider] = {
             provider.name: provider for provider in self._providers
         }
+
+    def _bind_override(
+        self, provider_url: str, provider: str | None
+    ) -> list[_Provider]:
+        """Bind the endpoint override to one provider's credentials."""
+        if provider is not None:
+            kept = [p for p in self._providers if p.name == provider]
+            if not kept:
+                raise LLMError(
+                    f"provider_url override: no configured provider "
+                    f"named '{provider}'"
+                )
+        else:
+            kept = [
+                p
+                for p in self._providers
+                if p.api_url.rstrip("/") == provider_url.rstrip("/")
+            ]
+            if not kept:
+                raise LLMError(
+                    f"provider_url {provider_url} matches no configured "
+                    f"provider api_url; pass --provider NAME "
+                    f"(LLMClient: provider=<name>) to say whose "
+                    f"credentials and model alias to use"
+                )
+        return [replace(p, api_url=provider_url) for p in kept]
 
     def _resolve_key(self, env_name: str) -> str | None:
         """Resolve one env-var name; the real environment wins."""
@@ -617,8 +647,9 @@ class LLMClient:
         text = _content_text(content)
         usage = payload.get("usage")
         if isinstance(usage, dict) and usage:
-            # Top-level counts only: detail fields (reasoning, cache)
-            # are subsets and are never added on top. A MISSING count
+            # Top-level counts: cache detail fields are subsets and are
+            # never added on top, and a reasoning detail is added only
+            # when it cannot be a subset (rule below). A MISSING count
             # is estimated at chars/4 and named in estimated_fields; a
             # PRESENT count (even a literal 0) stays verbatim, so
             # under-reporting stays visible to sanity_check_usage.
@@ -638,6 +669,19 @@ class LLMClient:
                 output_tokens = _as_int(
                     completion, "completion_tokens", provider.name
                 )
+            details = usage.get("completion_tokens_details")
+            if isinstance(details, dict):
+                reasoning = details.get("reasoning_tokens")
+                if (
+                    isinstance(reasoning, int)
+                    and not isinstance(reasoning, bool)
+                    and reasoning > output_tokens
+                ):
+                    # A reasoning count larger than the completion
+                    # count cannot be a subset — the provider reported
+                    # it separately (T19). A bool is not a count:
+                    # JSON `true` deserializes to True and would add 1.
+                    output_tokens += reasoning
             if estimated:
                 usage_raw["estimated_fields"] = estimated
         else:
