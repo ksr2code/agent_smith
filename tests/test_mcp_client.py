@@ -14,9 +14,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from mcp import ClientSession
-
 import pytest
+from mcp import ClientSession
 
 from mcp_client import manager as manager_module
 from mcp_client.manager import (
