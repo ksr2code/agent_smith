@@ -10,6 +10,7 @@ import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -359,10 +360,13 @@ def test_mcp_validator_skips_the_call_after_the_deadline() -> None:
 
 def test_mcp_validator_round_trip_with_the_real_tool_server() -> None:
     # Catches: a validator that cannot parse the real mbpp-tools
-    # reply, or a server process left behind after the checks.
+    # reply, or a server process left behind after the checks. The
+    # unique argv marker scopes the sweep to THIS test's server; the
+    # server's main() ignores any argument other than "http".
+    marker = f"t20-{uuid4().hex}"
     manager = MCPClientManager()
     try:
-        manager.connect_stdio(f"{sys.executable} {MCP_TOOLS}")
+        manager.connect_stdio(f"{sys.executable} {MCP_TOOLS} {marker}")
         dispatcher = MCPToolDispatcher(manager, manager.list_tools())
         validator = build_mcp_final_validator(
             dispatcher,
@@ -376,14 +380,19 @@ def test_mcp_validator_round_trip_with_the_real_tool_server() -> None:
         manager.close()
     if sys.platform != "linux":
         return
-    listing = subprocess.run(
-        ["ps", "-eo", "args"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    # A failed ps must fail the test, not read as "no server".
-    assert listing.returncode == 0
-    assert "mcp_tools_mbpp" not in listing.stdout, (
-        "the mbpp tools server survived the manager close"
-    )
+    deadline = time.monotonic() + 5.0
+    while True:
+        listing = subprocess.run(
+            ["ps", "-eo", "args"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        # A failed ps must fail the test, not read as "no server".
+        assert listing.returncode == 0
+        if marker not in listing.stdout:
+            break
+        assert time.monotonic() < deadline, (
+            "the mbpp tools server survived the manager close"
+        )
+        time.sleep(0.05)
