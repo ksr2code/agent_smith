@@ -105,9 +105,10 @@ def _mcp_usage_error(
     # The message names --mcp-server, the second connection asked for.
     if args.mcp_stdio is not None and args.mcp_server is not None:
         parser.error("--mcp-server cannot be combined with --mcp-stdio")
-    if args.mcp_stdio == "":
+    # A whitespace-only value would only fail later as a connect error.
+    if args.mcp_stdio is not None and not args.mcp_stdio.strip():
         parser.error("--mcp-stdio needs a shell command line")
-    if args.mcp_server == "":
+    if args.mcp_server is not None and not args.mcp_server.strip():
         parser.error("--mcp-server needs a URL")
 
 
@@ -124,6 +125,10 @@ def _connect_tools(
         tools = manager.list_tools()
         # Building the dispatcher rejects colliding python names.
         ToolDispatcher(manager, tools)
+    except (KeyboardInterrupt, SystemExit):
+        # An interrupt during connect must still close the client.
+        manager.close()
+        raise
     except Exception as exc:  # noqa: BLE001
         # One stderr line; the REPL keeps running without tools.
         reason = " ".join(str(exc).split())[:300]

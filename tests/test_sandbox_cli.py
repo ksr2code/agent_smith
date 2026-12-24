@@ -11,6 +11,9 @@ from pathlib import Path
 import pytest
 from test_mcp_client import _serve_http
 
+from mcp_client.manager import MCPClientManager
+from sandbox import cli
+
 HELLO = Path(__file__).resolve().parent / "fixtures" / "hello_server.py"
 REPL = Path(__file__).resolve().parent / "fixtures" / "repl_server.py"
 SLOW = Path(__file__).resolve().parent / "fixtures" / "slow_server.py"
@@ -157,17 +160,20 @@ def test_colliding_tool_names_leave_the_repl_without_tools() -> None:
 
 
 @pytest.mark.parametrize(
-    ("options", "named"),
+    ("options", "named", "blank"),
     [
-        (("--mcp-stdio", "--mcp-server"), "--mcp-server"),
-        (("--mcp-stdio",), "--mcp-stdio"),
-        (("--mcp-server",), "--mcp-server"),
+        (("--mcp-stdio", "--mcp-server"), ("--mcp-stdio", "--mcp-server"), ""),
+        (("--mcp-stdio",), ("--mcp-stdio",), ""),
+        (("--mcp-server",), ("--mcp-server",), ""),
+        (("--mcp-stdio",), ("--mcp-stdio",), "   "),
+        (("--mcp-server",), ("--mcp-server",), " \t "),
     ],
 )
 def test_mcp_usage_errors_start_no_server(
-    options: tuple[str, ...], named: str
+    options: tuple[str, ...], named: tuple[str, ...], blank: str
 ) -> None:
-    # Catches: a blank or doubled option accepted and a server started.
+    # Catches: a blank, whitespace-only or doubled option accepted and
+    # a server started.
     values = {
         "--mcp-stdio": f"{sys.executable} {HELLO}",
         "--mcp-server": "http://127.0.0.1:9/mcp",
@@ -176,16 +182,41 @@ def test_mcp_usage_errors_start_no_server(
     for option in options:
         # The single-option cases pass a blank value; the first case
         # passes both.
-        args += [option, "" if len(options) == 1 else values[option]]
+        args += [option, blank if len(options) == 1 else values[option]]
     result = _run_sandbox(*args, user_input="exit\n")
     assert result.returncode == 2
-    assert named in result.stderr
+    for name in named:
+        assert name in result.stderr
     assert (
         subprocess.run(
             ["pgrep", "-f", "hello_server.py"], check=False
         ).returncode
         == 1
     )
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_interrupt_during_connect_closes_the_client(
+    monkeypatch: pytest.MonkeyPatch, interrupt: type[BaseException]
+) -> None:
+    # Catches: a client created during a connect that got interrupted
+    # and was never closed.
+    closed: list[MCPClientManager] = []
+    real_close = MCPClientManager.close
+
+    def failing(self: MCPClientManager, command: str) -> None:
+        raise interrupt()
+
+    def record(self: MCPClientManager) -> None:
+        # The real close also runs so the loop thread cannot leak.
+        closed.append(self)
+        real_close(self)
+
+    monkeypatch.setattr(MCPClientManager, "connect_stdio", failing)
+    monkeypatch.setattr(MCPClientManager, "close", record)
+    with pytest.raises(interrupt):
+        cli._connect_tools("--mcp-stdio", "python nowhere.py")
+    assert len(closed) == 1
 
 
 def test_server_ends_on_a_nonzero_exit() -> None:
