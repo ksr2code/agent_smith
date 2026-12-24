@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -62,6 +63,16 @@ def _run_command(
         # Keep the exit code on failure so pytest can check it.
         check=False,
     )
+
+
+def _leak_marker() -> str:
+    """A marker for one test's server command line."""
+    return f"leak-{uuid.uuid4().hex}"
+
+
+def _server_gone(marker: str) -> bool:
+    """True when no process command line carries the marker."""
+    return subprocess.run(["pgrep", "-f", marker], check=False).returncode == 1
 
 
 def test_default_config() -> None:
@@ -334,20 +345,28 @@ def test_interrupt_during_connect_exits_like_the_session(
         pid = int(marker.read_text(encoding="utf-8"))
         proc.send_signal(signal.SIGINT)
         _, stderr = proc.communicate(timeout=10)
-        assert proc.returncode == 130, stderr
-        assert stderr == "\n"
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.stdin.close()
+    # The server check runs before any assertion on stderr, so a
+    # stderr difference cannot hide a server that outlived the REPL.
+    gone = False
     deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline and not gone:
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
-            return
-        time.sleep(0.1)
-    raise AssertionError("the server outlived the REPL")
+            gone = True
+        else:
+            time.sleep(0.1)
+    assert gone, "the server outlived the REPL"
+    assert proc.returncode == 130, stderr
+    assert "Traceback" not in stderr, stderr
+    # Group termination is silent on Linux; another host may print an
+    # SDK warning before the newline.
+    if sys.platform.startswith("linux"):
+        assert stderr == "\n"
 
 
 @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
@@ -379,18 +398,14 @@ def test_server_ends_on_a_nonzero_exit() -> None:
     # The guest cannot import sys on the default allowlist, so the
     # exit is raised directly, the way test_interrupt_and_system_exit
     # already pins it.
+    marker = _leak_marker()
     result = _run_sandbox(
         "--mcp-stdio",
-        f"{sys.executable} {HELLO}",
+        f"{sys.executable} {HELLO} {marker}",
         user_input="raise SystemExit(3)\n",
     )
     assert result.returncode == 3
-    assert (
-        subprocess.run(
-            ["pgrep", "-f", "hello_server.py"], check=False
-        ).returncode
-        == 1
-    )
+    assert _server_gone(marker), "the server outlived the REPL"
 
 
 def test_interrupt_during_a_tool_call_closes_the_server(
