@@ -198,8 +198,9 @@ class LLMClient:
             if not kept:
                 raise LLMError(
                     f"provider_url {provider_url} matches no configured "
-                    f"provider api_url; pass provider=<name> to say "
-                    f"whose credentials and model alias to use there"
+                    f"provider api_url; pass --provider NAME "
+                    f"(LLMClient: provider=<name>) to say whose "
+                    f"credentials and model alias to use"
                 )
         return [replace(p, api_url=provider_url) for p in kept]
 

@@ -1573,9 +1573,12 @@ def test_override_matching_no_provider_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Discriminates: a custom proxy URL silently inheriting every
-    # provider's key ring — refused; it needs provider=.
+    # provider's key ring — refused; it needs the provider named, and
+    # the message must use the CLI's flag name, not just the kwarg.
     scripted = _Scripted()
-    with pytest.raises(LLMError, match="matches no configured provider"):
+    with pytest.raises(
+        LLMError, match="matches no configured provider"
+    ) as excinfo:
         _client(
             scripted,
             _models_ab(),
@@ -1588,6 +1591,9 @@ def test_override_matching_no_provider_is_refused(
             },
             provider_url="https://proxy.example/v1",
         )
+    message = str(excinfo.value)
+    assert "--provider NAME" in message
+    assert "provider=<name>" in message
     assert scripted.auths == []
 
 

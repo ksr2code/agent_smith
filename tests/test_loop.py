@@ -483,6 +483,8 @@ def test_unavailable_check_asks_again_and_a_later_ok_is_accepted() -> None:
         "role": "user",
         "content": "Observation:\n" + note,
     }
+    assert "could not run" in out.steps[0].sandbox_output
+    assert feedback.STRATEGY_NUDGE not in out.steps[0].sandbox_output
     assert out.steps[0].sandbox_output == note
     assert out.success is True
     assert out.solution == "second try"
@@ -490,6 +492,44 @@ def test_unavailable_check_asks_again_and_a_later_ok_is_accepted() -> None:
     assert out.total_requests == 10  # one + retries of BOTH steps
     assert out.total_input_tokens == 200
     assert out.total_output_tokens == 40
+
+
+def test_resubmission_after_unavailable_check_is_not_nudged() -> None:
+    # Catches: the strategy nudge contradicting the re-ask — the model
+    # resubmits the same code exactly as the unavailable-check
+    # observation tells it to, and the next step's observation must
+    # not scold it for repeating.
+    validator = _ScriptedValidator(
+        [
+            FinalCheckUnavailable("worker did not start"),
+            FinalCheckUnavailable("worker did not start"),
+            True,
+        ]
+    )
+    llm = _LLM(
+        [
+            _reply("final_answer(code)"),
+            _reply("final_answer(code)"),
+            _reply("final_answer(code)"),
+        ]
+    )
+    sbx = _Sandbox(
+        [
+            _Result("final", final_answer="the answer"),
+            _Result("final", final_answer="the answer"),
+            _Result("final", final_answer="the answer"),
+        ]
+    )
+    out = _run(llm, sbx, final_validator=validator)
+    note = feedback.FINAL_CHECK_UNAVAILABLE.format(
+        error="worker did not start"
+    )
+    for index in (0, 1):
+        assert "could not run" in out.steps[index].sandbox_output
+        assert feedback.STRATEGY_NUDGE not in out.steps[index].sandbox_output
+    assert llm.calls[2]["messages"][-1]["content"] == ("Observation:\n" + note)
+    assert out.success is True
+    assert out.error is None
 
 
 def test_always_unavailable_check_ends_in_an_honest_budget_stop() -> None:

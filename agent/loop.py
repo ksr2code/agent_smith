@@ -225,6 +225,7 @@ class AgentLoop:
                 sandbox_output = ""
                 repeated = False
                 ended = False
+                check_reasked = False
                 body = ""
                 notes: list[str] = []
                 if extracted.status == "no_block":
@@ -298,6 +299,7 @@ class AgentLoop:
                                     # Plumbing, not a verdict: the
                                     # model is asked again; acceptance
                                     # still requires an actual ok.
+                                    check_reasked = True
                                     body = result.stdout or ""
                                     notes = [
                                         FINAL_CHECK_UNAVAILABLE.format(
@@ -354,7 +356,9 @@ class AgentLoop:
                         )
                         raise
                 if not ended:
-                    if repeated:
+                    # Resubmitting after an unrun check is compliance
+                    # with the re-ask, not a stuck strategy.
+                    if repeated and not check_reasked:
                         notes.append(STRATEGY_NUDGE)
                     if extracted.status == "malformed":
                         notes.append(
