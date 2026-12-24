@@ -84,6 +84,31 @@ def test_hanging_code_times_out(
     assert created[0].poll() is not None
 
 
+def test_hanging_candidate_is_killed_and_reported() -> None:
+    # Catches: a hung candidate outliving the cap, reported as a
+    # success, or surviving the call as a stray process.
+    marker = "mbpp-t4-hang-marker"
+    code = f"import time\nprint({marker!r}, flush=True)\ntime.sleep(30)\n"
+    started = time.monotonic()
+    out = json.loads(run_tests(code, []))
+    elapsed = time.monotonic() - started
+    assert out["success"] is False
+    assert out["output"].startswith("timed out after 10 seconds")
+    assert elapsed < mcp_tools_mbpp.TEST_TIMEOUT_S + 5.0
+    # The marker sits in the candidate's cmdline, so a survivor would
+    # still show up in the process list.
+    if sys.platform == "linux":
+        listing = subprocess.run(
+            ["ps", "-eo", "args"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        # A failed ps must fail the test, not read as "no survivor".
+        assert listing.returncode == 0
+        assert marker not in listing.stdout, "candidate survived the call"
+
+
 def test_imports_run_between_code_and_tests() -> None:
     # Catches: imports dropped or appended after the asserts.
     out = json.loads(
@@ -118,11 +143,35 @@ def test_child_env_drops_api_keys(
     assert out == {"success": True, "output": "[]\nkeep\n"}
 
 
+def test_candidate_child_sees_no_api_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: a real provider key leaking into the candidate child's
+    # environment (the filter regresses or is bypassed).
+    monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+    code = (
+        'import os\nprint([k for k in os.environ if "api_key" in k.lower()])\n'
+    )
+    out = json.loads(run_tests(code, []))
+    assert out["success"] is True
+    assert out["output"] == "[]\n"
+
+
 def test_code_runs_in_separate_process() -> None:
     # Catches: candidate code executing inside the server process.
     out = json.loads(run_tests("import os\nprint(os.getpid())\n", []))
     assert out["success"] is True
     assert int(out["output"]) != os.getpid()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="process-group check")
+def test_candidate_runs_in_its_own_process_group() -> None:
+    # Catches: the candidate joining the server's process group, where
+    # the tool's group kill would hit the server (or miss descendants).
+    out = json.loads(
+        run_tests("import os\nprint(os.getpgid(0) == os.getpid())\n", [])
+    )
+    assert out == {"success": True, "output": "True\n"}
 
 
 def test_stdout_stderr_both_kept_in_order() -> None:

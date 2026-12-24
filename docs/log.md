@@ -113,3 +113,29 @@ a fourth request (prompt + task + three history rounds) costs 2843
 est-tokens against 1671 remaining — it does not fit, by design; the
 loop's budget guard owns that boundary. Characters-divided-by-four
 estimates only; real usage is recorded by the harness at T20.
+
+## 2026-12-23 — T19 first real run
+
+First real API runs of `python -m agent_mbpp`: task mbpp_11 with
+gemini-3.5-flash-lite via the OpenAI-compatible Google endpoint.
+Limits off (mbpp limits x10): PASSED at the grader — 2 iterations,
+2 requests, 1453 input / 205 output tokens, 12.7 s. Limits on (the
+repo models.json): also PASSED — 2 iterations, 2 requests, 1425
+input / 177 output tokens, 11.4 s. Both artifacts validate mbpp_11
+correctness, and metrics sit far inside the 10 / 6000 / 1500 / 120
+caps.
+
+Raw usage objects from Google carry only completion_tokens,
+prompt_tokens and total_tokens — no reasoning field at all (no
+completion_tokens_details), so nothing is reported either inside or
+outside completion_tokens. The client rule "count reasoning
+separately only when it is not already included in completion"
+therefore reduces to taking completion_tokens as-is, and the
+per-step output_tokens match the raw values exactly (186 and 19
+with limits off, 158 and 19 with limits on); the totals equal the
+per-step sums.
+
+The fresh-sandbox final validator accepted the first final answer
+in both runs — no veto, no re-ask. Each run ended at step 2 with
+success true and error null; step 1 had already shown the public
+tests passing ({"success": true}) in the loop sandbox.

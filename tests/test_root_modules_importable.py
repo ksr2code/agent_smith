@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+import agent_mbpp
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VENV_ROOT = REPO_ROOT / ".venv"
 ROOT_MODULES = [
@@ -14,6 +16,7 @@ ROOT_MODULES = [
     "solution_io",
     "mcp_tools_swebench",
     "mcp_tools_mbpp",
+    "agent_mbpp",
 ]
 PACKAGES = ["sandbox", "agent", "llm", "mcp_client"]
 
@@ -31,3 +34,18 @@ def test_import_resolves_inside_repository(name: str) -> None:
         f"{name} resolves to {resolved} — a shadowed copy is masking "
         "your edits. Fix with: uv sync --reinstall-package agent-smith"
     )
+
+
+def test_wheel_only_include_ships_the_default_models_config() -> None:
+    # Catches: the built wheel silently dropping models.json — the
+    # CLI's default config, read next to the module.
+    text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    block = text.split("only-include = [", 1)[1].split("]", 1)[0]
+    entries = {
+        line.strip().strip('",')
+        for line in block.splitlines()
+        if line.strip().startswith('"')
+    }
+    assert "models.json" in entries
+    default = Path(agent_mbpp.__file__).resolve().parent / "models.json"
+    assert default.is_file()
