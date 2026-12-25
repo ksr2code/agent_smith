@@ -22,6 +22,7 @@ import agent_swebench
 from llm.client import LLMResponse
 from mcp_client.manager import MCPClientError
 from models import SolutionOutput, SWEBenchTaskInput
+from sandbox.config import load_config
 
 API_URL = "https://example.test/v1"
 MODEL_NAME = "gemini-3.5-flash"
@@ -539,13 +540,18 @@ class _RealLLM:
 
 
 class _RealSandbox:
-    """Scripted sandbox for the real AgentLoop: pops outcomes."""
+    """Scripted sandbox for the real AgentLoop: pops outcomes and
+    records the teardown."""
 
     def __init__(
-        self, results: list[object], clock: "_ScriptedClock | None" = None
+        self,
+        results: list[object],
+        clock: "_ScriptedClock | None" = None,
+        calls: "list[str] | None" = None,
     ) -> None:
         self._results = list(results)
         self._clock = clock
+        self._calls = calls if calls is not None else []
 
     def execute(self, code: str, *, task_deadline: float) -> object:
         item = self._results.pop(0)
@@ -554,6 +560,9 @@ class _RealSandbox:
         if isinstance(item, BaseException):
             raise item
         return item
+
+    def shutdown(self) -> None:
+        self._calls.append("shutdown")
 
 
 def _llm_response(text: str) -> LLMResponse:
@@ -589,7 +598,7 @@ def _wire_real_loop(
     tool_calls: list[object] = []
     tool_timeouts: list[float | None] = []
     llm = _RealLLM(responses)
-    sandbox = _RealSandbox(results, clock)
+    sandbox = _RealSandbox(results, clock, calls)
     monkeypatch.setattr(agent_swebench, "LLMClient", lambda *a, **k: llm)
     monkeypatch.setattr(
         agent_swebench,
@@ -1462,3 +1471,58 @@ def test_rescue_timeout_is_bounded_by_the_remaining_task_budget(
         " ran out"
     )
     assert evidence["tool_timeouts"] == [expected_timeout]
+
+
+@pytest.mark.parametrize(
+    "interrupt",
+    [KeyboardInterrupt(), SystemExit()],
+    ids=["keyboard-interrupt", "system-exit"],
+)
+def test_interrupted_rescue_keeps_the_loop_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interrupt: BaseException,
+) -> None:
+    # Catches: an interrupt during the optional patch rescue
+    # discarding the loop's completed work — the saved record keeps
+    # the loop's request, step and budget reason and only gains the
+    # interruption suffix; the teardown still runs after the save and
+    # the interrupt is re-raised afterwards.
+    task = SWEBenchTaskInput.model_validate(SWE_TASK)
+    output = tmp_path / "solution.json"
+    clock = _ScriptedClock()
+    fake = FakeDocker(output)
+    evidence = _wire_real_loop(
+        monkeypatch,
+        output,
+        [_llm_response("```python\nprint('x')\n```")],
+        [_ExecResult("ok")],
+        clock,
+        tool_result=interrupt,
+    )
+    monkeypatch.setattr(agent_swebench, "container_runtime", lambda: fake)
+    limits: dict[str, object] = dict(_models_payload()["limits"]["swebench"])
+    limits["max_iterations"] = 1
+    with pytest.raises(type(interrupt)):
+        agent_swebench.run_task(
+            task=task,
+            llm=evidence["llm"],
+            cfg=load_config(None),
+            limits=limits,
+            model=MODEL_NAME,
+            output=output,
+            docker=True,
+        )
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.total_requests == 1
+    assert sol.iterations == 1
+    assert sol.error == (
+        "Budget exhausted: iteration limit reached"
+        "; interrupted during patch rescue"
+    )
+    # The teardown ran, and it ran after the save.
+    assert fake.artifact_at_remove is True
+    assert ("remove_container", fake.container) in fake.calls
+    assert ("install_sigterm_handler", []) in fake.calls
+    assert evidence["calls"] == ["shutdown", "close"]

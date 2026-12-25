@@ -57,6 +57,7 @@ _RESCUE_SUFFIX = (
     "; partial patch captured from the testbed after the budget ran out"
 )
 _RESCUE_SKIPPED_SUFFIX = "; patch rescue skipped: task deadline reached"
+_INTERRUPTED_RESCUE_SUFFIX = "; interrupted during patch rescue"
 
 # Ruling N10: the image pull runs under this self-imposed cap.
 PULL_CAP_S = 600
@@ -387,7 +388,10 @@ def run_task(
     and only objects that were actually created are torn down. In
     docker mode the container is removed and the sigterm handler
     uninstalled before the temp directory goes (each cleanup call
-    isolated).
+    isolated). An interrupt (KeyboardInterrupt/SystemExit) during the
+    patch rescue keeps the loop's result — marked with the
+    interruption suffix — which is saved and torn down before the
+    interrupt is re-raised.
     """
     started = time.monotonic()
     deadline = started + limits["max_time_seconds"]
@@ -397,6 +401,7 @@ def run_task(
     docker_runtime: ModuleType | None = None
     container: object = None
     solution: SolutionOutput
+    interrupt: BaseException | None = None
     try:
         eval_dir = Path(tempfile.mkdtemp(prefix="agent_swebench_"))
         eval_script = write_eval_script(task, eval_dir)
@@ -452,7 +457,15 @@ def run_task(
         solution.total_time_seconds = max(
             solution.total_time_seconds, time.monotonic() - started
         )
-        rescue_patch(mgr, solution, deadline - time.monotonic())
+        try:
+            rescue_patch(mgr, solution, deadline - time.monotonic())
+        except (KeyboardInterrupt, SystemExit) as exc:
+            # The loop's work stands: keep its record, mark the
+            # interruption, save, tear down, re-raise below.
+            solution.error = (
+                solution.error or ""
+            ) + _INTERRUPTED_RESCUE_SUFFIX
+            interrupt = exc
     except (
         Exception,  # noqa: BLE001 — never raising is the contract
         KeyboardInterrupt,
@@ -461,8 +474,9 @@ def run_task(
         solution = failed_solution(task, started, exc)
     # The artifact write IS the delivery: a failed save is re-raised
     # after the teardown below (BaseException, so an interrupt during
-    # the save is not lost either).
-    failure: BaseException | None = None
+    # the save is not lost either). A rescue interrupt re-raises the
+    # same way once the artifact is out and the teardown has run.
+    failure: BaseException | None = interrupt
     try:
         save_solution(solution, output)
     except BaseException as exc:  # noqa: BLE001 — re-raised below
