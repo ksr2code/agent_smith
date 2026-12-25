@@ -7,16 +7,19 @@ tests/test_mbpp_cli.py.
 
 import json
 import os
+import re
 import shlex
 import sys
+import tempfile
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 from mcp.types import CallToolResult, TextContent
 
 import agent_swebench
 from mcp_client.manager import MCPClientError
-from models import SolutionOutput
+from models import SolutionOutput, SWEBenchTaskInput
 
 API_URL = "https://example.test/v1"
 MODEL_NAME = "gemini-3.5-flash"
@@ -142,6 +145,82 @@ def _loop_budget_result(error: str) -> SolutionOutput:
     )
 
 
+class FakeDocker:
+    """A docker_env double: records every call, never touches Docker."""
+
+    def __init__(
+        self,
+        output: Path,
+        *,
+        image_present: bool = True,
+        pull_error: Exception | None = None,
+        sweep_error: Exception | None = None,
+    ) -> None:
+        self.calls: list[object] = []
+        self.container = object()
+        self.output = output
+        self._image_present = image_present
+        self._pull_error = pull_error
+        self._sweep_error = sweep_error
+        self.run_id: str | None = None
+        self.artifact_at_remove: bool | None = None
+
+    def sweep(self, older_than_minutes: int) -> None:
+        self.calls.append(("sweep", older_than_minutes))
+        if self._sweep_error is not None:
+            raise self._sweep_error
+
+    def image_present(self, image: str) -> bool:
+        self.calls.append(("image_present", image))
+        return self._image_present
+
+    def pull_image(self, image: str, timeout_s: int) -> None:
+        self.calls.append(("pull_image", image, timeout_s))
+        if self._pull_error is not None:
+            raise self._pull_error
+
+    def start_instance_container(
+        self, task: object, run_id: str, selfdestruct_s: int
+    ) -> object:
+        self.calls.append(
+            ("start_instance_container", task, run_id, selfdestruct_s)
+        )
+        self.run_id = run_id
+        return self.container
+
+    def install_sigterm_handler(self, containers: list[object]) -> None:
+        self.calls.append(("install_sigterm_handler", list(containers)))
+
+    def copy_in(
+        self, container: object, local_path: object, remote_path: str
+    ) -> None:
+        self.calls.append(("copy_in", container, local_path, remote_path))
+
+    def remove_container(self, container: object) -> None:
+        self.calls.append(("remove_container", container))
+        self.artifact_at_remove = self.output.exists()
+
+    def names(self) -> list[str]:
+        return [str(call[0]) for call in self.calls]
+
+
+def _temp_leftovers() -> set[Path]:
+    """The agent_swebench temp dirs currently on the machine."""
+    return set(Path(tempfile.gettempdir()).glob("agent_swebench_*"))
+
+
+def _wire_docker(
+    monkeypatch: pytest.MonkeyPatch,
+    output: Path,
+    outcome: object,
+    fake: FakeDocker,
+) -> dict[str, object]:
+    """Wire the full fake stack plus the container seam."""
+    evidence = _wire_happy_stack(monkeypatch, output, outcome)
+    monkeypatch.setattr(agent_swebench, "container_runtime", lambda: fake)
+    return evidence
+
+
 def _llm_class(init_log: list[dict[str, object]]) -> type:
     """An LLMClient double: records init args, never generates."""
 
@@ -196,7 +275,9 @@ def _manager_class(
             for key in ENV_KEYS:
                 env_at_connect[key] = os.environ.get(key)
             script = env_at_connect["EVAL_SCRIPT_PATH"]
-            if script is not None:
+            # In docker mode the path names the IN-CONTAINER copy and
+            # has no host file to read.
+            if script is not None and Path(str(script)).exists():
                 env_at_connect["eval_bytes"] = Path(str(script)).read_bytes()
 
         def list_tools(self) -> list[object]:
@@ -776,3 +857,211 @@ def test_rescue_survives_a_dead_server(
     assert sol.error == "Budget exhausted: input tokens"
     # The rescue was attempted through the manager and swallowed.
     assert evidence["tool_calls"] == [("get_patch", {})]
+
+
+def test_docker_happy_path_call_order_and_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Catches: a wrong or missing container step, a wrong order, a
+    # leaked container or temp directory — the docker path must run
+    # the ruled calls in order and clean up everything afterwards.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    fake = FakeDocker(output)
+    _wire_docker(monkeypatch, output, None, fake)
+    code = agent_swebench.main(
+        _argv(tmp_path, output, models_file, "--docker")
+    )
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is True
+    assert sol.solution == PATCH
+    assert fake.names() == [
+        "sweep",
+        "image_present",
+        "start_instance_container",
+        "install_sigterm_handler",
+        "copy_in",
+        "remove_container",
+        "install_sigterm_handler",
+    ]
+    assert fake.calls[0] == ("sweep", 20)
+    assert fake.calls[1] == ("image_present", SWE_TASK["docker_image"])
+    started_task = fake.calls[2][1]
+    assert isinstance(started_task, SWEBenchTaskInput)
+    assert started_task.instance_id == SWE_TASK["instance_id"]
+    run_id = fake.calls[2][2]
+    assert run_id == fake.run_id
+    assert re.fullmatch(
+        rf"{re.escape(SWE_TASK['instance_id'])}-[0-9]+", str(run_id)
+    )
+    assert fake.calls[2][3] == 960
+    assert fake.calls[3] == ("install_sigterm_handler", [fake.container])
+    copied = fake.calls[4]
+    assert copied[1] == fake.container
+    assert Path(str(copied[2])).name == "eval.sh"
+    assert copied[3] == "/eval.sh"
+    # The copied file was the temp eval script; its directory is gone.
+    temp_dir = Path(str(copied[2])).parent
+    assert temp_dir != tmp_path
+    assert not temp_dir.exists()
+    assert fake.calls[5] == ("remove_container", fake.container)
+    assert fake.calls[6] == ("install_sigterm_handler", [])
+    assert fake.artifact_at_remove is True  # removed after the save
+    assert capsys.readouterr().out == ""
+
+
+def test_docker_environment_during_connect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: the docker env channel dropped or misvalued — the
+    # server must see the container, /testbed and the in-container
+    # eval script; the caller's env must be restored afterwards.
+    monkeypatch.setenv("AGENT_CONTAINER", "x")
+    monkeypatch.setenv("TESTBED_PATH", "previous-testbed")
+    previous_eval = str(tmp_path / "previous_eval.sh")
+    monkeypatch.setenv("EVAL_SCRIPT_PATH", previous_eval)
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    fake = FakeDocker(output)
+    evidence = _wire_docker(monkeypatch, output, None, fake)
+    code = agent_swebench.main(
+        _argv(tmp_path, output, models_file, "--docker")
+    )
+    assert code == 0
+    env = evidence["env"]
+    assert env["AGENT_CONTAINER"] == str(fake.container)
+    assert env["TESTBED_PATH"] == "/testbed"
+    assert env["EVAL_SCRIPT_PATH"] == "/eval.sh"
+    # After the run: everything back to its previous state.
+    assert os.environ["AGENT_CONTAINER"] == "x"
+    assert os.environ["TESTBED_PATH"] == "previous-testbed"
+    assert os.environ["EVAL_SCRIPT_PATH"] == previous_eval
+
+
+def test_pull_timeout_writes_an_honest_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: a pull failure crashing the CLI, starting a container
+    # anyway, leaking the temp directory, or hiding the cause.
+    image = SWE_TASK["docker_image"]
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    fake = FakeDocker(
+        output,
+        image_present=False,
+        pull_error=TimeoutError(f"pull of {image} timed out"),
+    )
+    _wire_docker(monkeypatch, output, None, fake)
+    before = _temp_leftovers()
+    code = agent_swebench.main(
+        _argv(tmp_path, output, models_file, "--docker")
+    )
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.solution == ""
+    assert sol.error is not None and image in sol.error
+    assert fake.names() == ["sweep", "image_present", "pull_image"]
+    assert fake.calls[2] == ("pull_image", image, 600)
+    assert _temp_leftovers() == before  # the temp directory is gone
+
+
+def test_container_is_removed_when_the_loop_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: a failed run leaking the container or skipping the
+    # sigterm uninstall — the cleanup runs after the save, on every
+    # outcome.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    fake = FakeDocker(output)
+    _wire_docker(monkeypatch, output, RuntimeError("boom"), fake)
+    code = agent_swebench.main(
+        _argv(tmp_path, output, models_file, "--docker")
+    )
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.error == "boom"
+    assert fake.names() == [
+        "sweep",
+        "image_present",
+        "start_instance_container",
+        "install_sigterm_handler",
+        "copy_in",
+        "remove_container",
+        "install_sigterm_handler",
+    ]
+    assert fake.calls[5] == ("remove_container", fake.container)
+    assert fake.calls[6] == ("install_sigterm_handler", [])
+    assert fake.artifact_at_remove is True
+
+
+def test_missing_docker_env_is_an_honest_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Catches: a missing or broken docker_env module crashing the CLI
+    # — an honest failed solution, exit 0, no traceback (N12).
+    def broken_runtime() -> ModuleType:
+        raise ImportError("no docker_env module")
+
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    evidence = _wire_happy_stack(monkeypatch, output, None)
+    monkeypatch.setattr(agent_swebench, "container_runtime", broken_runtime)
+    before = _temp_leftovers()
+    code = agent_swebench.main(
+        _argv(tmp_path, output, models_file, "--docker")
+    )
+    assert code == 0
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.error is not None and "no docker_env" in sol.error
+    assert evidence["tool_calls"] == []
+    env = evidence["env"]
+    assert env.get("command") is None  # no server was connected
+    assert _temp_leftovers() == before  # the temp directory is gone
+
+
+def test_a_failing_sweep_does_not_stop_the_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Catches: sweep hygiene stopping the run — the failure is
+    # reported on stderr and everything else proceeds, and cleans up.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    fake = FakeDocker(output, sweep_error=RuntimeError("sweep exploded"))
+    _wire_docker(monkeypatch, output, None, fake)
+    code = agent_swebench.main(
+        _argv(tmp_path, output, models_file, "--docker")
+    )
+    assert code == 0
+    captured = capsys.readouterr()
+    assert "sweep" in captured.err
+    sol = _load(output)
+    assert sol.success is True
+    assert sol.solution == PATCH
+    assert fake.names() == [
+        "sweep",
+        "image_present",
+        "start_instance_container",
+        "install_sigterm_handler",
+        "copy_in",
+        "remove_container",
+        "install_sigterm_handler",
+    ]

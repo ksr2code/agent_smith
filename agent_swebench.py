@@ -13,9 +13,11 @@ written; 2 = usage error (argparse's own).
 
 import argparse
 import contextlib
+import importlib
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -23,6 +25,7 @@ import tempfile
 import time
 from collections.abc import Iterator, Mapping
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 from agent.limits import Budget
@@ -53,6 +56,9 @@ LIMIT_KEYS = (
 _RESCUE_SUFFIX = (
     "; partial patch captured from the testbed after the budget ran out"
 )
+
+# Ruling N10: the image pull runs under this self-imposed cap.
+PULL_CAP_S = 600
 
 
 class ToolEnvironmentError(RuntimeError):
@@ -263,9 +269,14 @@ def write_eval_script(task: SWEBenchTaskInput, directory: Path) -> Path:
     return path
 
 
+def container_runtime() -> ModuleType:
+    """The docker_env module, imported lazily (tests fake this)."""
+    return importlib.import_module("docker_env")
+
+
 @contextlib.contextmanager
 def tool_environment(
-    docker: bool, eval_script_path: Path, container: str | None = None
+    docker: bool, eval_script_path: Path, container: object = None
 ) -> Iterator[None]:
     """Export the env channel around the connect call, restore on exit.
 
@@ -347,19 +358,47 @@ def run_task(
     Everything from the MCP connect onward becomes a FAILED
     ``SolutionOutput`` (still saved) on failure. The solution is saved
     BEFORE teardown; teardown errors are suppressed, and only objects
-    that were actually created are torn down.
+    that were actually created are torn down. In docker mode the
+    container is removed and the sigterm handler uninstalled before
+    the temp directory goes (each cleanup call isolated).
     """
     started = time.monotonic()
     mgr: MCPClientManager | None = None
     sbx: SandboxProcess | None = None
     eval_dir: Path | None = None
+    docker_runtime: ModuleType | None = None
+    container: object = None
     solution: SolutionOutput
     try:
         eval_dir = Path(tempfile.mkdtemp(prefix="agent_swebench_"))
         eval_script = write_eval_script(task, eval_dir)
         mgr = MCPClientManager()
-        with tool_environment(docker, eval_script):
-            mgr.connect_stdio(server_command())
+        if docker:
+            docker_runtime = container_runtime()
+            # Hygiene only: a broken sweep never stops the run.
+            try:
+                docker_runtime.sweep(older_than_minutes=20)
+            except Exception as exc:  # noqa: BLE001 — best effort
+                print(f"agent_swebench: sweep failed: {exc}", file=sys.stderr)
+            if not docker_runtime.image_present(task.docker_image):
+                docker_runtime.pull_image(
+                    task.docker_image, timeout_s=PULL_CAP_S
+                )
+            run_id = re.sub(
+                r"[^A-Za-z0-9_.-]",
+                "_",
+                f"{task.instance_id}-{int(time.time())}",
+            )
+            container = docker_runtime.start_instance_container(
+                task, run_id, selfdestruct_s=960
+            )
+            docker_runtime.install_sigterm_handler([container])
+            docker_runtime.copy_in(container, eval_script, "/eval.sh")
+            with tool_environment(True, Path("/eval.sh"), container):
+                mgr.connect_stdio(server_command())
+        else:
+            with tool_environment(docker, eval_script):
+                mgr.connect_stdio(server_command())
         tools = mgr.list_tools()
         manual = generate_manual(
             tools, mgr.list_resources(), mgr.list_prompts(), cfg
@@ -393,6 +432,11 @@ def run_task(
     if mgr is not None:
         with contextlib.suppress(Exception):
             mgr.close()
+    if container is not None and docker_runtime is not None:
+        with contextlib.suppress(Exception):
+            docker_runtime.remove_container(container)
+        with contextlib.suppress(Exception):
+            docker_runtime.install_sigterm_handler([])
     if eval_dir is not None:
         with contextlib.suppress(OSError):
             shutil.rmtree(eval_dir)
