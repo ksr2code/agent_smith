@@ -5,8 +5,11 @@ import json
 import random
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TypeVar
 
 from benchmarks.records import RunKey
+
+TaskId = TypeVar("TaskId", int, str)
 
 DATASET_RELATIVE = (
     Path("moulinette") / "mbpp" / "data" / "sanitized_tasks.json"
@@ -36,7 +39,7 @@ def split_ids(moulinette: Path, split: str) -> list[int]:
     )
 
 
-def pick_ids(pool: Sequence[int], n: int, seed: int) -> list[int]:
+def pick_ids(pool: Sequence[TaskId], n: int, seed: int) -> list[TaskId]:
     """A deterministic sorted sample of n ids, independent of pool order."""
     if not 0 < n <= len(pool):
         raise ValueError(f"cannot pick {n} ids from a pool of {len(pool)}")
@@ -44,7 +47,7 @@ def pick_ids(pool: Sequence[int], n: int, seed: int) -> list[int]:
 
 
 def sample_keys(
-    pool: Sequence[int],
+    pool: Sequence[TaskId],
     label: str,
     split: str,
     model: str,
