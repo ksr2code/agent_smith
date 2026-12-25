@@ -139,3 +139,46 @@ The fresh-sandbox final validator accepted the first final answer
 in both runs — no veto, no re-ask. Each run ended at step 2 with
 success true and error null; step 1 had already shown the public
 tests passing ({"success": true}) in the loop sandbox.
+
+## 2026-12-24 — T20 official test measurement
+
+The official test-split measurement of the MBPP harness, both arms
+measured once on commit 50dd17e with a clean tree, LC_ALL=C,
+`--seeds 101 102 --n-tasks 20` (38 distinct tasks),
+`--model gemini-3.5-flash-lite --pause 5 --provider-cooldown 60`:
+`official-sandbox` with the sandbox final check and `official-mcp`
+with the MCP final check, 40 task runs each on the `test` split.
+Sandbox arm: 37/40 pass (92.5%, 95% CI 0.801–0.974), wall median
+7.8 s / p95 19.3 s / max 37.4 s, median 1482 input / 187 output
+tokens, 95 requests, 0 retries. MCP arm: 38/40 pass (95.0%, 95% CI
+0.835–0.986), wall median 9.0 s / p95 25.8 s / max 56.2 s, median
+1537 input / 204 output tokens, 102 requests, 0 retries. Logic,
+latency, crash, provider and infra outcomes stayed at zero in both
+arms.
+
+Every non-passing run ended on a budget limit. In the sandbox arm:
+task 461 (seed 101) hit "Budget exhausted: input token budget
+reached", task 124 (seed 102) hit "Budget exceeded: hard input
+tokens limit", and task 438 (seed 102) hit "Budget exhausted:
+output token budget reached". In the MCP arm both non-passing runs,
+tasks 124 and 438 (seed 102), hit "Budget exceeded: hard input
+tokens limit".
+
+The paired comparison: model and split identical, all 40 runs pair
+by seed and task, no unmatched or duplicate keys; both pass 37,
+sandbox-only 0, MCP-only 1 (task 461, seed 101), neither 2 (tasks
+124 and 438, seed 102). Median input tokens 1482 vs 1537, median
+requests 2 vs 2, median wall 7.8 s vs 9.0 s, median final-check
+duration 174.0 ms vs 42.0 ms. Both arms meet the T20 targets: pass
+rate >= 80% within the task limits and wall p95 <= 100 s.
+
+Budget ledger: 33 task runs used before the measurement, 113 of 120
+after; the two arms made 197 model requests against the 500/day
+limit.
+
+Before the run, a direct probe checked how the model reports
+thinking tokens with the default request (7 requests, none a task
+run). The native API returned no `thoughtsTokenCount` on three
+prompts, and `completion_tokens` equalled the native
+`candidatesTokenCount` each time, so `output_tokens` is the
+complete output count for this model.

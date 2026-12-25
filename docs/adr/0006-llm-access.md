@@ -145,6 +145,11 @@ that rule, from each provider's official documentation (December
 | google | the OpenAI-compatibility page documents thinking control (`reasoning_effort`, `extra_body`) but no reasoning field in `usage`; thought tokens are counted only in the native `thoughts_token_count` | not documented | https://ai.google.dev/gemini-api/docs/openai and https://ai.google.dev/gemini-api/docs/generate-content/tokens |
 | nvidia | `usage.completion_tokens_details.reasoning_tokens`, with "`completion_tokens` remains the combined total of reasoning tokens and content tokens" | subset | https://docs.nvidia.com/nim/large-language-models/2.0.10/get-started/advanced/get-started-nemotron-3.5-lightning |
 
+Checked live on 2026-12-24 with the measured model and the default
+request: the native API returned no `thoughtsTokenCount` on three
+prompts, and `completion_tokens` equalled the native
+`candidatesTokenCount` each time.
+
 No configured provider documents reasoning as a count separate from
 `completion_tokens`, so the rule above needs no per-provider cases.
 Known limitation: a provider that reported reasoning separately with
