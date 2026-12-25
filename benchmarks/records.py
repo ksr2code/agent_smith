@@ -61,7 +61,7 @@ class RunKey:
     label: str
     split: str
     seed: int
-    task_id: int
+    task_id: int | str
     model: str
 
     @property
@@ -86,7 +86,7 @@ def _safe_model(model: str) -> str:
 
 
 def _run_id(
-    label: str, split: str, seed: int, task_id: int, model: str
+    label: str, split: str, seed: int, task_id: int | str, model: str
 ) -> str:
     return f"{label}/{split}-{seed}/{model}/{task_id}"
 
@@ -98,7 +98,7 @@ class RunRecord:
     label: str
     split: str
     seed: int
-    task_id: int
+    task_id: int | str
     model: str
     final_check: str
     commit: str

@@ -30,6 +30,25 @@ VALIDATE_TIMEOUT_S = 240.0
 PING_TIMEOUT_S = 60.0
 
 
+@dataclass(frozen=True)
+class GraderTimeouts:
+    """A benchmark's grader subprocess timeouts, in seconds."""
+
+    dump_s: float
+    validate_s: float
+    ping_s: float
+
+
+GRADER_TIMEOUTS: dict[str, GraderTimeouts] = {
+    "mbpp": GraderTimeouts(DUMP_TIMEOUT_S, VALIDATE_TIMEOUT_S, PING_TIMEOUT_S)
+}
+
+
+def grader_timeouts(benchmark: str) -> GraderTimeouts:
+    """The registered grader timeouts for a benchmark name."""
+    return GRADER_TIMEOUTS[benchmark]
+
+
 class GraderNotFound(ValueError):
     """No valid moulinette grader dir was found."""
 
@@ -217,7 +236,7 @@ class Grader:
         self.moulinette = moulinette
         self.run = run
 
-    def dump(self, benchmark: str, task_id: int, output: Path) -> None:
+    def dump(self, benchmark: str, task_id: int | str, output: Path) -> None:
         cmd = [
             "uv",
             "run",
@@ -233,7 +252,7 @@ class Grader:
             cmd,
             cwd=self.moulinette,
             env=grader_env(self.moulinette),
-            timeout=DUMP_TIMEOUT_S,
+            timeout=grader_timeouts(benchmark).dump_s,
         )
         if result.timed_out or result.returncode != 0 or not output.is_file():
             raise GraderError(
@@ -266,7 +285,7 @@ class Grader:
                 cmd,
                 cwd=self.moulinette,
                 env=grader_env(self.moulinette),
-                timeout=VALIDATE_TIMEOUT_S,
+                timeout=grader_timeouts(benchmark).validate_s,
             )
         except OSError as exc:
             if log_to is not None:
@@ -299,7 +318,7 @@ class Grader:
             output=result.stdout + result.stderr,
         )
 
-    def ping(self) -> None:
+    def ping(self, benchmark: str = "mbpp") -> None:
         cmd = [
             "uv",
             "run",
@@ -311,7 +330,7 @@ class Grader:
             cmd,
             cwd=self.moulinette,
             env=grader_env(self.moulinette),
-            timeout=PING_TIMEOUT_S,
+            timeout=grader_timeouts(benchmark).ping_s,
         )
         if result.timed_out or result.returncode != 0:
             raise GraderError(
