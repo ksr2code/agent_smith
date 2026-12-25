@@ -184,6 +184,10 @@ def test_stdio_keeps_wire_names_and_derives_python_names() -> None:
             ("run-tests", "run_tests"),
             ("2sum", "_2sum"),
             ("final_answer", "mcp_final_answer"),
+            ("pick-color", "pick_color"),
+            ("slow-mo", "slow_mo"),
+            ("bad-widget", "bad_widget"),
+            ("huge-log", "huge_log"),
         }
 
 
@@ -496,6 +500,10 @@ def test_two_managers_reach_two_servers_at_once() -> None:
             "run-tests",
             "2sum",
             "final_answer",
+            "pick-color",
+            "slow-mo",
+            "bad-widget",
+            "huge-log",
         }
 
 
