@@ -30,6 +30,7 @@ from agent.loop import AgentLoop, ChatModel
 from agent.task_prompt import build_swebench_task_prompt
 from llm.client import LLMClient
 from mcp_client.dispatcher import ToolDispatcher
+from mcp_client.formatting import format_tool_result
 from mcp_client.manager import MCPClientManager
 from mcp_client.manual import generate_manual
 from models import (
@@ -47,6 +48,10 @@ LIMIT_KEYS = (
     "max_input_tokens",
     "max_output_tokens",
     "max_time_seconds",
+)
+
+_RESCUE_SUFFIX = (
+    "; partial patch captured from the testbed after the budget ran out"
 )
 
 
@@ -299,6 +304,32 @@ def tool_environment(
                 os.environ[key] = old
 
 
+def rescue_patch(mgr: MCPClientManager, result: SolutionOutput) -> None:
+    """Capture the testbed patch after a budget outcome (N3, N11).
+
+    Only a loop end with success False, an EMPTY solution and an error
+    starting with "Budget exhausted" or "Budget exceeded: hard" is
+    rescued: get_patch runs through the manager, its text is accepted
+    only when it carries a "diff --git" marker; success stays False
+    and the budget error gains the suffix. Provider failures, crashes,
+    timeouts and non-empty solutions are never rescued; any failure of
+    the call leaves the result untouched.
+    """
+    if result.success or result.solution:
+        return
+    error = result.error or ""
+    if not error.startswith(("Budget exhausted", "Budget exceeded: hard")):
+        return
+    try:
+        text = format_tool_result(mgr.call_tool("get_patch", {}), cap=None)
+    except Exception:  # noqa: BLE001 — any failure leaves it untouched
+        return
+    if "diff --git" not in text:
+        return
+    result.solution = text
+    result.error = error + _RESCUE_SUFFIX
+
+
 def run_task(
     *,
     task: SWEBenchTaskInput,
@@ -341,6 +372,7 @@ def run_task(
             "swebench",
             str(task.instance_id),
         )
+        rescue_patch(mgr, solution)
     except (
         Exception,  # noqa: BLE001 — never raising is the contract
         KeyboardInterrupt,

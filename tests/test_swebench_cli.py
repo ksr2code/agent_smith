@@ -12,8 +12,10 @@ import sys
 from pathlib import Path
 
 import pytest
+from mcp.types import CallToolResult, TextContent
 
 import agent_swebench
+from mcp_client.manager import MCPClientError
 from models import SolutionOutput
 
 API_URL = "https://example.test/v1"
@@ -116,6 +118,30 @@ def _load(output: Path) -> SolutionOutput:
     )
 
 
+def _text_result(text: str) -> CallToolResult:
+    """A successful tool result carrying one text block."""
+    return CallToolResult(
+        content=[TextContent(type="text", text=text)], isError=False
+    )
+
+
+def _loop_budget_result(error: str) -> SolutionOutput:
+    """The loop's budget-stop output: failed, solution still empty."""
+    return SolutionOutput(
+        task_id=SWE_TASK["instance_id"],
+        benchmark="swebench",
+        success=False,
+        solution="",
+        iterations=0,
+        total_requests=0,
+        total_input_tokens=0,
+        total_output_tokens=0,
+        total_time_seconds=900.0,
+        steps=[],
+        error=error,
+    )
+
+
 def _llm_class(init_log: list[dict[str, object]]) -> type:
     """An LLMClient double: records init args, never generates."""
 
@@ -150,12 +176,15 @@ def _manager_class(
     saved_at_teardown: list[bool],
     env_at_connect: dict[str, object],
     output: Path,
+    tool_calls: list[object],
+    tool_result: object = None,
 ) -> type:
     """An MCPClientManager double: no session; records the env the
     server would have seen at connect, plus the bytes of the file
-    named by EVAL_SCRIPT_PATH at that moment. close() records whether
-    the artifact was already on disk — the save must precede the
-    teardown.
+    named by EVAL_SCRIPT_PATH at that moment. call_tool records its
+    (name, arguments) and returns the canned tool_result — or raises
+    it when it is an exception. close() records whether the artifact
+    was already on disk — the save must precede the teardown.
     """
 
     class RecordingManager:
@@ -178,6 +207,12 @@ def _manager_class(
 
         def list_prompts(self) -> list[object]:
             return []
+
+        def call_tool(self, name: str, arguments: object) -> object:
+            tool_calls.append((name, arguments))
+            if isinstance(tool_result, BaseException):
+                raise tool_result
+            return tool_result
 
         def close(self) -> None:
             calls.append("close")
@@ -207,13 +242,15 @@ def _sandbox_class(
 
 
 def _loop_class(
-    raises: BaseException | None,
+    outcome: object,
     loop_init: list[object],
     loop_run: list[tuple[str, object]],
 ) -> type:
-    """An AgentLoop double: records init/run args; on success returns
-    a SolutionOutput built from the run args, so the test can prove
-    what the CLI fed the loop reached the saved artifact.
+    """An AgentLoop double: records init/run args. None means a
+    successful run whose SolutionOutput is built from the run args, so
+    the test can prove what the CLI fed the loop reached the saved
+    artifact; an exception is raised; a SolutionOutput is returned
+    verbatim (the rescue tests feed it budget-stop results).
     """
 
     class FakeLoop:
@@ -232,8 +269,10 @@ def _loop_class(
             self, task_prompt: str, benchmark: str, task_id: object
         ) -> SolutionOutput:
             loop_run.append((benchmark, task_id))
-            if raises is not None:
-                raise raises
+            if isinstance(outcome, BaseException):
+                raise outcome
+            if outcome is not None:
+                return outcome
             return SolutionOutput(
                 task_id=str(task_id),
                 benchmark=benchmark,
@@ -284,21 +323,26 @@ def _no_manager(monkeypatch: pytest.MonkeyPatch) -> None:
 def _wire_happy_stack(
     monkeypatch: pytest.MonkeyPatch,
     output: Path,
-    raises: BaseException | None,
+    outcome: object,
+    tool_result: object = None,
 ) -> dict[str, object]:
     """Install the LLM, manager, sandbox and loop fakes; return the
     recorded evidence: the connect-env, the teardown call order, the
-    per-call artifact-on-disk flag, and the loop's init/run args."""
+    per-call artifact-on-disk flag, the loop's init/run args, and the
+    manager's tool calls."""
     calls: list[str] = []
     saved: list[bool] = []
-    env_at_connect: dict[str, str | None] = {}
+    env_at_connect: dict[str, object] = {}
     loop_init: list[object] = []
     loop_run: list[tuple[str, object]] = []
+    tool_calls: list[object] = []
     monkeypatch.setattr(agent_swebench, "LLMClient", _llm_class([]))
     monkeypatch.setattr(
         agent_swebench,
         "MCPClientManager",
-        _manager_class(calls, saved, env_at_connect, output),
+        _manager_class(
+            calls, saved, env_at_connect, output, tool_calls, tool_result
+        ),
     )
     monkeypatch.setattr(
         agent_swebench,
@@ -308,7 +352,7 @@ def _wire_happy_stack(
     monkeypatch.setattr(
         agent_swebench,
         "AgentLoop",
-        _loop_class(raises, loop_init, loop_run),
+        _loop_class(outcome, loop_init, loop_run),
     )
     return {
         "calls": calls,
@@ -316,6 +360,7 @@ def _wire_happy_stack(
         "env": env_at_connect,
         "loop_init": loop_init,
         "loop_run": loop_run,
+        "tool_calls": tool_calls,
     }
 
 
@@ -572,3 +617,162 @@ def test_teardown_runs_after_a_crash(
     eval_path = evidence["env"]["EVAL_SCRIPT_PATH"]
     assert eval_path is not None
     assert not Path(str(eval_path)).parent.exists()
+
+
+@pytest.mark.parametrize(
+    "budget_error",
+    [
+        "Budget exhausted: input tokens",
+        "Budget exceeded: hard time limit",
+    ],
+    ids=["verdict", "hard-overrun"],
+)
+def test_rescue_keeps_success_false_and_the_patch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    budget_error: str,
+) -> None:
+    # Catches: a budget outcome losing its partial patch — get_patch
+    # must run through the manager, the patch must land in the
+    # artifact, success must STAY False and the budget error must gain
+    # the exact suffix. Covers both budget prefixes (N3).
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    _local_testbed(tmp_path, monkeypatch)
+    evidence = _wire_happy_stack(
+        monkeypatch,
+        output,
+        _loop_budget_result(budget_error),
+        _text_result(PATCH),
+    )
+    code = agent_swebench.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.solution == PATCH
+    suffix = (
+        "; partial patch captured from the testbed after the budget ran out"
+    )
+    assert sol.error == budget_error + suffix
+    assert evidence["tool_calls"] == [("get_patch", {})]
+
+
+def test_rescue_refuses_a_patch_without_diff_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: a clean tree ("No changes detected") accepted as a
+    # patch — without the "diff --git" marker the result must stay
+    # untouched and unsuffixed.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    _local_testbed(tmp_path, monkeypatch)
+    evidence = _wire_happy_stack(
+        monkeypatch,
+        output,
+        _loop_budget_result("Budget exhausted: input tokens"),
+        _text_result("No changes detected"),
+    )
+    code = agent_swebench.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.solution == ""
+    assert sol.error == "Budget exhausted: input tokens"
+    # The call happened; its text was refused as the non-patch it is.
+    assert evidence["tool_calls"] == [("get_patch", {})]
+
+
+def test_provider_failure_is_not_rescued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: the rescue widening past the budget outcomes — a
+    # provider failure is never rescued, get_patch is never called.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    _local_testbed(tmp_path, monkeypatch)
+    evidence = _wire_happy_stack(
+        monkeypatch,
+        output,
+        _loop_budget_result("provider exploded: 502 bad gateway"),
+        _text_result(PATCH),
+    )
+    code = agent_swebench.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.solution == ""
+    assert sol.error == "provider exploded: 502 bad gateway"
+    assert evidence["tool_calls"] == []
+
+
+def test_crash_is_not_rescued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: the rescue reaching the failed-solution path — a crash
+    # is not a budget outcome, even with a patch waiting on the server.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    _local_testbed(tmp_path, monkeypatch)
+    evidence = _wire_happy_stack(
+        monkeypatch, output, RuntimeError("boom"), _text_result(PATCH)
+    )
+    code = agent_swebench.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.error == "boom"
+    assert sol.solution == ""
+    assert evidence["tool_calls"] == []
+
+
+def test_non_empty_solution_is_not_rescued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: the rescue overwriting a solution the loop already had
+    # — only an EMPTY solution may be replaced.
+    budget = _loop_budget_result("Budget exhausted: input tokens")
+    budget.solution = "def add(a, b):\n    return a + b"
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    _local_testbed(tmp_path, monkeypatch)
+    evidence = _wire_happy_stack(
+        monkeypatch, output, budget, _text_result(PATCH)
+    )
+    code = agent_swebench.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.solution == "def add(a, b):\n    return a + b"
+    assert sol.error == "Budget exhausted: input tokens"
+    assert evidence["tool_calls"] == []
+
+
+def test_rescue_survives_a_dead_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: a failed get_patch call crashing the CLI or corrupting
+    # the artifact — the original budget error is kept verbatim, the
+    # exit stays 0.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    _local_testbed(tmp_path, monkeypatch)
+    evidence = _wire_happy_stack(
+        monkeypatch,
+        output,
+        _loop_budget_result("Budget exhausted: input tokens"),
+        MCPClientError("session is dead"),
+    )
+    code = agent_swebench.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.solution == ""
+    assert sol.error == "Budget exhausted: input tokens"
+    # The rescue was attempted through the manager and swallowed.
+    assert evidence["tool_calls"] == [("get_patch", {})]
