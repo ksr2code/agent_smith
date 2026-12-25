@@ -49,7 +49,7 @@ under "Milestones and gates" — that section stays authoritative.)
 | T18 | Agent loop + budget | A | done | merged to main (PR #14, merge bce8f61); ruff/format/mypy/flake8 clean |
 | T19 | MBPP CLI | A | in-progress | CLI + fresh-sandbox final validator on feat/agt-mbpp-cli (agent_mbpp.py, agent/final_check.py, agent/task_prompt.py); first real run PASSED with limits off (gemini-3.5-flash-lite, mbpp_11: 2 iterations, 2 requests, 1453 input / 205 output tokens, 12.7 s); limits-on run: PASSED (2 iterations, 2 requests, 1425 input / 177 output tokens, 11.4 s); PR pending |
 | T20 | MBPP harness + tuning ≥80% | A | in-progress | harness, devlog and metrics on feat/agt-mbpp-bench (PR #18, pending review); official test-split measurement at commit 50dd17e — official-sandbox 37/40 pass, official-mcp 38/40 pass, 40 paired runs, both targets met (pass rate >= 80%, wall p95 <= 100 s); 113/120 task runs used; critical path |
-| T21 | SWE-bench layout ADR-0003 | A | todo | — |
+| T21 | SWE-bench layout ADR-0003 | A | done | ADR-0003 Accepted — accepted by both members 2026-12-25 (review on PR #23); PR pending |
 | T22 | Docker lifecycle + cleanup | B | todo | may be pulled forward after T02 study |
 | T23 | SWE-bench tools, Docker mode | B | todo | — |
 | T24 | SWE-bench CLI + hard gate | A | todo | critical path |

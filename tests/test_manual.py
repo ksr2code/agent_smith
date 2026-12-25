@@ -493,6 +493,14 @@ def test_odd_server_fixture_serves_odd_names() -> None:
     # Catches: an SDK pin or fixture change breaking odd-name servers.
     with open(os.devnull, "w", encoding="utf-8") as errlog:
         names, uris, prompts = asyncio.run(_odd_over_stdio(errlog))
-    assert names == {"run-tests", "2sum", "final_answer"}
+    assert names == {
+        "run-tests",
+        "2sum",
+        "final_answer",
+        "pick-color",
+        "slow-mo",
+        "bad-widget",
+        "huge-log",
+    }
     assert uris == {"odd://status"}
     assert prompts == {"greet"}

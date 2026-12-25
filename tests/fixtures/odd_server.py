@@ -6,6 +6,8 @@ by later tasks to exercise unknown-server naming. Serve it directly:
     python tests/fixtures/odd_server.py                # stdio
 """
 
+import time
+
 from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("odd")
@@ -27,6 +29,31 @@ def two_sum(a: int, b: int) -> int:
 def final_answer_tool(value: str) -> str:
     """Pretend to submit an answer."""
     return value
+
+
+@mcp.tool(name="pick-color")
+def pick_color(color: str, shade: str = "dark", count: int = 1) -> str:
+    """Pick a colour with an optional shade and count."""
+    return f"{color}/{shade}/{count}"
+
+
+@mcp.tool(name="slow-mo")
+def slow_mo(seconds: float) -> str:
+    """Sleep for the given number of seconds."""
+    time.sleep(seconds)
+    return f"slept {seconds:g}"
+
+
+@mcp.tool(name="bad-widget")
+def bad_widget() -> str:
+    """Always raise."""
+    raise RuntimeError("widget exploded")
+
+
+@mcp.tool(name="huge-log")
+def huge_log() -> str:
+    """Return far more text than the tool-payload cap."""
+    return "x" * 50_000
 
 
 @mcp.resource("odd://status")
