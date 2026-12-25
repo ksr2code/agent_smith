@@ -800,6 +800,25 @@ def test_dispatch_interrupt_survives_cleanup_failure(
         parent.shutdown()
 
 
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_interrupt_during_a_tool_call_keeps_the_streamed_output(
+    interrupt: type[BaseException],
+) -> None:
+    # An interrupt inside a tool call must keep the earlier print output.
+    dispatch = Mock()
+    dispatch.call.side_effect = interrupt
+    parent = _tool_parent(dispatch)
+    try:
+        with pytest.raises(interrupt) as caught:
+            parent.execute(
+                "print('before')\nread_item(1)",
+                task_deadline=time.monotonic() + 10,
+            )
+        assert caught.value.stdout == "before\n"
+    finally:
+        parent.shutdown()
+
+
 def test_timeout_cleanup_preserves_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
