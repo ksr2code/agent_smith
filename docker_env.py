@@ -84,14 +84,15 @@ def start_instance_container(
         "--pull=never",  # Require the image to be available locally.
         "-d",  # Start in the background and print the container ID.
         "--rm",  # Automatically remove the container after it exits.
-        "--name", container_name,  # Name the container for this run.
-        "--label", LABEL,  # Tag Agent Smith containers for cleanup.
-        "-e", "TESTBED_PATH=/testbed",  # Set the container's testbed path.
-        "-w", "/testbed",  # Start commands in the task workspace.
-        "--entrypoint", "timeout",
+        f"--name={container_name}",  # Name the container for this run.
+        f"--label={LABEL}",  # Tag Agent Smith containers for cleanup.
+        "--env=TESTBED_PATH=/testbed",  # Set the container's testbed path.
+        "--workdir=/testbed",  # Start commands in the task workspace.
+        "--entrypoint=timeout",  # Start the container's timer.
         _image_name(task.docker_image),  # Use the image from the task.
         str(selfdestruct_s),  # Container runtime limit (default 960 s).
-        "sleep", "infinity",
+        "sleep",
+        "infinity",
         timeout=30,  # Python waits up to 30 s for the container ID.
     )
     # Docker returns a 64-character lowercase hex container ID, for example:
