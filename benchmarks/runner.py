@@ -299,6 +299,7 @@ def run_one(
         append_event(cfg.ledger_path, _start_event(key))
         try:
             facts = profile.build_facts(ctx)
+            outcome, detail = classify(facts)
         except KeyboardInterrupt:
             interrupted = True
             facts = _interrupt_facts(ctx)
@@ -306,8 +307,6 @@ def run_one(
         except Exception as exc:  # noqa: BLE001 — a run never aborts the batch
             facts = None
             outcome, detail = "infra", _harness_detail(exc)
-        else:
-            outcome, detail = classify(facts)
     record = _build_record(
         cfg, key, commit, dirty, started_at, ctx, facts, outcome, detail
     )
