@@ -1,0 +1,1 @@
+error: test split refused on a dirty tree at abc1234def — pass --allow-dirty to measure anyway

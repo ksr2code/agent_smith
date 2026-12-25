@@ -1,0 +1,3 @@
+usage: benchmarks.mbpp_bench [-h]
+                             {run,report,compare,sync,ledger,preflight} ...
+benchmarks.mbpp_bench: error: the following arguments are required: command

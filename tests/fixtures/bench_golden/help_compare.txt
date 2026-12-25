@@ -1,0 +1,14 @@
+usage: benchmarks.mbpp_bench compare [-h] [--moulinette-dir MOULINETTE_DIR]
+                                     [--artifacts-dir ARTIFACTS_DIR]
+                                     [--devlog DEVLOG] --a A --b B [--out OUT]
+
+options:
+  -h, --help            show this help message and exit
+  --moulinette-dir MOULINETTE_DIR
+                        Grader dir (default: $MOULINETTE_DIR or ../moulinette)
+  --artifacts-dir ARTIFACTS_DIR
+                        Where run records and the ledger live
+  --devlog DEVLOG       The append-only devlog file
+  --a A                 First label
+  --b B                 Second label
+  --out OUT

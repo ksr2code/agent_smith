@@ -1,0 +1,83 @@
+{
+  "label_a": "A",
+  "label_b": "B",
+  "same_model": true,
+  "same_split": true,
+  "paired": 2,
+  "unmatched_a": 2,
+  "unmatched_b": 1,
+  "duplicates_a": 0,
+  "duplicates_b": 0,
+  "both_pass": 1,
+  "only_a": 0,
+  "only_b": 1,
+  "neither": 0,
+  "pairs": [
+    {
+      "seed": 1,
+      "task_id": 11,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 120,
+        "output_tokens": 40,
+        "requests": 4,
+        "wall_seconds": 11.5
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 120,
+        "output_tokens": 40,
+        "requests": 4,
+        "wall_seconds": 11.5
+      }
+    },
+    {
+      "seed": 1,
+      "task_id": 12,
+      "a": {
+        "outcome": "logic",
+        "input_tokens": 130,
+        "output_tokens": 50,
+        "requests": 5,
+        "wall_seconds": 12.5
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 120,
+        "output_tokens": 40,
+        "requests": 4,
+        "wall_seconds": 11.5
+      }
+    }
+  ],
+  "medians": {
+    "a": {
+      "input_tokens": 125.0,
+      "requests": 4.5,
+      "wall_seconds": 12.0,
+      "final_check_ms": 20.0
+    },
+    "b": {
+      "input_tokens": 120.0,
+      "requests": 4.0,
+      "wall_seconds": 11.5,
+      "final_check_ms": 20.0
+    }
+  },
+  "final_check": {
+    "a": {
+      "rejections": 2,
+      "runs_with_rejection": 2,
+      "recovered": 1,
+      "false_rejections": 0,
+      "false_rejection_unknown": 0
+    },
+    "b": {
+      "rejections": 2,
+      "runs_with_rejection": 2,
+      "recovered": 2,
+      "false_rejections": 0,
+      "false_rejection_unknown": 0
+    }
+  }
+}
