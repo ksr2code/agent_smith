@@ -7,7 +7,9 @@ import os
 import sys
 from pathlib import Path
 
-from contracts import ToolArguments, ToolReply
+from contracts import ToolArguments, ToolInfo, ToolReply
+from mcp_client.dispatcher import ToolDispatcher
+from mcp_client.manager import MCPClientManager
 from sandbox.config import ConfigError, load_config
 from sandbox.process import ExecutionResult, SandboxError, SandboxProcess
 
@@ -96,6 +98,57 @@ def _run_session(parent: SandboxProcess) -> None:
         parent.shutdown()
 
 
+def _mcp_usage_error(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    """The CLI refuses two MCP options or a blank one."""
+    # The message names --mcp-server, the second connection asked for.
+    if args.mcp_stdio is not None and args.mcp_server is not None:
+        parser.error("--mcp-server cannot be combined with --mcp-stdio")
+    # A whitespace-only value would only fail later as a connect error.
+    if args.mcp_stdio is not None and not args.mcp_stdio.strip():
+        parser.error("--mcp-stdio needs a shell command line")
+    if args.mcp_server is not None and not args.mcp_server.strip():
+        parser.error("--mcp-server needs a URL")
+
+
+def _connect_tools(
+    option: str, target: str
+) -> tuple[MCPClientManager | None, list[ToolInfo]]:
+    """Connect to one MCP server, or report and continue without it."""
+    manager = MCPClientManager()
+    try:
+        try:
+            if option == "--mcp-server":
+                manager.connect_http(target)
+            else:
+                manager.connect_stdio(target)
+            tools = manager.list_tools()
+        except Exception as exc:  # noqa: BLE001
+            # The target and the SDK's text may carry a token: stderr
+            # gets the option and a reason, nothing else.
+            timed_out = "timed out" in str(exc)
+            reason = "timed out" if timed_out else "connection failed"
+            raise ValueError(f"{option}: {reason}") from None
+        # Building the dispatcher rejects colliding python names.
+        ToolDispatcher(manager, tools)
+    except (KeyboardInterrupt, SystemExit):
+        # An interrupt during connect must still close the client.
+        manager.close()
+        raise
+    except Exception as exc:  # noqa: BLE001
+        # One stderr line; the REPL keeps running without tools.
+        reason = " ".join(str(exc).split())[:300]
+        print(
+            f"sandbox: cannot set up MCP tools: {reason}."
+            " Continuing without MCP tools.",
+            file=sys.stderr,
+        )
+        manager.close()
+        return None, []
+    return manager, tools
+
+
 def main(argv: list[str] | None = None) -> None:
     """The CLI reads the user's configuration and starts the session."""
     parser = argparse.ArgumentParser(
@@ -108,32 +161,38 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--mcp-stdio",
         metavar="COMMAND",
-        help="Reserved for a local MCP server command. Currently inactive.",
+        help="Connect a local MCP server (a shell command line)",
     )
     parser.add_argument(
         "--mcp-server",
         metavar="URL",
-        help="Reserved for HTTP MCP connections. Currently inactive.",
+        help="Connect a streamable HTTP MCP server at URL",
     )
     args = parser.parse_args(argv)
     try:
         cfg = load_config(args.config)
     except ConfigError as exc:
         parser.error(str(exc))
+    _mcp_usage_error(parser, args)
 
-    # These options record how the user wants to connect. Until T12 adds
-    # the client, the CLI cannot start a server or discover its tools.
-    if args.mcp_stdio is not None or args.mcp_server is not None:
-        print(
-            "sandbox: MCP support is pending. No connection was attempted. "
-            "Continuing without MCP tools.",
-            file=sys.stderr,
-        )
-    # Escape characters that the terminal's encoding cannot represent.
-    if isinstance(sys.stdout, io.TextIOWrapper):
-        sys.stdout.reconfigure(errors="backslashreplace")
-    parent = SandboxProcess(cfg, [], _NoToolsDispatcher())
+    # The client is closed by the finally below once it exists; from
+    # the first connect onward every failure takes the session's exit
+    # paths.
+    manager: MCPClientManager | None = None
     try:
+        # The MCP server's tools become functions inside the Worker.
+        tools: list[ToolInfo] = []
+        dispatcher: _NoToolsDispatcher | ToolDispatcher = _NoToolsDispatcher()
+        if args.mcp_server is not None:
+            manager, tools = _connect_tools("--mcp-server", args.mcp_server)
+        elif args.mcp_stdio is not None:
+            manager, tools = _connect_tools("--mcp-stdio", args.mcp_stdio)
+        if manager is not None:
+            dispatcher = ToolDispatcher(manager, tools)
+        # Escape characters that the terminal's encoding cannot represent.
+        if isinstance(sys.stdout, io.TextIOWrapper):
+            sys.stdout.reconfigure(errors="backslashreplace")
+        parent = SandboxProcess(cfg, tools, dispatcher)
         _run_session(parent)
     except BrokenPipeError:
         # A downstream reader closed stdout. Redirect Python's final flush.
@@ -155,3 +214,7 @@ def main(argv: list[str] | None = None) -> None:
         # {exc} gives the failure reason. Python prints the full message
         # to stderr and exits with code 1.
         raise SystemExit(f"sandbox: {exc}") from None
+    finally:
+        # The MCP server closes after the Worker on every exit path.
+        if manager is not None:
+            manager.close()

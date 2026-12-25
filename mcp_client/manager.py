@@ -298,7 +298,7 @@ class MCPClientManager:
                 and self._cancel_requested
             ):
                 raise
-            if kind != "http" or target.endswith("/mcp"):
+            if kind != "http":
                 self._error = first
                 ready.set()
                 return
@@ -312,6 +312,12 @@ class MCPClientManager:
             retry = urllib.parse.urlunsplit(
                 (parts.scheme, parts.netloc, path, parts.query, parts.fragment)
             )
+            if retry == target:
+                # The suffix retry would repeat the failed URL, so the
+                # first error stands.
+                self._error = first
+                ready.set()
+                return
             try:
                 stack, session = await self._open_once(kind, retry)
             except BaseException as exc:
