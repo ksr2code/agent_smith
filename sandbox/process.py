@@ -379,6 +379,11 @@ class SandboxProcess:
             output = capped_output(output, total)
             self._stop_after_failure(output)
             raise SandboxError(str(exc), output) from exc
+        except (KeyboardInterrupt, SystemExit) as interrupt:
+            # The CLI or agent reads the text streamed before the interrupt.
+            kept = capped_output(output, total)
+            interrupt.stdout = kept  # type: ignore[union-attr]
+            raise
 
     def _stop_after_failure(self, output: str) -> None:
         """The parent stops the Worker and reports any cleanup failure.

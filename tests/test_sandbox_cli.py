@@ -414,35 +414,37 @@ def test_server_ends_on_a_nonzero_exit() -> None:
     assert _server_gone(marker), "the server outlived the REPL"
 
 
-def test_interrupt_during_a_tool_call_closes_the_server(
-    tmp_path: Path,
-) -> None:
-    # Catches: a Ctrl+C during an in-flight call orphaning the server.
-    # The repl server cannot serve slow (its colliding names leave the
-    # REPL without any tools), so the call runs on the slow server.
+def _interrupted_slow_call(
+    tmp_path: Path, code: str
+) -> tuple[subprocess.Popen[str], str, str]:
+    """Run one block on the slow server and SIGINT it mid-call."""
     marker = tmp_path / "started"
     entry_point = Path(sys.executable).with_name("sandbox")
     env = dict(os.environ, REPL_SERVER_MARKER=str(marker))
     proc = subprocess.Popen(
         [str(entry_point), "--mcp-stdio", f"{sys.executable} {SLOW}"],
         stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
         env=env,
     )
     assert proc.stdin is not None
     try:
-        proc.stdin.write(b"print(slow(10))\n")
+        proc.stdin.write(code)
         proc.stdin.flush()
         deadline = time.monotonic() + 10.0
         while not marker.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         assert marker.exists(), "the tool call never started"
         proc.send_signal(signal.SIGINT)
-        assert proc.wait(timeout=10) == 130
+        stdout, stderr = proc.communicate(timeout=10)
     finally:
         proc.kill()
         proc.stdin.close()
+    # The server check runs before the caller's assertions, so a
+    # different exit or output cannot hide a server that outlived
+    # the REPL.
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         if (
@@ -451,9 +453,38 @@ def test_interrupt_during_a_tool_call_closes_the_server(
             ).returncode
             == 1
         ):
-            return
+            return proc, stdout, stderr
         time.sleep(0.1)
     raise AssertionError("the server outlived the REPL")
+
+
+def test_interrupt_during_a_tool_call_closes_the_server(
+    tmp_path: Path,
+) -> None:
+    # Catches: a Ctrl+C during an in-flight call orphaning the server.
+    # The repl server cannot serve slow (its colliding names leave the
+    # REPL without any tools), so the call runs on the slow server.
+    proc, _, _ = _interrupted_slow_call(tmp_path, "print(slow(10))\n")
+    assert proc.returncode == 130
+
+
+def test_interrupt_during_a_tool_call_keeps_the_printed_output(
+    tmp_path: Path,
+) -> None:
+    # Catches: a Ctrl+C during an in-flight call discarding the text
+    # the block printed before the call. One block prints and then
+    # calls slow, so only an interrupt that carries the streamed
+    # output can put the text on stdout.
+    proc, stdout, stderr = _interrupted_slow_call(
+        tmp_path, "print('before'); slow(10)\n"
+    )
+    assert stdout == "sandbox> before\n"
+    assert proc.returncode == 130
+    assert "Traceback" not in stderr, stderr
+    # Group termination is silent on Linux; another host may print an
+    # SDK warning before the newline.
+    if sys.platform.startswith("linux"):
+        assert stderr == "\n"
 
 
 @pytest.mark.parametrize(
