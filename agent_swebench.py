@@ -23,7 +23,7 @@ import shutil
 import sys
 import tempfile
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Protocol
@@ -396,8 +396,9 @@ def run_task(
     the setup, and the patch rescue runs bounded or is skipped. The
     solution is saved BEFORE teardown; teardown errors are suppressed,
     and only objects that were actually created are torn down. In
-    docker mode the container is removed and the sigterm handler
-    uninstalled before the temp directory goes (each cleanup call
+    docker mode the container is removed and the previous SIGTERM
+    handler restored through the callback install_sigterm_handler
+    returned, before the temp directory goes (each cleanup call
     isolated). An interrupt (KeyboardInterrupt/SystemExit) during the
     patch rescue keeps the loop's result — marked with the
     interruption suffix — which is saved and torn down before the
@@ -410,6 +411,7 @@ def run_task(
     eval_dir: Path | None = None
     docker_runtime: ModuleType | None = None
     container: InstanceContainer | None = None
+    restore: Callable[[], None] | None = None
     solution: SolutionOutput
     interrupt: BaseException | None = None
     try:
@@ -438,7 +440,7 @@ def run_task(
                 task, run_id, selfdestruct_s=960
             )
             container = started_container
-            docker_runtime.install_sigterm_handler([container])
+            restore = docker_runtime.install_sigterm_handler([container])
             started_container.copy_in(eval_script, "/eval.sh")
             with tool_environment(True, Path("/eval.sh"), container.id):
                 mgr.connect_stdio(server_command())
@@ -498,11 +500,12 @@ def run_task(
     if mgr is not None:
         with contextlib.suppress(Exception):
             mgr.close()
-    if container is not None and docker_runtime is not None:
+    if container is not None:
         with contextlib.suppress(Exception):
             container.remove()
+    if restore is not None:
         with contextlib.suppress(Exception):
-            docker_runtime.install_sigterm_handler([])
+            restore()
     if eval_dir is not None:
         with contextlib.suppress(OSError):
             shutil.rmtree(eval_dir)

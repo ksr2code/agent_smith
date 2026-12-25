@@ -237,8 +237,13 @@ class FakeDocker:
         self.run_id = run_id
         return self.container
 
-    def install_sigterm_handler(self, containers: list[object]) -> None:
+    def install_sigterm_handler(self, containers: list[object]) -> object:
         self.calls.append(("install_sigterm_handler", list(containers)))
+
+        def restore() -> None:
+            self.calls.append(("restore",))
+
+        return restore
 
     def names(self) -> list[str]:
         return [str(call[0]) for call in self.calls]
@@ -1096,7 +1101,7 @@ def test_docker_happy_path_call_order_and_cleanup(
         "install_sigterm_handler",
         "copy_in",
         "remove",
-        "install_sigterm_handler",
+        "restore",
     ]
     assert fake.calls[0] == ("startup_sweep",)
     assert fake.calls[1] == ("image_present", SWE_TASK["docker_image"])
@@ -1121,7 +1126,7 @@ def test_docker_happy_path_call_order_and_cleanup(
     assert temp_dir != tmp_path
     assert not temp_dir.exists()
     assert fake.calls[5] == ("remove", fake.container)
-    assert fake.calls[6] == ("install_sigterm_handler", [])
+    assert fake.calls[6] == ("restore",)
     assert fake.artifact_at_remove is True  # removed after the save
     assert capsys.readouterr().out == ""
 
@@ -1212,10 +1217,10 @@ def test_container_is_removed_when_the_loop_raises(
         "install_sigterm_handler",
         "copy_in",
         "remove",
-        "install_sigterm_handler",
+        "restore",
     ]
     assert fake.calls[5] == ("remove", fake.container)
-    assert fake.calls[6] == ("install_sigterm_handler", [])
+    assert fake.calls[6] == ("restore",)
     assert fake.artifact_at_remove is True
 
 
@@ -1278,7 +1283,7 @@ def test_a_failing_sweep_does_not_stop_the_run(
         "install_sigterm_handler",
         "copy_in",
         "remove",
-        "install_sigterm_handler",
+        "restore",
     ]
 
 
@@ -1554,7 +1559,7 @@ def test_interrupted_rescue_keeps_the_loop_result(
     # The teardown ran, and it ran after the save.
     assert fake.artifact_at_remove is True
     assert ("remove", fake.container) in fake.calls
-    assert ("install_sigterm_handler", []) in fake.calls
+    assert ("restore",) in fake.calls
     assert evidence["calls"] == ["shutdown", "close"]
 
 
@@ -1591,9 +1596,10 @@ def test_container_is_removed_even_when_the_connection_fails(
     assert sol.success is False
     assert sol.error == "connect boom"
     # The same object that was started and copied into is removed,
-    # after the save.
+    # and the previous SIGTERM handler is restored, after the save.
     assert ("copy_in", fake.container, fake.calls[4][2], "/eval.sh") == (
         fake.calls[4]
     )
     assert ("remove", fake.container) in fake.calls
+    assert ("restore",) in fake.calls
     assert fake.artifact_at_remove is True
