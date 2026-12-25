@@ -406,6 +406,24 @@ def test_local_environment_during_connect(
     assert os.environ["TESTBED_PATH"] == str(testbed)
 
 
+def test_environment_keys_absent_before_stay_absent_after(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: restore-by-pop leaking a key that was ABSENT before the
+    # run — after the run both channel keys must be absent again.
+    monkeypatch.delenv("AGENT_CONTAINER", raising=False)
+    monkeypatch.delenv("EVAL_SCRIPT_PATH", raising=False)
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    _local_testbed(tmp_path, monkeypatch)
+    _wire_happy_stack(monkeypatch, output, None)
+    code = agent_swebench.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    assert "AGENT_CONTAINER" not in os.environ
+    assert "EVAL_SCRIPT_PATH" not in os.environ
+
+
 def test_server_command_names_the_swebench_tools(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

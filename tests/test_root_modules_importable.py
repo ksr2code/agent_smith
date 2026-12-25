@@ -17,6 +17,7 @@ ROOT_MODULES = [
     "mcp_tools_swebench",
     "mcp_tools_mbpp",
     "agent_mbpp",
+    "agent_swebench",
 ]
 PACKAGES = ["sandbox", "agent", "llm", "mcp_client"]
 
