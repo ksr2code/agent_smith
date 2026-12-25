@@ -1,4 +1,4 @@
-"""Seeded task samples from the grader's own MBPP dataset."""
+"""Seeded task samples, split names and the dataset digest."""
 
 import hashlib
 import json
