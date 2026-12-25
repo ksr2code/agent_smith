@@ -201,12 +201,14 @@ on this machine (MBPP correctness container + sandbox-tests-linux).
 
 ## Exam-day runbook (≤10 minutes)
 
-1. (1 min) `cd moulinette && uv sync`; confirm the CLI starts:
+1. (1 min) `cd ../moulinette && uv sync`; confirm the CLI starts:
    `uv run python -c "from moulinette.__main__ import main"`. If the
    ResourceTracker AttributeError appears, define a no-op `__del__`
    on ResourceTracker before importing (the pattern documented in
-   quirk 2 above). This runbook assumes the same working directory —
-   with `moulinette/` present — is carried to the exam machine.
+   quirk 2 above). The grader lives next to the repository
+   (../moulinette, or $MOULINETTE_DIR): inside it, the enclosing
+   .gitignore makes the build produce an empty wheel and
+   moulinette_eval fails with ModuleNotFoundError.
 2. (2 min) Dump one MBPP and one SWE-bench task (specific IDs).
    Diff each file's keys against `MBPPTaskInput` /
    `SWEBenchTaskInput` in models.py. Re-check the hidden-test split

@@ -1,0 +1,87 @@
+{
+  "label": "official-sandbox",
+  "model": "gemini-3.5-flash-lite",
+  "final_check": {
+    "arm": [
+      "sandbox"
+    ],
+    "runs_with_log": 40,
+    "checks": 40,
+    "rejections": 3,
+    "runs_with_rejection": 2,
+    "recovered": 0,
+    "false_rejections": 1,
+    "false_rejection_unknown": 0,
+    "infra_failures": 0,
+    "duration_ms_median": 174.0
+  },
+  "split": [
+    "test"
+  ],
+  "seeds": [
+    101,
+    102
+  ],
+  "n_tasks": 38,
+  "commits": [
+    "50dd17e3bcd2f40dbce91c511293369e445c9ca7"
+  ],
+  "dirty": false,
+  "runs": 40,
+  "outcomes": {
+    "pass": 37,
+    "logic": 0,
+    "budget": 3,
+    "latency": 0,
+    "crash": 0,
+    "provider": 0,
+    "infra": 0
+  },
+  "pass_rate": 0.925,
+  "pass_rate_ci95": [
+    0.8013546984090248,
+    0.9741644432281419
+  ],
+  "runs_excluding_infra": 40,
+  "pass_rate_excluding_infra": 0.925,
+  "targets": {
+    "pass_rate": 0.8,
+    "p95_wall_s": 100.0,
+    "pass_rate_met": true,
+    "p95_met": true
+  },
+  "input_tokens": {
+    "median": 1482.0,
+    "mean": 2023.35,
+    "max": 6694.0
+  },
+  "output_tokens": {
+    "median": 187.0,
+    "mean": 301.9,
+    "max": 1350.0
+  },
+  "requests": {
+    "median": 2.0,
+    "max": 6.0,
+    "total": 95
+  },
+  "retries_total": 0,
+  "wall_seconds": {
+    "median": 7.846511372998066,
+    "mean": 10.480912349823848,
+    "max": 37.38580254300905,
+    "p95": 19.349978864993318
+  },
+  "agent_time_seconds": {
+    "median": 6.380968647987174,
+    "mean": 9.001279925750714,
+    "max": 35.86482376301137
+  },
+  "grader_disagreements": {
+    "overclaims": 0,
+    "underclaims": 0
+  },
+  "dataset_digests": [
+    "8e0e852f1c14a6d6"
+  ]
+}

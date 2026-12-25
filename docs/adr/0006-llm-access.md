@@ -113,3 +113,46 @@ whose configured `api_url` matches it — or the one named by the new
 `--provider` flag — and drops the rest from the client: a fallback
 must never carry one provider's credential (and model alias) to
 another provider's endpoint.
+
+## Amendment — 2026-12-24: reasoning tokens are counted once
+
+Subject VI.1 caps a benchmark run on tokens, cumulative across
+iterations, and counts thinking/reasoning tokens from reasoning
+models "just like all other tokens". The client therefore counts
+reasoning exactly once — never twice, never dropped. This refines
+the "Honest usage" consequence above: detail fields stay subsets that
+are never added on top, except for the one rule below.
+
+The rule `LLMClient._parse_response` applies: `output_tokens` is the
+provider's top-level `completion_tokens` verbatim whenever the count
+is present, and a literal 0 stays 0; a missing count is estimated at
+characters/4 and named in `estimated_fields`;
+`completion_tokens_details.reasoning_tokens` is added on top only
+when it is an int — never a bool — strictly larger than
+`completion_tokens`, a count that cannot be a subset and therefore
+signals that the provider reported reasoning separately; otherwise
+the detail stays untouched, because it is already inside
+`completion_tokens`.
+
+Per-provider check of the OpenAI-compatible usage objects against
+that rule, from each provider's official documentation (December
+2026); tests in `tests/test_llm_client.py` pin all four shapes:
+
+| Provider | How its usage object carries reasoning | Reported | Source |
+| --- | --- | --- | --- |
+| openrouter | `completion_tokens_details.reasoning_tokens`, documented as a breakdown of `completion_tokens` — subtracting it yields the visible output | subset | https://openrouter.ai/docs/best-practices/reasoning-tokens |
+| groq | no reasoning field: reasoning leaves via the message (`reasoning_format`, `include_reasoning`), and the documented chat-completion usage object lists only top-level counts and timings | not documented | https://console.groq.com/docs/api-reference#chat-create and https://console.groq.com/docs/reasoning |
+| google | the OpenAI-compatibility page documents thinking control (`reasoning_effort`, `extra_body`) but no reasoning field in `usage`; thought tokens are counted only in the native `thoughts_token_count` | not documented | https://ai.google.dev/gemini-api/docs/openai and https://ai.google.dev/gemini-api/docs/generate-content/tokens |
+| nvidia | `usage.completion_tokens_details.reasoning_tokens`, with "`completion_tokens` remains the combined total of reasoning tokens and content tokens" | subset | https://docs.nvidia.com/nim/large-language-models/2.0.10/get-started/advanced/get-started-nemotron-3.5-lightning |
+
+Checked live on 2026-12-24 with the measured model and the default
+request: the native API returned no `thoughtsTokenCount` on three
+prompts, and `completion_tokens` equalled the native
+`candidatesTokenCount` each time.
+
+No configured provider documents reasoning as a count separate from
+`completion_tokens`, so the rule above needs no per-provider cases.
+Known limitation: a provider that reported reasoning separately with
+a count not larger than `completion_tokens` would be under-counted —
+the numbers alone cannot tell subset from separate in that case, and
+adding such a provider needs an explicit per-provider setting first.
