@@ -11,6 +11,7 @@ import re
 import shlex
 import sys
 import tempfile
+import time
 from pathlib import Path
 from types import ModuleType
 
@@ -18,6 +19,7 @@ import pytest
 from mcp.types import CallToolResult, TextContent
 
 import agent_swebench
+from llm.client import LLMResponse
 from mcp_client.manager import MCPClientError
 from models import SolutionOutput, SWEBenchTaskInput
 
@@ -155,6 +157,8 @@ class FakeDocker:
         image_present: bool = True,
         pull_error: Exception | None = None,
         sweep_error: Exception | None = None,
+        clock: "_ScriptedClock | None" = None,
+        advance: "dict[str, float] | None" = None,
     ) -> None:
         self.calls: list[object] = []
         self.container = object()
@@ -162,20 +166,30 @@ class FakeDocker:
         self._image_present = image_present
         self._pull_error = pull_error
         self._sweep_error = sweep_error
+        self._clock = clock
+        self._advance = advance or {}
         self.run_id: str | None = None
         self.artifact_at_remove: bool | None = None
 
+    def _tick(self, name: str) -> None:
+        """Advance the injected clock when the test scripted it."""
+        if self._clock is not None and name in self._advance:
+            self._clock.advance(self._advance[name])
+
     def sweep(self, older_than_minutes: int) -> None:
         self.calls.append(("sweep", older_than_minutes))
+        self._tick("sweep")
         if self._sweep_error is not None:
             raise self._sweep_error
 
     def image_present(self, image: str) -> bool:
         self.calls.append(("image_present", image))
+        self._tick("image_present")
         return self._image_present
 
-    def pull_image(self, image: str, timeout_s: int) -> None:
-        self.calls.append(("pull_image", image, timeout_s))
+    def pull_image(self, image: str, timeout: float) -> None:
+        self.calls.append(("pull_image", image, timeout))
+        self._tick("pull_image")
         if self._pull_error is not None:
             raise self._pull_error
 
@@ -257,13 +271,15 @@ def _manager_class(
     output: Path,
     tool_calls: list[object],
     tool_result: object = None,
+    tool_timeouts: "list[float | None] | None" = None,
 ) -> type:
     """An MCPClientManager double: no session; records the env the
     server would have seen at connect, plus the bytes of the file
     named by EVAL_SCRIPT_PATH at that moment. call_tool records its
-    (name, arguments) and returns the canned tool_result — or raises
-    it when it is an exception. close() records whether the artifact
-    was already on disk — the save must precede the teardown.
+    (name, arguments) — and the timeout keyword when a recorder is
+    given — and returns the canned tool_result, or raises it when it
+    is an exception. close() records whether the artifact was already
+    on disk — the save must precede the teardown.
     """
 
     class RecordingManager:
@@ -289,8 +305,15 @@ def _manager_class(
         def list_prompts(self) -> list[object]:
             return []
 
-        def call_tool(self, name: str, arguments: object) -> object:
+        def call_tool(
+            self,
+            name: str,
+            arguments: object,
+            timeout: "float | None" = None,
+        ) -> object:
             tool_calls.append((name, arguments))
+            if tool_timeouts is not None:
+                tool_timeouts.append(timeout)
             if isinstance(tool_result, BaseException):
                 raise tool_result
             return tool_result
@@ -326,12 +349,16 @@ def _loop_class(
     outcome: object,
     loop_init: list[object],
     loop_run: list[tuple[str, object]],
+    clock: "_ScriptedClock | None" = None,
+    advance: float = 0.0,
 ) -> type:
     """An AgentLoop double: records init/run args. None means a
     successful run whose SolutionOutput is built from the run args, so
     the test can prove what the CLI fed the loop reached the saved
     artifact; an exception is raised; a SolutionOutput is returned
-    verbatim (the rescue tests feed it budget-stop results).
+    verbatim (the rescue tests feed it budget-stop results). When a
+    clock is given with an advance, run() consumes that much time —
+    the setup between entry and the loop start stays scripted.
     """
 
     class FakeLoop:
@@ -343,6 +370,7 @@ def _loop_class(
             limits: object,
             model: object,
             final_validator: object = None,
+            **kwargs: object,
         ) -> None:
             loop_init.append(final_validator)
 
@@ -350,6 +378,8 @@ def _loop_class(
             self, task_prompt: str, benchmark: str, task_id: object
         ) -> SolutionOutput:
             loop_run.append((benchmark, task_id))
+            if clock is not None and advance:
+                clock.advance(advance)
             if isinstance(outcome, BaseException):
                 raise outcome
             if outcome is not None:
@@ -406,23 +436,32 @@ def _wire_happy_stack(
     output: Path,
     outcome: object,
     tool_result: object = None,
+    clock: "_ScriptedClock | None" = None,
+    advance: float = 0.0,
 ) -> dict[str, object]:
     """Install the LLM, manager, sandbox and loop fakes; return the
     recorded evidence: the connect-env, the teardown call order, the
-    per-call artifact-on-disk flag, the loop's init/run args, and the
-    manager's tool calls."""
+    per-call artifact-on-disk flag, the loop's init/run args, the
+    manager's tool calls and their timeouts."""
     calls: list[str] = []
     saved: list[bool] = []
     env_at_connect: dict[str, object] = {}
     loop_init: list[object] = []
     loop_run: list[tuple[str, object]] = []
     tool_calls: list[object] = []
+    tool_timeouts: list[float | None] = []
     monkeypatch.setattr(agent_swebench, "LLMClient", _llm_class([]))
     monkeypatch.setattr(
         agent_swebench,
         "MCPClientManager",
         _manager_class(
-            calls, saved, env_at_connect, output, tool_calls, tool_result
+            calls,
+            saved,
+            env_at_connect,
+            output,
+            tool_calls,
+            tool_result,
+            tool_timeouts,
         ),
     )
     monkeypatch.setattr(
@@ -433,7 +472,7 @@ def _wire_happy_stack(
     monkeypatch.setattr(
         agent_swebench,
         "AgentLoop",
-        _loop_class(outcome, loop_init, loop_run),
+        _loop_class(outcome, loop_init, loop_run, clock, advance),
     )
     return {
         "calls": calls,
@@ -442,6 +481,143 @@ def _wire_happy_stack(
         "loop_init": loop_init,
         "loop_run": loop_run,
         "tool_calls": tool_calls,
+        "tool_timeouts": tool_timeouts,
+    }
+
+
+class _ScriptedClock:
+    """Deterministic monotonic clock standing in for time.monotonic."""
+
+    def __init__(self, start: float = 0.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class _ExecResult:
+    """One scripted sandbox outcome for the real-loop tests."""
+
+    def __init__(
+        self,
+        status: str,
+        stdout: str = "",
+        error: str | None = None,
+        final_answer: str | None = None,
+    ) -> None:
+        self.status = status
+        self.stdout = stdout
+        self.error = error
+        self.final_answer = final_answer
+
+
+class _RealLLM:
+    """Scripted model for the real AgentLoop: pops responses, records
+    every deadline kwarg it is called with."""
+
+    def __init__(self, responses: list[object]) -> None:
+        self._responses = list(responses)
+        self.deadlines: list[object] = []
+
+    def generate(
+        self,
+        messages: object,
+        model: str,
+        stop: object = None,
+        max_tokens: object = None,
+        *,
+        deadline: object = None,
+    ) -> object:
+        self.deadlines.append(deadline)
+        item = self._responses.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+class _RealSandbox:
+    """Scripted sandbox for the real AgentLoop: pops outcomes."""
+
+    def __init__(
+        self, results: list[object], clock: "_ScriptedClock | None" = None
+    ) -> None:
+        self._results = list(results)
+        self._clock = clock
+
+    def execute(self, code: str, *, task_deadline: float) -> object:
+        item = self._results.pop(0)
+        if self._clock is not None:
+            self._clock.advance(1.0)  # one scripted step of work
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+def _llm_response(text: str) -> LLMResponse:
+    """A minimal honest-looking completion carrying a code block."""
+    return LLMResponse(
+        text=text,
+        input_tokens=100,
+        output_tokens=20,
+        request_time_ms=1.0,
+        retries=0,
+        api_url=API_URL,
+        model_name=MODEL_NAME,
+        finish_reason="stop",
+        usage_raw={},
+    )
+
+
+def _wire_real_loop(
+    monkeypatch: pytest.MonkeyPatch,
+    output: Path,
+    responses: list[object],
+    results: list[object],
+    clock: _ScriptedClock,
+    tool_result: object = None,
+) -> dict[str, object]:
+    """The manager and sandbox doubles with the REAL AgentLoop kept:
+    a scripted model (its deadline kwargs recorded) and scripted
+    sandbox outcomes, all on an injected clock. The docker seam stays
+    open — wire FakeDocker separately when needed."""
+    calls: list[str] = []
+    saved: list[bool] = []
+    env_at_connect: dict[str, object] = {}
+    tool_calls: list[object] = []
+    tool_timeouts: list[float | None] = []
+    llm = _RealLLM(responses)
+    sandbox = _RealSandbox(results, clock)
+    monkeypatch.setattr(agent_swebench, "LLMClient", lambda *a, **k: llm)
+    monkeypatch.setattr(
+        agent_swebench,
+        "MCPClientManager",
+        _manager_class(
+            calls,
+            saved,
+            env_at_connect,
+            output,
+            tool_calls,
+            tool_result,
+            tool_timeouts,
+        ),
+    )
+    monkeypatch.setattr(
+        agent_swebench,
+        "SandboxProcess",
+        lambda cfg, tools, dispatcher: sandbox,
+    )
+    monkeypatch.setattr(time, "monotonic", clock)
+    return {
+        "calls": calls,
+        "saved": saved,
+        "env": env_at_connect,
+        "llm": llm,
+        "sandbox": sandbox,
+        "tool_calls": tool_calls,
+        "tool_timeouts": tool_timeouts,
     }
 
 
@@ -1065,3 +1241,224 @@ def test_a_failing_sweep_does_not_stop_the_run(
         "remove_container",
         "install_sigterm_handler",
     ]
+
+
+def test_slow_pull_charges_setup_and_the_loop_against_one_deadline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: the loop's deadline drifting past entry + limit -
+    # reserve after a slow pull (a 600 s pull pushed the first
+    # generate() to entry + 1485 s), and the saved elapsed time
+    # excluding the setup. One deadline from entry: the pull is
+    # charged against it, the loop receives only the remaining time,
+    # and the saved total includes the setup.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    clock = _ScriptedClock()
+    fake = FakeDocker(
+        output,
+        image_present=False,
+        clock=clock,
+        advance={"pull_image": 600.0},
+    )
+    evidence = _wire_real_loop(
+        monkeypatch,
+        output,
+        [_llm_response("```python\nprint('x')\n```")],
+        [_ExecResult("final", final_answer="42")],
+        clock,
+    )
+    monkeypatch.setattr(agent_swebench, "container_runtime", lambda: fake)
+    code = agent_swebench.main(
+        _argv(tmp_path, output, models_file, "--docker")
+    )
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is True
+    assert sol.solution == "42"
+    # The loop worked with entry + limit - reserve (885 s), never
+    # loop-start + limit - reserve (1485 s).
+    assert evidence["llm"].deadlines == [885.0]
+    # The pull ran under the cap, charged to the same deadline.
+    assert ("pull_image", SWE_TASK["docker_image"], 600) in fake.calls
+    # The saved elapsed time includes the 600 s of setup.
+    assert sol.total_time_seconds == 601.0
+
+
+def test_exhausted_budget_before_the_first_model_call_writes_an_honest_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: a pull that ate the budget still starting the loop and
+    # paying for a model call. When the remaining time cannot fund one
+    # step, the model is never called: an honest FAILED record with
+    # zero requests and zero iterations, the error naming the seconds
+    # left, exit 0.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    clock = _ScriptedClock()
+    fake = FakeDocker(
+        output,
+        image_present=False,
+        clock=clock,
+        advance={"pull_image": 890.0},
+    )
+    evidence = _wire_real_loop(
+        monkeypatch,
+        output,
+        [_llm_response("```python\nprint('x')\n```")],
+        [_ExecResult("ok")],
+        clock,
+    )
+    monkeypatch.setattr(agent_swebench, "container_runtime", lambda: fake)
+    code = agent_swebench.main(
+        _argv(tmp_path, output, models_file, "--docker")
+    )
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.error is not None
+    assert sol.error.startswith("Task deadline exceeded")
+    assert "10.0" in sol.error
+    assert sol.total_requests == 0
+    assert sol.iterations == 0
+    # The model was never called, and no rescue ran either.
+    assert evidence["llm"].deadlines == []
+    assert evidence["tool_calls"] == []
+
+
+def test_pull_timeout_is_bounded_by_the_remaining_task_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: the pull timeout ignoring the already-consumed budget —
+    # it must be min(600, remaining - reserve) and stay positive.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    clock = _ScriptedClock()
+    fake = FakeDocker(
+        output,
+        image_present=False,
+        clock=clock,
+        advance={"image_present": 750.0},
+    )
+    _wire_happy_stack(monkeypatch, output, None)
+    monkeypatch.setattr(time, "monotonic", clock)
+    monkeypatch.setattr(agent_swebench, "container_runtime", lambda: fake)
+    code = agent_swebench.main(
+        _argv(tmp_path, output, models_file, "--docker")
+    )
+    assert code == 0
+    # remaining = 150 s -> timeout = min(600, 150 - 15) = 135 s.
+    assert fake.calls[2] == ("pull_image", SWE_TASK["docker_image"], 135)
+
+
+def test_no_pull_when_only_the_reserve_remains(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: a pull started when the remaining time cannot cover it
+    # plus the reserve — no pull runs at all and the honest failure
+    # names the seconds left.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    clock = _ScriptedClock()
+    fake = FakeDocker(
+        output,
+        image_present=False,
+        clock=clock,
+        advance={"image_present": 890.0},
+    )
+    _wire_happy_stack(monkeypatch, output, None)
+    monkeypatch.setattr(time, "monotonic", clock)
+    monkeypatch.setattr(agent_swebench, "container_runtime", lambda: fake)
+    code = agent_swebench.main(
+        _argv(tmp_path, output, models_file, "--docker")
+    )
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.error is not None
+    assert sol.error.startswith("Task deadline exceeded")
+    assert "10.0" in sol.error
+    assert fake.names() == ["sweep", "image_present"]
+
+
+def test_rescue_skipped_when_only_the_reserve_remains(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: get_patch called when only the reserve remains — the
+    # rescue is skipped with its suffix, the budget reason stays
+    # first, and no tool call is made.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    _local_testbed(tmp_path, monkeypatch)
+    clock = _ScriptedClock()
+    evidence = _wire_happy_stack(
+        monkeypatch,
+        output,
+        _loop_budget_result("Budget exhausted: input tokens"),
+        _text_result(PATCH),
+        clock=clock,
+        advance=890.0,
+    )
+    monkeypatch.setattr(time, "monotonic", clock)
+    code = agent_swebench.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.solution == ""
+    assert sol.error == (
+        "Budget exhausted: input tokens"
+        "; patch rescue skipped: task deadline reached"
+    )
+    assert evidence["tool_calls"] == []
+    assert evidence["tool_timeouts"] == []
+
+
+@pytest.mark.parametrize(
+    ("advance", "expected_timeout"),
+    [(800.0, 5.0), (884.0, 1.0)],
+    ids=["cap-bounded", "remaining-bounded"],
+)
+def test_rescue_timeout_is_bounded_by_the_remaining_task_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    advance: float,
+    expected_timeout: float,
+) -> None:
+    # Catches: get_patch called without a bounded timeout — the rescue
+    # gets min(5, remaining - reserve) seconds, still bounded when the
+    # remaining time itself is below the cap.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    _local_testbed(tmp_path, monkeypatch)
+    clock = _ScriptedClock()
+    evidence = _wire_happy_stack(
+        monkeypatch,
+        output,
+        _loop_budget_result("Budget exhausted: input tokens"),
+        _text_result(PATCH),
+        clock=clock,
+        advance=advance,
+    )
+    monkeypatch.setattr(time, "monotonic", clock)
+    code = agent_swebench.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.solution == PATCH
+    assert sol.error == (
+        "Budget exhausted: input tokens"
+        "; partial patch captured from the testbed after the budget"
+        " ran out"
+    )
+    assert evidence["tool_timeouts"] == [expected_timeout]

@@ -56,13 +56,24 @@ LIMIT_KEYS = (
 _RESCUE_SUFFIX = (
     "; partial patch captured from the testbed after the budget ran out"
 )
+_RESCUE_SKIPPED_SUFFIX = "; patch rescue skipped: task deadline reached"
 
 # Ruling N10: the image pull runs under this self-imposed cap.
 PULL_CAP_S = 600
+# The loop's own reserve (the Budget default in agent/limits.py):
+# the task deadline keeps it for the save and the teardown too.
+RESERVE_S = 15.0
+# The patch rescue is one cheap call under a hard cap.
+RESCUE_CAP_S = 5.0
 
 
 class ToolEnvironmentError(RuntimeError):
     """The tool environment is unusable (a bad local TESTBED_PATH)."""
+
+
+def _deadline_error(remaining: float) -> str:
+    """The honest failure message naming the seconds left."""
+    return f"Task deadline exceeded: {remaining:.1f}s of the task budget left"
 
 
 def server_command() -> str:
@@ -315,14 +326,19 @@ def tool_environment(
                 os.environ[key] = old
 
 
-def rescue_patch(mgr: MCPClientManager, result: SolutionOutput) -> None:
+def rescue_patch(
+    mgr: MCPClientManager, result: SolutionOutput, remaining: float
+) -> None:
     """Capture the testbed patch after a budget outcome (N3, N11).
 
     Only a loop end with success False, an EMPTY solution and an error
     starting with "Budget exhausted" or "Budget exceeded: hard" is
-    rescued: get_patch runs through the manager, its text is accepted
-    only when it carries a "diff --git" marker; success stays False
-    and the budget error gains the suffix. Provider failures, crashes,
+    rescued: get_patch runs through the manager under
+    min(RESCUE_CAP_S, remaining - RESERVE_S) seconds, its text is
+    accepted only when it carries a "diff --git" marker; success stays
+    False and the budget error gains the suffix. When only the reserve
+    remains the rescue is skipped and the error gains the skip suffix
+    (the budget reason stays first). Provider failures, crashes,
     timeouts and non-empty solutions are never rescued; any failure of
     the call leaves the result untouched.
     """
@@ -331,8 +347,14 @@ def rescue_patch(mgr: MCPClientManager, result: SolutionOutput) -> None:
     error = result.error or ""
     if not error.startswith(("Budget exhausted", "Budget exceeded: hard")):
         return
+    if remaining <= RESERVE_S:
+        result.error = error + _RESCUE_SKIPPED_SUFFIX
+        return
+    timeout = min(RESCUE_CAP_S, remaining - RESERVE_S)
     try:
-        text = format_tool_result(mgr.call_tool("get_patch", {}), cap=None)
+        text = format_tool_result(
+            mgr.call_tool("get_patch", {}, timeout=timeout), cap=None
+        )
     except Exception:  # noqa: BLE001 — any failure leaves it untouched
         return
     if "diff --git" not in text:
@@ -356,13 +378,19 @@ def run_task(
     suppressed teardown.
 
     Everything from the MCP connect onward becomes a FAILED
-    ``SolutionOutput`` (still saved) on failure. The solution is saved
-    BEFORE teardown; teardown errors are suppressed, and only objects
-    that were actually created are torn down. In docker mode the
-    container is removed and the sigterm handler uninstalled before
-    the temp directory goes (each cleanup call isolated).
+    ``SolutionOutput`` (still saved) on failure. One deadline is taken
+    at entry, entry + limits["max_time_seconds"]: the pull is charged
+    against it under the cap (skipped when it cannot fit), the loop
+    receives only the remaining time, the saved elapsed time includes
+    the setup, and the patch rescue runs bounded or is skipped. The
+    solution is saved BEFORE teardown; teardown errors are suppressed,
+    and only objects that were actually created are torn down. In
+    docker mode the container is removed and the sigterm handler
+    uninstalled before the temp directory goes (each cleanup call
+    isolated).
     """
     started = time.monotonic()
+    deadline = started + limits["max_time_seconds"]
     mgr: MCPClientManager | None = None
     sbx: SandboxProcess | None = None
     eval_dir: Path | None = None
@@ -381,9 +409,11 @@ def run_task(
             except Exception as exc:  # noqa: BLE001 — best effort
                 print(f"agent_swebench: sweep failed: {exc}", file=sys.stderr)
             if not docker_runtime.image_present(task.docker_image):
-                docker_runtime.pull_image(
-                    task.docker_image, timeout_s=PULL_CAP_S
-                )
+                remaining = deadline - time.monotonic()
+                timeout = min(PULL_CAP_S, remaining - RESERVE_S)
+                if timeout <= 0:
+                    raise RuntimeError(_deadline_error(remaining))
+                docker_runtime.pull_image(task.docker_image, timeout=timeout)
             run_id = re.sub(
                 r"[^A-Za-z0-9_.-]",
                 "_",
@@ -405,13 +435,24 @@ def run_task(
         )
         sbx = SandboxProcess(cfg, tools, ToolDispatcher(mgr, tools))
         # No final validator: SWE-bench has no final-check gate.
-        loop = AgentLoop(llm, sbx, manual, limits, model, None)
+        remaining = deadline - time.monotonic()
+        if remaining <= RESERVE_S:
+            # Cannot fund a first step: the model is never called.
+            raise RuntimeError(_deadline_error(remaining))
+        loop_limits = {**limits, "max_time_seconds": remaining}
+        loop = AgentLoop(
+            llm, sbx, manual, loop_limits, model, None, clock=time.monotonic
+        )
         solution = loop.run(
             build_swebench_task_prompt(task),
             "swebench",
             str(task.instance_id),
         )
-        rescue_patch(mgr, solution)
+        # The saved time covers the whole task, setup included.
+        solution.total_time_seconds = max(
+            solution.total_time_seconds, time.monotonic() - started
+        )
+        rescue_patch(mgr, solution, deadline - time.monotonic())
     except (
         Exception,  # noqa: BLE001 — never raising is the contract
         KeyboardInterrupt,
