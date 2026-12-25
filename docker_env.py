@@ -1,13 +1,21 @@
 """Manage short-lived SWE-bench containers from the host agent."""
 
+import os
 import re
 import subprocess
+import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 from models import SWEBenchTaskInput
 
 LABEL = "agent-smith=1"
 _PLATFORM = "linux/amd64"
+# {CID (container ID): PID (Python process ID)}: records which Python
+# process started each container so only that process can remove it here.
+_OWNED: dict[str, int] = {}
+_ERRORS = (OSError, subprocess.SubprocessError)
 
 
 def _docker(*args: str, timeout: float) -> str:
@@ -61,12 +69,46 @@ def pull_image(image: str, *, timeout: float = 1800) -> None:
     )
 
 
+def _remove(cid: str, timeout: float) -> bool:
+    try:
+        _docker("rm", "-f", cid, timeout=timeout)
+    except _ERRORS as exc:
+        print(f"Could not remove container {cid}: {exc}", file=sys.stderr)
+        return False  # Keep the ID so cleanup can retry.
+    _OWNED.pop(cid, None)  # Return None if the container ID is absent.
+    return True
+
+
 @dataclass(frozen=True)
 class Container:
     """Store the Docker container ID and the name of that same container."""
 
     id: str  # Full container ID returned by Docker.
     name: str  # Container name supplied to Docker with --name.
+
+    def exec(self, argv: Sequence[str], *, timeout: float = 30) -> str:
+        """Run a command in this running container and return trimmed stdout."""
+        return _docker(
+            "exec",
+            self.id,  # Reuse the container started for this task.
+            *argv,  # Pass the command and its arguments separately.
+            timeout=timeout,  # Limit how long Python waits for the CLI.
+        )
+
+    def copy_in(self, source: Path, destination: str) -> None:
+        """Copy a file from the host into this container."""
+        _docker(
+            "cp",
+            str(source.resolve()),  # Absolute path on the host.
+            f"{self.id}:{destination}",  # Container ID and target path.
+            timeout=30,  # Wait up to 30 seconds for the copy.
+        )
+
+    def remove(self) -> bool:
+        """Remove this container only if this process started it."""
+        if _OWNED.get(self.id) != os.getpid():
+            return False
+        return _remove(self.id, 10)
 
 
 def start_instance_container(
@@ -91,12 +133,13 @@ def start_instance_container(
         "--entrypoint=timeout",  # Start the container's timer.
         _image_name(task.docker_image),  # Use the image from the task.
         str(selfdestruct_s),  # Container runtime limit (default 960 s).
-        "sleep",
-        "infinity",
+        "sleep",  # Keep the container idle while tools use it.
+        "infinity",  # Let timeout determine when sleep ends.
         timeout=30,  # Python waits up to 30 s for the container ID.
     )
     # Docker returns a 64-character lowercase hex container ID, for example:
     # 0661a89bdcc126c9a7964d568c582a5d27ae7bbff5ebb7a67c364560a061cc9f
     if not re.fullmatch(r"[0-9a-f]{64}", container_id):
         raise RuntimeError("Docker returned an invalid container ID")
+    _OWNED[container_id] = os.getpid()
     return Container(id=container_id, name=container_name)
