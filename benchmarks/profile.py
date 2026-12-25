@@ -40,7 +40,7 @@ class BenchProfile:
 
 
 def profile_for(name: str) -> BenchProfile:
-    """The profile of benchmarks.<name>, imported by name — plug-in point."""
+    """The profile of benchmarks.<name>, imported by name. Plug-in point."""
     module = importlib.import_module(f"benchmarks.{name}")
     profile: BenchProfile = module.PROFILE
     return profile
