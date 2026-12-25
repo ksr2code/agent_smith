@@ -1,6 +1,6 @@
 # ADR-0003: Host sandbox with SWE-bench tools bridging into Docker
 
-- Status: Proposed
+- Status: Accepted — ratified via PR #23 review (both members), 2026-12-25
 - Review: Both team members (T21: accepted by both)
 - Scope: T22, T23, T24
 - Sources: PROJECT_PLAN.md §2 (ADR row 0003), IMPLEMENTATION_PLAN.md T21
