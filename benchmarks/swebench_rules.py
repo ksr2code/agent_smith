@@ -245,6 +245,60 @@ def task_field(task_file: Path, name: str) -> object:
     return data[name]
 
 
+def should_retry(
+    *,
+    exit_code: int | None,
+    timed_out: bool,
+    solution: SolutionOutput | None,
+) -> bool:
+    """Whether the attempt made no progress and may run once more."""
+    if timed_out:
+        return False
+    if exit_code is None or exit_code > 0:
+        return False
+    if solution is None:
+        return True
+    return not solution.success and solution.iterations == 0
+
+
+def stamp_crash(
+    solution: SolutionOutput | None,
+    *,
+    exit_code: int | None,
+    timed_out: bool,
+) -> SolutionOutput | None:
+    """Stamp the crash reason on a clean artifact, else None."""
+    if solution is None:
+        return None
+    if solution.error is not None and solution.error.strip():
+        return None
+    if exit_code in (0, None) and not timed_out:
+        return None
+    if timed_out:
+        reason = "agent process killed at the time limit"
+    else:
+        reason = f"agent process exited with code {exit_code}"
+    return solution.model_copy(update={"error": reason})
+
+
+def compose_agent_log(run_dir: Path) -> None:
+    """Fold the raw logs into agent.log and remove them."""
+    out = _raw_log(run_dir / "stdout.log")
+    err = _raw_log(run_dir / "stderr.log")
+    (run_dir / "agent.log").write_text(
+        f"[stdout]\n{out}\n[stderr]\n{err}\n", encoding="utf-8"
+    )
+    (run_dir / "stdout.log").unlink(missing_ok=True)
+    (run_dir / "stderr.log").unlink(missing_ok=True)
+
+
+def overtime_error(wall: float, limit: float) -> str | None:
+    """The numeric overtime text, or None within the limit."""
+    if wall <= limit:
+        return None
+    return f"overtime: {wall:.1f} s > {limit:.1f} s"
+
+
 def _failure(reason: str, needle: str) -> ScreenHit:
     return ScreenHit(None, "screen", "screen-failed", needle, reason[:200])
 
@@ -365,3 +419,9 @@ def _marker_hits(
     for marker, pattern in needles:
         if pattern.search(line):
             hits.append(_hit(step, field, "marker", marker, line))
+
+
+def _raw_log(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    return path.read_text(encoding="utf-8")

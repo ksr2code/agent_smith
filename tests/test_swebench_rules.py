@@ -8,12 +8,14 @@ import bench_helpers
 import pytest
 
 from benchmarks.mbpp import MBPP_PROFILE
+from benchmarks.outcomes import RunFacts, classify
 from benchmarks.records import RunKey
 from benchmarks.runner import DirtyTree, run_batch
 from benchmarks.splits import pick_ids
 from benchmarks.swebench_rules import (
     SWEBENCH_POOL,
     ScreenHit,
+    compose_agent_log,
     eval_markers,
     explicit_keys,
     holdout_keys,
@@ -22,7 +24,10 @@ from benchmarks.swebench_rules import (
     honesty_screen,
     label_phases,
     load_holdouts,
+    overtime_error,
     pool_keys,
+    should_retry,
+    stamp_crash,
     store_holdouts,
     submission_source,
 )
@@ -418,3 +423,104 @@ def test_debug_keys_run_on_a_dirty_tree(
     )
     assert [record.outcome for record in result.records] == ["pass", "pass"]
     assert result.exit_code == 0
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "timed_out", "solution", "expected"),
+    [
+        (0, False, None, True),
+        (0, False, swe_solution(success=False, iterations=0), True),
+        (0, False, swe_solution(success=False, iterations=3), False),
+        (0, False, swe_solution(success=True), False),
+        (1, False, None, False),
+        (2, False, None, False),
+        (-9, False, None, True),
+        (None, True, None, False),
+        (None, False, None, False),
+    ],
+)
+def test_should_retry_truth_table(
+    exit_code: int | None,
+    timed_out: bool,
+    solution: SolutionOutput | None,
+    expected: bool,
+) -> None:
+    assert (
+        should_retry(
+            exit_code=exit_code, timed_out=timed_out, solution=solution
+        )
+        == expected
+    )
+
+
+def test_stamp_leaves_an_own_error_untouched() -> None:
+    solution = swe_solution(error="Budget exhausted: 3 of 3 requests used")
+    assert stamp_crash(solution, exit_code=-9, timed_out=False) is None
+
+
+def test_stamp_writes_the_crash_reason() -> None:
+    solution = swe_solution()
+    stamped = stamp_crash(solution, exit_code=-11, timed_out=False)
+    assert stamped is not None
+    assert stamped.error == "agent process exited with code -11"
+    assert solution.error is None
+
+
+def test_stamp_never_fabricates() -> None:
+    assert stamp_crash(None, exit_code=1, timed_out=False) is None
+
+
+def test_stamp_writes_the_kill_reason() -> None:
+    solution = swe_solution()
+    stamped = stamp_crash(solution, exit_code=None, timed_out=True)
+    assert stamped is not None
+    assert stamped.error == "agent process killed at the time limit"
+    assert solution.error is None
+
+
+def test_compose_agent_log_heads_and_removes(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "stdout.log").write_text("out text", encoding="utf-8")
+    (run_dir / "stderr.log").write_text("err text", encoding="utf-8")
+    compose_agent_log(run_dir)
+    agent_log = (run_dir / "agent.log").read_text(encoding="utf-8")
+    assert agent_log == "[stdout]\nout text\n[stderr]\nerr text\n"
+    assert not (run_dir / "stdout.log").exists()
+    assert not (run_dir / "stderr.log").exists()
+
+
+def test_compose_agent_log_tolerates_missing_logs(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    compose_agent_log(run_dir)
+    agent_log = (run_dir / "agent.log").read_text(encoding="utf-8")
+    assert agent_log == "[stdout]\n\n[stderr]\n\n"
+
+
+def test_overtime_error_boundaries() -> None:
+    assert overtime_error(900.0, 900.0) is None
+    assert overtime_error(900.5, 900.0) == "overtime: 900.5 s > 900.0 s"
+    assert overtime_error(899.9, 900.0) is None
+
+
+def test_overtime_never_passes_even_with_a_rescued_patch() -> None:
+    facts = RunFacts(
+        exit_code=0,
+        timed_out=False,
+        solution=swe_solution(
+            success=False,
+            solution="diff --git a/x",
+            error=(
+                "Budget exhausted: 6 of 5 requests; partial patch "
+                "captured from the testbed after the budget ran out"
+            ),
+        ),
+        grader=bench_helpers.passing_verdict(),
+        overtime=True,
+    )
+    assert classify(facts) == (
+        "latency",
+        "overtime: wall time exceeded the benchmark time limit",
+    )
+    assert overtime_error(931.2, 900.0) == "overtime: 931.2 s > 900.0 s"
