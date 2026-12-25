@@ -12,6 +12,7 @@ import shlex
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 
@@ -148,6 +149,34 @@ def _loop_budget_result(error: str) -> SolutionOutput:
     )
 
 
+class FakeContainer:
+    """The Container double T24 now receives: an explicit id, a
+    distinct str (never usable as a docker ID), recording copy_in and
+    remove — the receiver is recorded so a test can pin the very
+    object that was started."""
+
+    def __init__(
+        self,
+        calls: list[object],
+        id: str = "c0ffee1234",
+        on_remove: "Callable[[], None] | None" = None,
+    ) -> None:
+        self.id = id
+        self._calls = calls
+        self._on_remove = on_remove
+
+    def __str__(self) -> str:
+        return f"FakeContainer({self.id})"
+
+    def copy_in(self, local_path: object, remote_path: str) -> None:
+        self._calls.append(("copy_in", self, local_path, remote_path))
+
+    def remove(self) -> None:
+        self._calls.append(("remove", self))
+        if self._on_remove is not None:
+            self._on_remove()
+
+
 class FakeDocker:
     """A docker_env double: records every call, never touches Docker."""
 
@@ -162,7 +191,10 @@ class FakeDocker:
         advance: "dict[str, float] | None" = None,
     ) -> None:
         self.calls: list[object] = []
-        self.container = object()
+        self.artifact_at_remove: bool | None = None
+        self.container = FakeContainer(
+            self.calls, on_remove=self._note_removal
+        )
         self.output = output
         self._image_present = image_present
         self._pull_error = pull_error
@@ -170,16 +202,18 @@ class FakeDocker:
         self._clock = clock
         self._advance = advance or {}
         self.run_id: str | None = None
-        self.artifact_at_remove: bool | None = None
+
+    def _note_removal(self) -> None:
+        self.artifact_at_remove = self.output.exists()
 
     def _tick(self, name: str) -> None:
         """Advance the injected clock when the test scripted it."""
         if self._clock is not None and name in self._advance:
             self._clock.advance(self._advance[name])
 
-    def sweep(self, older_than_minutes: int) -> None:
-        self.calls.append(("sweep", older_than_minutes))
-        self._tick("sweep")
+    def startup_sweep(self) -> None:
+        self.calls.append(("startup_sweep",))
+        self._tick("startup_sweep")
         if self._sweep_error is not None:
             raise self._sweep_error
 
@@ -205,15 +239,6 @@ class FakeDocker:
 
     def install_sigterm_handler(self, containers: list[object]) -> None:
         self.calls.append(("install_sigterm_handler", list(containers)))
-
-    def copy_in(
-        self, container: object, local_path: object, remote_path: str
-    ) -> None:
-        self.calls.append(("copy_in", container, local_path, remote_path))
-
-    def remove_container(self, container: object) -> None:
-        self.calls.append(("remove_container", container))
-        self.artifact_at_remove = self.output.exists()
 
     def names(self) -> list[str]:
         return [str(call[0]) for call in self.calls]
@@ -1065,15 +1090,15 @@ def test_docker_happy_path_call_order_and_cleanup(
     assert sol.success is True
     assert sol.solution == PATCH
     assert fake.names() == [
-        "sweep",
+        "startup_sweep",
         "image_present",
         "start_instance_container",
         "install_sigterm_handler",
         "copy_in",
-        "remove_container",
+        "remove",
         "install_sigterm_handler",
     ]
-    assert fake.calls[0] == ("sweep", 20)
+    assert fake.calls[0] == ("startup_sweep",)
     assert fake.calls[1] == ("image_present", SWE_TASK["docker_image"])
     started_task = fake.calls[2][1]
     assert isinstance(started_task, SWEBenchTaskInput)
@@ -1086,14 +1111,16 @@ def test_docker_happy_path_call_order_and_cleanup(
     assert fake.calls[2][3] == 960
     assert fake.calls[3] == ("install_sigterm_handler", [fake.container])
     copied = fake.calls[4]
-    assert copied[1] == fake.container
+    # The eval script is copied through the SAME container object the
+    # runtime started (the T22 Container API).
+    assert copied[1] is fake.container
     assert Path(str(copied[2])).name == "eval.sh"
     assert copied[3] == "/eval.sh"
     # The copied file was the temp eval script; its directory is gone.
     temp_dir = Path(str(copied[2])).parent
     assert temp_dir != tmp_path
     assert not temp_dir.exists()
-    assert fake.calls[5] == ("remove_container", fake.container)
+    assert fake.calls[5] == ("remove", fake.container)
     assert fake.calls[6] == ("install_sigterm_handler", [])
     assert fake.artifact_at_remove is True  # removed after the save
     assert capsys.readouterr().out == ""
@@ -1119,7 +1146,10 @@ def test_docker_environment_during_connect(
     )
     assert code == 0
     env = evidence["env"]
-    assert env["AGENT_CONTAINER"] == str(fake.container)
+    # connect_stdio must see the EXACT container id (the docker CLI
+    # form), never the object's dataclass-style representation.
+    assert env["AGENT_CONTAINER"] == fake.container.id
+    assert env["AGENT_CONTAINER"] != str(fake.container)
     assert env["TESTBED_PATH"] == "/testbed"
     assert env["EVAL_SCRIPT_PATH"] == "/eval.sh"
     # After the run: everything back to its previous state.
@@ -1152,7 +1182,7 @@ def test_pull_timeout_writes_an_honest_failure(
     assert sol.success is False
     assert sol.solution == ""
     assert sol.error is not None and image in sol.error
-    assert fake.names() == ["sweep", "image_present", "pull_image"]
+    assert fake.names() == ["startup_sweep", "image_present", "pull_image"]
     assert fake.calls[2] == ("pull_image", image, 600)
     assert _temp_leftovers() == before  # the temp directory is gone
 
@@ -1176,15 +1206,15 @@ def test_container_is_removed_when_the_loop_raises(
     assert sol.success is False
     assert sol.error == "boom"
     assert fake.names() == [
-        "sweep",
+        "startup_sweep",
         "image_present",
         "start_instance_container",
         "install_sigterm_handler",
         "copy_in",
-        "remove_container",
+        "remove",
         "install_sigterm_handler",
     ]
-    assert fake.calls[5] == ("remove_container", fake.container)
+    assert fake.calls[5] == ("remove", fake.container)
     assert fake.calls[6] == ("install_sigterm_handler", [])
     assert fake.artifact_at_remove is True
 
@@ -1242,12 +1272,12 @@ def test_a_failing_sweep_does_not_stop_the_run(
     assert sol.success is True
     assert sol.solution == PATCH
     assert fake.names() == [
-        "sweep",
+        "startup_sweep",
         "image_present",
         "start_instance_container",
         "install_sigterm_handler",
         "copy_in",
-        "remove_container",
+        "remove",
         "install_sigterm_handler",
     ]
 
@@ -1395,7 +1425,7 @@ def test_no_pull_when_only_the_reserve_remains(
     assert sol.error is not None
     assert sol.error.startswith("Task deadline exceeded")
     assert "10.0" in sol.error
-    assert fake.names() == ["sweep", "image_present"]
+    assert fake.names() == ["startup_sweep", "image_present"]
 
 
 def test_rescue_skipped_when_only_the_reserve_remains(
@@ -1523,6 +1553,47 @@ def test_interrupted_rescue_keeps_the_loop_result(
     )
     # The teardown ran, and it ran after the save.
     assert fake.artifact_at_remove is True
-    assert ("remove_container", fake.container) in fake.calls
+    assert ("remove", fake.container) in fake.calls
     assert ("install_sigterm_handler", []) in fake.calls
     assert evidence["calls"] == ["shutdown", "close"]
+
+
+def test_container_is_removed_even_when_the_connection_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: a failed MCP connect leaking the container — the eval
+    # script was already copied through the started container, so the
+    # teardown must still remove that same object (and restore the
+    # sigterm handler) after the artifact is saved.
+    class DyingManager:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def connect_stdio(self, command: str) -> None:
+            raise RuntimeError("connect boom")
+
+        def close(self) -> None:
+            pass
+
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path)
+    output = tmp_path / "solution.json"
+    fake = FakeDocker(output)
+    _wire_happy_stack(monkeypatch, output, None)
+    monkeypatch.setattr(agent_swebench, "MCPClientManager", DyingManager)
+    monkeypatch.setattr(agent_swebench, "container_runtime", lambda: fake)
+    code = agent_swebench.main(
+        _argv(tmp_path, output, models_file, "--docker")
+    )
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.error == "connect boom"
+    # The same object that was started and copied into is removed,
+    # after the save.
+    assert ("copy_in", fake.container, fake.calls[4][2], "/eval.sh") == (
+        fake.calls[4]
+    )
+    assert ("remove", fake.container) in fake.calls
+    assert fake.artifact_at_remove is True

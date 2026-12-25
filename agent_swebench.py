@@ -26,7 +26,7 @@ import time
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Protocol
 
 from agent.limits import Budget
 from agent.loop import AgentLoop, ChatModel
@@ -70,6 +70,16 @@ RESCUE_CAP_S = 5.0
 
 class ToolEnvironmentError(RuntimeError):
     """The tool environment is unusable (a bad local TESTBED_PATH)."""
+
+
+class InstanceContainer(Protocol):
+    """The container surface run_task consumes (the T22 shape)."""
+
+    id: str
+
+    def copy_in(self, source: Path, destination: str) -> None: ...
+
+    def remove(self) -> None: ...
 
 
 def _deadline_error(remaining: float) -> str:
@@ -399,7 +409,7 @@ def run_task(
     sbx: SandboxProcess | None = None
     eval_dir: Path | None = None
     docker_runtime: ModuleType | None = None
-    container: object = None
+    container: InstanceContainer | None = None
     solution: SolutionOutput
     interrupt: BaseException | None = None
     try:
@@ -410,7 +420,7 @@ def run_task(
             docker_runtime = container_runtime()
             # Hygiene only: a broken sweep never stops the run.
             try:
-                docker_runtime.sweep(older_than_minutes=20)
+                docker_runtime.startup_sweep()
             except Exception as exc:  # noqa: BLE001 — best effort
                 print(f"agent_swebench: sweep failed: {exc}", file=sys.stderr)
             if not docker_runtime.image_present(task.docker_image):
@@ -424,12 +434,13 @@ def run_task(
                 "_",
                 f"{task.instance_id}-{int(time.time())}",
             )
-            container = docker_runtime.start_instance_container(
+            started_container = docker_runtime.start_instance_container(
                 task, run_id, selfdestruct_s=960
             )
+            container = started_container
             docker_runtime.install_sigterm_handler([container])
-            docker_runtime.copy_in(container, eval_script, "/eval.sh")
-            with tool_environment(True, Path("/eval.sh"), container):
+            started_container.copy_in(eval_script, "/eval.sh")
+            with tool_environment(True, Path("/eval.sh"), container.id):
                 mgr.connect_stdio(server_command())
         else:
             with tool_environment(docker, eval_script):
@@ -489,7 +500,7 @@ def run_task(
             mgr.close()
     if container is not None and docker_runtime is not None:
         with contextlib.suppress(Exception):
-            docker_runtime.remove_container(container)
+            container.remove()
         with contextlib.suppress(Exception):
             docker_runtime.install_sigterm_handler([])
     if eval_dir is not None:
