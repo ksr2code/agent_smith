@@ -13,10 +13,14 @@ import pytest
 
 import agent.final_check
 import agent_mbpp
-from agent.task_prompt import build_mbpp_task_prompt
+from agent.prompts import SWEBENCH_HEAD, build_system_prompt
+from agent.task_prompt import (
+    build_mbpp_task_prompt,
+    build_swebench_task_prompt,
+)
 from llm.client import LLMResponse
 from mcp_client.manager import MCPClientError
-from models import MBPPTaskInput, SolutionOutput
+from models import MBPPTaskInput, SolutionOutput, SWEBenchTaskInput
 from sandbox.config import load_config
 from sandbox.process import SandboxError, SandboxProcess
 
@@ -216,6 +220,62 @@ def test_task_prompt_is_plain() -> None:
     ):
         remainder = remainder.replace(known, "")
     assert remainder.strip() == ""
+
+
+def test_swebench_prompt_carries_instance_repo_statement_and_hints() -> None:
+    # Catches: a section dropped from the SWE-bench task prompt — the
+    # instance, the repo, the problem statement and the hints must all
+    # appear, with nothing else: the head (SWEBENCH_HEAD) belongs to
+    # the system prompt, never to the task prompt itself.
+    task = SWEBenchTaskInput(
+        instance_id="sympy__sympy-23534",
+        problem_statement="The derivative is wrong for x = 0.",
+        docker_image=(
+            "swebench/sweb.eval.x86_64.sympy_1776_sympy-23534:latest"
+        ),
+        eval_script="echo run-tests",
+        hints_text="Check the value at zero.",
+        repo="sympy/sympy",
+    )
+    prompt = build_swebench_task_prompt(task)
+    assert task.instance_id in prompt
+    assert task.repo in prompt
+    assert task.problem_statement in prompt
+    assert task.hints_text in prompt
+    # The head is SWEBENCH_HEAD: the loop composes it with the manual
+    # when the benchmark is "swebench"; the task prompt adds none.
+    assert SWEBENCH_HEAD not in prompt
+    assert build_system_prompt("", "swebench") == SWEBENCH_HEAD
+    remainder = prompt
+    for known in (
+        "Instance:",
+        "Repository:",
+        "Problem statement:",
+        "Hints:",
+        task.instance_id,
+        task.repo,
+        task.problem_statement,
+        task.hints_text,
+    ):
+        remainder = remainder.replace(known, "")
+    assert remainder.strip() == ""
+
+
+def test_swebench_prompt_with_empty_hints_has_no_hints_section() -> None:
+    # Catches: an empty hints_text rendered as a labelled nothing.
+    task = SWEBenchTaskInput(
+        instance_id="sympy__sympy-23534",
+        problem_statement="The derivative is wrong for x = 0.",
+        docker_image=(
+            "swebench/sweb.eval.x86_64.sympy_1776_sympy-23534:latest"
+        ),
+        eval_script="echo run-tests",
+        hints_text="",
+        repo="sympy/sympy",
+    )
+    prompt = build_swebench_task_prompt(task)
+    assert "Hints:" not in prompt
+    assert prompt.endswith(task.problem_statement)
 
 
 def test_end_to_end_solution_validates(
