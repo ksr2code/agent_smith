@@ -22,12 +22,24 @@ LIMIT_ERROR_RE = re.compile(
 NEXT_CORRECTNESS_RE = re.compile(r"^\s*Correctness:", re.MULTILINE)
 DETAIL_MARKER = "Correctness check detail:"
 INFRA_DETAIL_PREFIXES = ("Docker image", "Docker API error", "Execution error")
+INFRA_VALIDATION_PREFIX = "Error validating solution:"
 PASSED_FALSE_MAP = {"PASSED": True, "FAILED": False}
 VALID_MAP = {"VALID": True, "INVALID": False}
+LIST_INSTANCE_ID_RE = re.compile(r"^\w+__\w+-\d+$")
+IMAGE_PRESENT_SNIPPET = """\
+import sys
+import docker
+try:
+    docker.from_env().images.get(sys.argv[1])
+    print('present')
+except docker.errors.ImageNotFound:
+    print('absent')
+"""
 
 DUMP_TIMEOUT_S = 120.0
 VALIDATE_TIMEOUT_S = 240.0
 PING_TIMEOUT_S = 60.0
+LIST_TIMEOUT_S = 900.0
 
 
 @dataclass(frozen=True)
@@ -40,7 +52,8 @@ class GraderTimeouts:
 
 
 GRADER_TIMEOUTS: dict[str, GraderTimeouts] = {
-    "mbpp": GraderTimeouts(DUMP_TIMEOUT_S, VALIDATE_TIMEOUT_S, PING_TIMEOUT_S)
+    "mbpp": GraderTimeouts(DUMP_TIMEOUT_S, VALIDATE_TIMEOUT_S, PING_TIMEOUT_S),
+    "swebench": GraderTimeouts(900.0, 1200.0, PING_TIMEOUT_S),
 }
 
 
@@ -182,11 +195,13 @@ def parse_validate_output(text: str) -> dict[str, object]:
 
 def _infra_detail(clean: str) -> str | None:
     block = _detail_block(clean)
-    if block is None:
-        return None
-    first_line = block.splitlines()[0].strip()
-    if first_line.startswith(INFRA_DETAIL_PREFIXES):
-        return block
+    if block is not None:
+        first_line = block.splitlines()[0].strip()
+        if first_line.startswith(INFRA_DETAIL_PREFIXES):
+            return block
+    for line in clean.splitlines():
+        if line.startswith(INFRA_VALIDATION_PREFIX):
+            return line
     return None
 
 
@@ -337,6 +352,60 @@ class Grader:
                 f"grader ping failed (exit {result.returncode}): "
                 f"{_tail(result)}"
             )
+
+    def list_swebench_instances(self, repo_pattern: str) -> list[str]:
+        cmd = [
+            "uv",
+            "run",
+            "moulinette_swebench",
+            "list_instances",
+            "--repo-pattern",
+            repo_pattern,
+            "--exclude-exam-pool",
+            "True",
+            "--sort-by-patch-length",
+            "True",
+            "--limit",
+            "None",
+        ]
+        result = self.run(
+            cmd,
+            cwd=self.moulinette,
+            env=grader_env(self.moulinette),
+            timeout=LIST_TIMEOUT_S,
+        )
+        if result.timed_out or result.returncode != 0:
+            raise GraderError(
+                f"list_instances failed (exit {result.returncode}): "
+                f"{_tail(result)}"
+            )
+        return [
+            line.strip()
+            for line in result.stdout.splitlines()
+            if LIST_INSTANCE_ID_RE.match(line.strip())
+        ]
+
+    def image_present(self, benchmark: str, image: str) -> bool:
+        cmd = ["uv", "run", "python", "-c", IMAGE_PRESENT_SNIPPET, image]
+        result = self.run(
+            cmd,
+            cwd=self.moulinette,
+            env=grader_env(self.moulinette),
+            timeout=grader_timeouts(benchmark).ping_s,
+        )
+        if result.timed_out or result.returncode != 0:
+            raise GraderError(
+                f"image_present failed (exit {result.returncode}): "
+                f"{_tail(result)}"
+            )
+        answer = result.stdout.strip()
+        if answer == "present":
+            return True
+        if answer == "absent":
+            return False
+        raise GraderError(
+            f"image_present failed (exit {result.returncode}): {_tail(result)}"
+        )
 
 
 def _write_log(path: Path, cmd: list[str], result: CommandResult) -> None:

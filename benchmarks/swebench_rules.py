@@ -213,6 +213,14 @@ def load_holdouts(path: Path) -> list[str]:
     ]
 
 
+def grader_image_name(instance_id: str) -> str:
+    """The grader's Docker image name for one instance id."""
+    return (
+        "swebench/sweb.eval.x86_64."
+        f"{instance_id.lower().replace('__', '_1776_')}:latest"
+    )
+
+
 def label_phases(ledger: Path, label: str) -> set[str]:
     """The phases charged by the label's ledger start events."""
     phases: set[str] = set()
