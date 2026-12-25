@@ -115,6 +115,13 @@ def _cmd_run(args: argparse.Namespace, profile: "BenchProfile") -> int:
     except (OSError, ValueError) as exc:
         print(f"error: cannot read the models config: {exc}", file=sys.stderr)
         return 2
+    phase = getattr(args, "phase", None)
+    phase_ceilings: dict[str, int] | None = None
+    if phase is not None:
+        phase_ceilings = dict(profile.phases or {})
+        max_phase_runs = getattr(args, "max_phase_runs", None)
+        if max_phase_runs is not None:
+            phase_ceilings[phase] = max_phase_runs
     cfg = BenchConfig(
         repo_root=repo,
         artifacts_dir=args.artifacts_dir,
@@ -135,6 +142,8 @@ def _cmd_run(args: argparse.Namespace, profile: "BenchProfile") -> int:
         allow_dirty=args.allow_dirty,
         benchmark=profile.name,
         agent_module=profile.agent_module,
+        phase=phase,
+        phase_ceilings=phase_ceilings,
     )
     grader = Grader(moulinette)
     agent = agent_command_for(cfg)
@@ -205,6 +214,36 @@ def _cmd_sync(args: argparse.Namespace, profile: "BenchProfile") -> int:
     return 0
 
 
+def _manual_event(args: argparse.Namespace) -> dict[str, object]:
+    event: dict[str, object] = {
+        "event": "manual",
+        "n": args.add_manual,
+        "note": args.note,
+    }
+    phase = getattr(args, "phase", None)
+    if phase is not None:
+        event["phase"] = phase
+    return event
+
+
+def _phase_lines(
+    ledger: Path, args: argparse.Namespace, profile: "BenchProfile"
+) -> None:
+    phases = profile.phases
+    if phases is None:
+        return
+    for name in sorted(phases):
+        ceiling = phases[name]
+        if name == getattr(args, "phase", None):
+            requested = getattr(args, "max_phase_runs", None)
+            if requested is not None:
+                ceiling = requested
+        used = runs_used(ledger, phase=name)
+        print(
+            f"phase {name}: {used}/{ceiling} used, {ceiling - used} remaining"
+        )
+
+
 def _cmd_ledger(args: argparse.Namespace, profile: "BenchProfile") -> int:
     ledger = args.artifacts_dir / "ledger.jsonl"
     if args.add_manual is not None and args.add_manual <= 0:
@@ -216,13 +255,11 @@ def _cmd_ledger(args: argparse.Namespace, profile: "BenchProfile") -> int:
         return 2
     if args.add_manual is not None:
         with batch_lock(args.artifacts_dir):
-            append_event(
-                ledger,
-                {"event": "manual", "n": args.add_manual, "note": args.note},
-            )
+            append_event(ledger, _manual_event(args))
     used = runs_used(ledger)
     left = args.max_total_runs - used
     print(f"ledger: {used}/{args.max_total_runs} used, {left} remaining")
+    _phase_lines(ledger, args, profile)
     return 0
 
 
@@ -385,6 +422,7 @@ def build_parser(profile: "BenchProfile") -> argparse.ArgumentParser:
     _add_sync(sub, repo, profile)
     _add_ledger(sub, repo, profile)
     _add_preflight(sub, repo, profile)
+    profile.add_verbs(sub)
     return parser
 
 
@@ -513,6 +551,11 @@ def _add_ledger(
     parser.add_argument("--add-manual", type=int, default=None)
     parser.add_argument("--note", default="")
     parser.add_argument("--max-total-runs", type=int, default=DEFAULT_CEILING)
+    if profile.phases is not None:
+        parser.add_argument(
+            "--phase", choices=sorted(profile.phases), default=None
+        )
+        parser.add_argument("--max-phase-runs", type=int, default=None)
     parser.set_defaults(func=_cmd_ledger)
 
 
