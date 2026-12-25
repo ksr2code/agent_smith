@@ -40,7 +40,7 @@ under "Milestones and gates" — that section stays authoritative.)
 | T09 | Sandbox REPL CLI | B | in-progress | Review on `feat/sys-sandbox-cli` against `feat/sys-sandbox-process`. Run `make sandbox-tests TESTS=tests/test_sandbox_cli.py`. MCP connections follow in T12. |
 | T10 | SWE-bench tools, local mode | A (ADR-0013 clause 2) | done | merged to main (PR #6, merge 53e3ae5); 305 tests, ruff/format/mypy/flake8 clean; ADR-0009 Accepted |
 | T11 | MBPP run_tests tool | A (ADR-0013 clause 2) | done | merged to main (PR #8, merge 7068c93); 331 tests on the branch, ruff/format/mypy/flake8 clean |
-| T12 | MCP client manager + stubs + dispatcher | A | in-progress | manager + stubs on feat/agt-mcp-client (PR #15); leg 2a dispatcher done on feat/agt-mcp-dispatcher (mcp_client/dispatcher.py, 22 tests in tests/test_dispatcher.py incl. a hello stdio round trip, python-name collisions fail closed); REPL wiring + sandbox round trip still open |
+| T12 | MCP client manager + stubs + dispatcher | A | in-progress | manager + stubs (PR #15); dispatcher with the uncapped dispatch path (PR #16); REPL `--mcp-stdio` / `--mcp-server` wired in `sandbox/cli.py`: stdio and HTTP round trips through the Worker, a failed call keeps the session usable, a failed connect keeps the REPL running, every exit closes the server; PR pending |
 | T13 | Tool result formatting | A | done | merged to main (PR #9, merge 6473af5); 322 tests on the branch, ruff/format/mypy/flake8 clean |
 | T14 | Dynamic sandbox manual | A | done | merged to main (PR #13, merge b1f8f4d); ruff/format/mypy/flake8 clean |
 | T15 | LLM client, keys, usage | A | done | merged to main (PR #4, merge 1b70613); 72 tests, ruff/mypy clean; ADR-0006 Accepted; particle-1 slot open (shared-pool 429, follow-up) |
@@ -48,7 +48,7 @@ under "Milestones and gates" — that section stays authoritative.)
 | T17 | System prompts | A | done | merged to main (PR #13, merge b1f8f4d); ruff/format/mypy/flake8 clean |
 | T18 | Agent loop + budget | A | done | merged to main (PR #14, merge bce8f61); ruff/format/mypy/flake8 clean |
 | T19 | MBPP CLI | A | in-progress | CLI + fresh-sandbox final validator on feat/agt-mbpp-cli (agent_mbpp.py, agent/final_check.py, agent/task_prompt.py); first real run PASSED with limits off (gemini-3.5-flash-lite, mbpp_11: 2 iterations, 2 requests, 1453 input / 205 output tokens, 12.7 s); limits-on run: PASSED (2 iterations, 2 requests, 1425 input / 177 output tokens, 11.4 s); PR pending |
-| T20 | MBPP harness + tuning ≥80% | A | todo | critical path |
+| T20 | MBPP harness + tuning ≥80% | A | in-progress | harness, devlog and metrics on feat/agt-mbpp-bench (PR #18, pending review); official test-split measurement at commit 50dd17e — official-sandbox 37/40 pass, official-mcp 38/40 pass, 40 paired runs, both targets met (pass rate >= 80%, wall p95 <= 100 s); 113/120 task runs used; critical path |
 | T21 | SWE-bench layout ADR-0003 | A | todo | — |
 | T22 | Docker lifecycle + cleanup | B | todo | may be pulled forward after T02 study |
 | T23 | SWE-bench tools, Docker mode | B | todo | — |

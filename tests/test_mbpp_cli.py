@@ -13,6 +13,7 @@ import pytest
 
 import agent.final_check
 import agent_mbpp
+from agent.final_check import FinalCheckLog
 from agent.prompts import SWEBENCH_HEAD, build_system_prompt
 from agent.task_prompt import (
     build_mbpp_task_prompt,
@@ -22,7 +23,7 @@ from llm.client import LLMResponse
 from mcp_client.manager import MCPClientError
 from models import MBPPTaskInput, SolutionOutput, SWEBenchTaskInput
 from sandbox.config import load_config
-from sandbox.process import SandboxError, SandboxProcess
+from sandbox.process import ExecutionResult, SandboxError, SandboxProcess
 
 API_URL = "https://example.test/v1"
 MODEL_NAME = "gemini-3.5-flash"
@@ -952,6 +953,295 @@ def test_interrupt_during_save_exits_one_naming_the_interrupt(
     assert "cannot save" in captured.err
     assert "KeyboardInterrupt" in captured.err
     assert not output.exists()
+
+
+_FINAL_ANSWER = "def f(): return 1"
+
+
+def _submit_reply() -> LLMResponse:
+    """One completion that submits the constant final answer."""
+    return _response(
+        "Thought: submit.\n```python\n"
+        "final_answer('" + _FINAL_ANSWER + "')\n```"
+    )
+
+
+def _fast_manager() -> type:
+    """A manager double: connects instantly, discovers no tools."""
+
+    class FastManager:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def connect_stdio(self, command: str) -> None:
+            pass  # pretend the session opened
+
+        def list_tools(self) -> list[object]:
+            return []
+
+        def list_resources(self) -> list[object]:
+            return []
+
+        def list_prompts(self) -> list[object]:
+            return []
+
+        def close(self) -> None:
+            pass
+
+    return FastManager
+
+
+def _light_sandbox(dispatchers: list[object]) -> type:
+    """A sandbox double: nothing spawned; a final_answer call ends the
+    step with the constant answer, anything else is an ok step. Every
+    instance records the dispatcher it was built with."""
+
+    class LightSandbox:
+        def __init__(
+            self, cfg: object, tools: object, dispatcher: object
+        ) -> None:
+            dispatchers.append(dispatcher)
+
+        def execute(
+            self, code: str, *, task_deadline: float
+        ) -> ExecutionResult:
+            if "final_answer(" in code:
+                return ExecutionResult("final", "", None, _FINAL_ANSWER)
+            return ExecutionResult("ok", "")
+
+        def shutdown(self) -> None:
+            pass
+
+    return LightSandbox
+
+
+def test_default_arm_is_the_sandbox_validator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: a changed default arm, or the MCP builder running
+    # without --final-check mcp.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path, max_iterations=1)
+    output = tmp_path / "solution.json"
+    sandbox_calls: list[tuple[object, ...]] = []
+    mcp_calls: list[tuple[object, ...]] = []
+
+    def recording_sandbox(*args: object, **kwargs: object) -> object:
+        sandbox_calls.append(args)
+        return lambda answer: True
+
+    def recording_mcp(*args: object, **kwargs: object) -> object:
+        mcp_calls.append(args)
+        return lambda answer: True
+
+    monkeypatch.setattr(agent_mbpp, "build_final_validator", recording_sandbox)
+    monkeypatch.setattr(agent_mbpp, "build_mcp_final_validator", recording_mcp)
+    monkeypatch.setattr(agent_mbpp, "MCPClientManager", _fast_manager())
+    monkeypatch.setattr(agent_mbpp, "SandboxProcess", _light_sandbox([]))
+    monkeypatch.setattr(
+        agent_mbpp, "LLMClient", _llm_class([_reply("print(1)")], [])
+    )
+    code = agent_mbpp.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    assert len(sandbox_calls) == 1
+    assert mcp_calls == []
+
+
+def test_mcp_arm_uses_the_runs_dispatcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: the MCP arm building its own dispatcher, dropping the
+    # task's public tests, or losing the run's shared log.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path, max_iterations=1)
+    output = tmp_path / "solution.json"
+    sandbox_dispatchers: list[object] = []
+    sandbox_calls: list[tuple[object, ...]] = []
+    mcp_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def recording_sandbox(*args: object, **kwargs: object) -> object:
+        sandbox_calls.append(args)
+        return lambda answer: True
+
+    def recording_mcp(*args: object, **kwargs: object) -> object:
+        mcp_calls.append((args, kwargs))
+        return lambda answer: True
+
+    monkeypatch.setattr(agent_mbpp, "build_final_validator", recording_sandbox)
+    monkeypatch.setattr(agent_mbpp, "build_mcp_final_validator", recording_mcp)
+    monkeypatch.setattr(agent_mbpp, "MCPClientManager", _fast_manager())
+    monkeypatch.setattr(
+        agent_mbpp, "SandboxProcess", _light_sandbox(sandbox_dispatchers)
+    )
+    monkeypatch.setattr(
+        agent_mbpp, "LLMClient", _llm_class([_reply("print(1)")], [])
+    )
+    code = agent_mbpp.main(
+        _argv(tmp_path, output, models_file, "--final-check", "mcp")
+    )
+    assert code == 0
+    assert len(mcp_calls) == 1
+    args, kwargs = mcp_calls[0]
+    dispatcher, test_imports, test_list = args[0], args[1], args[2]
+    assert dispatcher is sandbox_dispatchers[0]
+    assert test_imports == TASK["test_imports"]
+    assert test_list == TESTS
+    assert isinstance(kwargs["log"], FinalCheckLog)
+    assert sandbox_calls == []
+
+
+def test_final_check_log_is_written_only_when_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches: a sidecar written without the flag, a wrong arm label,
+    # or counters that do not match the run (a vetoed sandbox check,
+    # and an MCP check that could not run — which must not fake an
+    # acceptance but end the run through the budget).
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path, max_iterations=1)
+    output = tmp_path / "solution.json"
+
+    class VetoSandbox(SandboxProcess):
+        def execute(
+            self, code: str, *, task_deadline: float
+        ) -> ExecutionResult:
+            return ExecutionResult(
+                "error",
+                "",
+                error="AssertionError",
+                final_answer=None,
+            )
+
+    monkeypatch.setattr(agent_mbpp, "MCPClientManager", _fast_manager())
+    monkeypatch.setattr(agent_mbpp, "SandboxProcess", _light_sandbox([]))
+    monkeypatch.setattr(agent.final_check, "SandboxProcess", VetoSandbox)
+    monkeypatch.setattr(
+        agent_mbpp, "LLMClient", _llm_class([_submit_reply()], [])
+    )
+    code = agent_mbpp.main(_argv(tmp_path, output, models_file))
+    assert code == 0
+    assert output.exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "mbpp_11.json",
+        "models.json",
+        "solution.json",
+    ]
+
+    log_path = tmp_path / "final_check_sandbox.json"
+    code = agent_mbpp.main(
+        _argv(
+            tmp_path,
+            output,
+            models_file,
+            "--final-check-log",
+            str(log_path),
+        )
+    )
+    assert code == 0
+    assert _load(output).success is False  # the veto stands
+    data = json.loads(log_path.read_text(encoding="utf-8"))
+    durations = data.pop("durations_ms")
+    assert data == {
+        "arm": "sandbox",
+        "checks": 1,
+        "rejections": 1,
+        "infra_failures": 0,
+        "rejected": [{"check": 1, "answer": _FINAL_ANSWER}],
+    }
+    assert len(durations) == 1
+
+    log_path = tmp_path / "final_check_mcp.json"
+    code = agent_mbpp.main(
+        _argv(
+            tmp_path,
+            output,
+            models_file,
+            "--final-check",
+            "mcp",
+            "--final-check-log",
+            str(log_path),
+        )
+    )
+    assert code == 0
+    # The unrun check is not a verdict: the answer stays unaccepted,
+    # the run ends through the budget, and the observation names the
+    # cause.
+    sol = _load(output)
+    assert sol.success is False
+    assert sol.error is not None and "Budget exhausted" in sol.error
+    assert "could not run" in sol.steps[0].sandbox_output
+    assert "unknown tool: run_tests" in sol.steps[0].sandbox_output
+    data = json.loads(log_path.read_text(encoding="utf-8"))
+    durations = data.pop("durations_ms")
+    assert data == {
+        "arm": "mcp",
+        "checks": 1,
+        "rejections": 0,
+        "infra_failures": 1,
+        "rejected": [],
+    }
+    assert len(durations) == 1
+
+
+def test_mcp_arm_healthy_validator_accepts_a_correct_submission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Control: with a healthy run_tests verdict, the MCP arm accepts a
+    # correct submission end to end.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path, max_iterations=1)
+    output = tmp_path / "solution.json"
+    monkeypatch.setattr(agent_mbpp, "MCPClientManager", _fast_manager())
+    monkeypatch.setattr(agent_mbpp, "SandboxProcess", _light_sandbox([]))
+    monkeypatch.setattr(
+        agent_mbpp,
+        "build_mcp_final_validator",
+        lambda *args, **kwargs: lambda answer: True,
+    )
+    monkeypatch.setattr(
+        agent_mbpp, "LLMClient", _llm_class([_submit_reply()], [])
+    )
+    code = agent_mbpp.main(
+        _argv(tmp_path, output, models_file, "--final-check", "mcp")
+    )
+    assert code == 0
+    sol = _load(output)
+    assert sol.success is True
+    assert _FINAL_ANSWER in sol.solution
+
+
+def test_unwritable_final_check_log_exits_1_after_the_solution_is_saved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Catches: a sidecar failure swallowed as a handled outcome, or
+    # the solution lost when the sidecar cannot be written.
+    _write_task(tmp_path)
+    models_file = _write_models(tmp_path, max_iterations=1)
+    output = tmp_path / "solution.json"
+    blocker = tmp_path / "blocker"
+    blocker.write_text("a regular file", encoding="utf-8")
+    log_path = blocker / "final_check.json"
+    monkeypatch.setattr(agent_mbpp, "MCPClientManager", _fast_manager())
+    monkeypatch.setattr(agent_mbpp, "SandboxProcess", _light_sandbox([]))
+    monkeypatch.setattr(
+        agent_mbpp, "LLMClient", _llm_class([_reply("print(1)")], [])
+    )
+    code = agent_mbpp.main(
+        _argv(
+            tmp_path,
+            output,
+            models_file,
+            "--final-check-log",
+            str(log_path),
+        )
+    )
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "cannot save" in captured.err
+    assert output.exists()
+    assert not log_path.exists()
 
 
 def _submit(code: str) -> LLMResponse:

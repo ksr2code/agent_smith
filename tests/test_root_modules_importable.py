@@ -19,7 +19,7 @@ ROOT_MODULES = [
     "agent_mbpp",
     "agent_swebench",
 ]
-PACKAGES = ["sandbox", "agent", "llm", "mcp_client"]
+PACKAGES = ["sandbox", "agent", "llm", "mcp_client", "benchmarks"]
 
 
 @pytest.mark.parametrize("name", ROOT_MODULES + PACKAGES)
