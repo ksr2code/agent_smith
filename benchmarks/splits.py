@@ -6,6 +6,8 @@ import random
 from collections.abc import Sequence
 from pathlib import Path
 
+from benchmarks.records import RunKey
+
 DATASET_RELATIVE = (
     Path("moulinette") / "mbpp" / "data" / "sanitized_tasks.json"
 )
@@ -13,6 +15,12 @@ DATASET_RELATIVE = (
 
 def _dataset(moulinette: Path) -> Path:
     return moulinette / DATASET_RELATIVE
+
+
+def split_names(moulinette: Path) -> list[str]:
+    """The sorted split names in the grader's sanitized_tasks.json."""
+    tasks = json.loads(_dataset(moulinette).read_text(encoding="utf-8"))
+    return sorted({str(task["split"]) for task in tasks})
 
 
 def split_ids(moulinette: Path, split: str) -> list[int]:
@@ -33,6 +41,30 @@ def pick_ids(pool: Sequence[int], n: int, seed: int) -> list[int]:
     if not 0 < n <= len(pool):
         raise ValueError(f"cannot pick {n} ids from a pool of {len(pool)}")
     return sorted(random.Random(seed).sample(sorted(pool), n))
+
+
+def sample_keys(
+    pool: Sequence[int],
+    label: str,
+    split: str,
+    model: str,
+    artifacts: Path,
+    seeds: Sequence[int],
+    n: int,
+) -> list[RunKey]:
+    """The batch's keys, deduped, skipping already recorded runs."""
+    keys: list[RunKey] = []
+    seen: set[RunKey] = set()
+    for seed in seeds:
+        for task_id in pick_ids(pool, n, seed):
+            key = RunKey(label, split, seed, task_id, model)
+            if key in seen:
+                continue
+            if (key.dir_under(artifacts) / "result.json").is_file():
+                continue
+            seen.add(key)
+            keys.append(key)
+    return keys
 
 
 def dataset_digest(moulinette: Path) -> str:

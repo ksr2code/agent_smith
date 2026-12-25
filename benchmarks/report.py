@@ -2,7 +2,7 @@
 
 import math
 import statistics
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import cast
 
 from benchmarks.outcomes import CATEGORIES
@@ -48,8 +48,14 @@ def stats(values: Sequence[float]) -> dict[str, float]:
     }
 
 
-def summarize(records: Sequence[RunRecord]) -> dict[str, object]:
+def summarize(
+    records: Sequence[RunRecord],
+    targets: tuple[float, float] | None = None,
+) -> dict[str, object]:
     """Every reported family over one label's records, targets included."""
+    if targets is None:
+        targets = (TARGET_PASS_RATE, TARGET_P95_WALL_S)
+    target_rate, target_p95 = targets
     outcomes = {name: 0 for name in CATEGORIES}
     passes = 0
     for record in records:
@@ -81,10 +87,10 @@ def summarize(records: Sequence[RunRecord]) -> dict[str, object]:
         "runs_excluding_infra": len(kept),
         "pass_rate_excluding_infra": rate_kept,
         "targets": {
-            "pass_rate": TARGET_PASS_RATE,
-            "p95_wall_s": TARGET_P95_WALL_S,
-            "pass_rate_met": rate >= TARGET_PASS_RATE,
-            "p95_met": p95 <= TARGET_P95_WALL_S,
+            "pass_rate": target_rate,
+            "p95_wall_s": target_p95,
+            "pass_rate_met": rate >= target_rate,
+            "p95_met": p95 <= target_p95,
         },
         "input_tokens": stats(_numbers([r.input_tokens for r in records])),
         "output_tokens": stats(_numbers([r.output_tokens for r in records])),
@@ -118,8 +124,34 @@ def summarize(records: Sequence[RunRecord]) -> dict[str, object]:
     }
 
 
-def render_summary(summary: dict[str, object]) -> str:
+def final_check_section(summary: dict[str, object]) -> str:
+    """The report's final-check line for one label."""
+    final = cast("dict[str, object]", summary["final_check"])
+    return (
+        f"- Final check: {final['checks']} checks | "
+        f"{final['rejections']} rejections "
+        f"in {final['runs_with_rejection']} runs | "
+        f"recovered {final['recovered']} | "
+        f"false rejections {_false_text(final['false_rejections'])}"
+        f"{_unknown_text(final['false_rejection_unknown'])} | "
+        f"infra failures {final['infra_failures']} | "
+        f"median {cast('float', final['duration_ms_median']):.1f} ms"
+    )
+
+
+_DEFAULT_FINAL_CHECK_SECTION = final_check_section
+
+
+def render_summary(
+    summary: dict[str, object],
+    final_check_section: Callable[[dict[str, object]], str] | None = None,
+) -> str:
     """The human-readable bench report for one label."""
+    section = (
+        _DEFAULT_FINAL_CHECK_SECTION
+        if final_check_section is None
+        else final_check_section
+    )
     final = cast("dict[str, object]", summary["final_check"])
     outcomes = cast("dict[str, int]", summary["outcomes"])
     targets = cast("dict[str, object]", summary["targets"])
@@ -136,14 +168,19 @@ def render_summary(summary: dict[str, object]) -> str:
     ci_kept = wilson_interval(passes, kept)
     dirty = " (dirty)" if summary["dirty"] else ""
     evaluated = runs > 0
+    target_rate = cast("float", targets["pass_rate"])
+    target_p95 = cast("float", targets["p95_wall_s"])
     if evaluated:
         wall_line = (
             f"- Wall time (harness, s): median {walls['median']:.1f} | "
             f"p95 {walls['p95']:.1f} | max {walls['max']:.1f} — "
-            f"p95 <= 100 s: {_met(bool(targets['p95_met']))}"
+            f"p95 <= {target_p95:.0f} s: {_met(bool(targets['p95_met']))}"
         )
     else:
-        wall_line = "- Wall time (harness, s): - — p95 <= 100 s: not evaluated"
+        wall_line = (
+            f"- Wall time (harness, s): - — "
+            f"p95 <= {target_p95:.0f} s: not evaluated"
+        )
     lines = [
         f"# Bench report — {summary['label']}",
         (
@@ -159,13 +196,21 @@ def render_summary(summary: dict[str, object]) -> str:
             f"latency {outcomes['latency']}, crash {outcomes['crash']}, "
             f"provider {outcomes['provider']}, infra {outcomes['infra']}"
         ),
-        _pass_line("Pass", passes, runs, ci, bool(targets["pass_rate_met"])),
+        _pass_line(
+            "Pass",
+            passes,
+            runs,
+            ci,
+            bool(targets["pass_rate_met"]),
+            target_rate,
+        ),
         _pass_line(
             "Pass excluding infra",
             passes,
             kept,
             ci_kept,
-            bool(kept and passes / kept >= TARGET_PASS_RATE),
+            bool(kept and passes / kept >= target_rate),
+            target_rate,
         ),
         wall_line,
         (
@@ -186,16 +231,7 @@ def render_summary(summary: dict[str, object]) -> str:
             f"max {requests['max']:.0f} | total {requests['total']:.0f} — "
             f"retries {summary['retries_total']}"
         ),
-        (
-            f"- Final check: {final['checks']} checks | "
-            f"{final['rejections']} rejections "
-            f"in {final['runs_with_rejection']} runs | "
-            f"recovered {final['recovered']} | "
-            f"false rejections {_false_text(final['false_rejections'])}"
-            f"{_unknown_text(final['false_rejection_unknown'])} | "
-            f"infra failures {final['infra_failures']} | "
-            f"median {cast('float', final['duration_ms_median']):.1f} ms"
-        ),
+        section(summary),
         (
             f"- Grader disagreements: "
             f"over-claims {disagreements['overclaims']} | "
@@ -359,15 +395,23 @@ def _final_check_stats(records: Sequence[RunRecord]) -> dict[str, object]:
 
 
 def _pass_line(
-    name: str, passes: int, runs: int, ci: tuple[float, float], met: bool
+    name: str,
+    passes: int,
+    runs: int,
+    ci: tuple[float, float],
+    met: bool,
+    target_rate: float,
 ) -> str:
     if runs == 0:
-        return f"- {name}: {passes}/{runs} — target >=80%: not evaluated"
+        return (
+            f"- {name}: {passes}/{runs} — "
+            f"target >={target_rate:.0%}: not evaluated"
+        )
     rate = passes / runs
     return (
         f"- {name}: {passes}/{runs} = {rate:.1%} "
         f"(95% CI {ci[0]:.3f}–{ci[1]:.3f}) — "
-        f"target >=80%: {_met(met)}"
+        f"target >={target_rate:.0%}: {_met(met)}"
     )
 
 

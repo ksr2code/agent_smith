@@ -17,7 +17,7 @@ from test_mbpp_bench_cli import (
     _set_dummy_key,
 )
 
-from benchmarks import mbpp_bench
+from benchmarks import cli, mbpp_bench
 from benchmarks.records import (
     RunKey,
     append_devlog_rows,
@@ -345,7 +345,7 @@ def test_refusal_models_json_unreadable_is_pinned(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(
-        mbpp_bench,
+        cli,
         "_models_config",
         _models_config_raising(OSError("permission denied")),
     )
@@ -360,7 +360,7 @@ def test_refusal_models_json_not_object_is_pinned(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(
-        mbpp_bench,
+        cli,
         "_models_config",
         _models_config_raising(
             TypeError("models.json must hold a JSON object")
@@ -377,7 +377,7 @@ def test_refusal_models_json_malformed_is_pinned(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(
-        mbpp_bench,
+        cli,
         "_models_config",
         _models_config_raising(
             ValueError("Expecting value: line 1 column 1 (char 0)")
@@ -419,9 +419,7 @@ def test_refusal_dirty_test_split_is_pinned(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     art, _, argv = _patched_run(tmp_path, monkeypatch, "--split", "test")
-    monkeypatch.setattr(
-        mbpp_bench, "git_state", lambda repo: ("abc1234def", True)
-    )
+    monkeypatch.setattr(cli, "git_state", lambda repo: ("abc1234def", True))
     _set_dummy_key(monkeypatch)
     assert mbpp_bench.main(argv) == 2
     err = capsys.readouterr().err
@@ -454,7 +452,7 @@ def test_interrupt_is_pinned(
     def interrupt(cfg: Any) -> Any:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(mbpp_bench, "agent_command_for", interrupt)
+    monkeypatch.setattr(cli, "agent_command_for", interrupt)
     assert mbpp_bench.main(argv) == 130
     assert capsys.readouterr().err == "interrupted\n"
     assert not (art / "ledger.jsonl").exists()

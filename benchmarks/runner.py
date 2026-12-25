@@ -1,11 +1,10 @@
-"""Run one MBPP task end to end, or a batch of them, and record it."""
+"""Run one benchmark task end to end, or a batch of them, and record it."""
 
 import contextlib
 import json
 import os
 import signal
 import subprocess
-import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -15,6 +14,7 @@ from typing import Any
 
 from benchmarks.moulinette import Grader, GraderError, GraderVerdict
 from benchmarks.outcomes import RunFacts, classify
+from benchmarks.profile import BenchProfile, profile_for
 from benchmarks.records import (
     RunKey,
     RunRecord,
@@ -25,7 +25,7 @@ from benchmarks.records import (
     runs_used,
     write_record,
 )
-from benchmarks.splits import dataset_digest, pick_ids, split_ids
+from benchmarks.splits import sample_keys, split_ids
 from models import SolutionOutput
 
 KILL_GRACE_S = 10.0
@@ -85,22 +85,9 @@ class BenchConfig:
     def agent_argv(
         self, task_file: Path, solution_file: Path, run_dir: Path
     ) -> list[str]:
-        return [
-            sys.executable,
-            "-m",
-            self.agent_module,
-            "--task-file",
-            str(task_file),
-            "--output",
-            str(solution_file),
-            "--model-name",
-            self.model,
-            "--final-check",
-            self.final_check,
-            "--final-check-log",
-            str(run_dir / "final_check.json"),
-            *self.agent_args,
-        ]
+        return profile_for(self.benchmark).agent_argv(
+            self, task_file, solution_file, run_dir
+        )
 
     def agent_command(self) -> AgentCommand:
         def run(
@@ -124,15 +111,25 @@ class BatchResult:
 
 
 @dataclass
-class _Progress:
-    """Per-run state, kept so a failed run still yields a full record."""
+class RunContext:
+    """One run's inputs and state, filled in by the profile's build_facts."""
 
+    cfg: BenchConfig
+    key: RunKey
+    run_dir: Path
+    task_file: Path
+    solution_file: Path
+    limits: dict[str, float]
+    commit: str
+    dirty: bool
+    agent: Callable[[], AgentOutcome]
+    validate: Callable[..., GraderVerdict]
     dump_error: str | None = None
     dataset_digest: str = ""
-    agent: AgentOutcome | None = None
+    agent_outcome: AgentOutcome | None = None
     solution: SolutionOutput | None = None
+    grader: GraderVerdict | None = None
     sidecar: dict[str, Any] | None = None
-    verdict: GraderVerdict | None = None
     false_rejections: int | None = None
     false_rejection_unknown: int = 0
 
@@ -217,18 +214,15 @@ def plan_batch(
     cfg: BenchConfig, seeds: Sequence[int], n_tasks: int
 ) -> list[RunKey]:
     pool = split_ids(cfg.moulinette, cfg.split)
-    keys: list[RunKey] = []
-    seen: set[RunKey] = set()
-    for seed in seeds:
-        for task_id in pick_ids(pool, n_tasks, seed):
-            key = RunKey(cfg.label, cfg.split, seed, task_id, cfg.model)
-            if key in seen:
-                continue
-            if (key.dir_under(cfg.artifacts_dir) / "result.json").is_file():
-                continue
-            seen.add(key)
-            keys.append(key)
-    return keys
+    return sample_keys(
+        pool,
+        cfg.label,
+        cfg.split,
+        cfg.model,
+        cfg.artifacts_dir,
+        seeds,
+        n_tasks,
+    )
 
 
 def run_one(
@@ -239,22 +233,64 @@ def run_one(
     agent: AgentCommand,
     commit: str,
     dirty: bool,
+    limits: dict[str, float] | None = None,
 ) -> RunRecord:
     run_dir = key.dir_under(cfg.artifacts_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     started_at = _utc_now()
-    progress = _Progress()
+    profile = profile_for(cfg.benchmark)
+    task_file = run_dir / "task.json"
+    solution_file = run_dir / "solution.json"
+
+    def call_agent() -> AgentOutcome:
+        return agent(key, task_file, solution_file, run_dir)
+
+    def call_validate(
+        solution: Path,
+        *,
+        skip_metrics: bool = False,
+        log_to: Path | None = None,
+    ) -> GraderVerdict:
+        return grader.validate(
+            cfg.benchmark,
+            task_file,
+            solution,
+            skip_metrics=skip_metrics,
+            log_to=log_to,
+        )
+
+    ctx = RunContext(
+        cfg=cfg,
+        key=key,
+        run_dir=run_dir,
+        task_file=task_file,
+        solution_file=solution_file,
+        limits=limits if limits is not None else {},
+        commit=commit,
+        dirty=dirty,
+        agent=call_agent,
+        validate=call_validate,
+    )
+    facts: RunFacts | None = None
     interrupted = False
     outcome, detail = "", ""
     dump_ok = False
     try:
-        _dump_task(cfg, key, run_dir, grader, progress)
-        dump_ok = progress.dump_error is None
+        _dump_task(ctx, grader, profile)
+        dump_ok = ctx.dump_error is None
         if not dump_ok:
-            outcome, detail = classify(_facts(progress))
+            facts = RunFacts(
+                exit_code=None,
+                timed_out=False,
+                solution=None,
+                grader=None,
+                dump_error=ctx.dump_error,
+            )
+            outcome, detail = classify(facts)
     except KeyboardInterrupt:
         interrupted = True
-        outcome, detail = classify(_facts(progress, interrupted=True))
+        facts = _interrupt_facts(ctx)
+        outcome, detail = classify(facts)
     except Exception as exc:  # noqa: BLE001 — a run never aborts the batch
         outcome, detail = "infra", _harness_detail(exc)
     if dump_ok:
@@ -262,78 +298,52 @@ def run_one(
         # the batch before any run is spent
         append_event(cfg.ledger_path, _start_event(key))
         try:
-            outcome, detail = _solve(
-                cfg, key, run_dir, grader, agent, progress
-            )
+            facts = profile.build_facts(ctx)
         except KeyboardInterrupt:
             interrupted = True
-            outcome, detail = classify(_facts(progress, interrupted=True))
+            facts = _interrupt_facts(ctx)
+            outcome, detail = classify(facts)
         except Exception as exc:  # noqa: BLE001 — a run never aborts the batch
+            facts = None
             outcome, detail = "infra", _harness_detail(exc)
+        else:
+            outcome, detail = classify(facts)
     record = _build_record(
-        cfg, key, commit, dirty, started_at, progress, outcome, detail
+        cfg, key, commit, dirty, started_at, ctx, facts, outcome, detail
     )
     write_record(record, run_dir / "result.json")
     append_event(cfg.ledger_path, _finish_event(key, record))
-    append_devlog_rows(cfg.devlog_path, [record])
+    append_devlog_rows(
+        cfg.devlog_path,
+        [record],
+        title=profile.devlog_title,
+        columns=profile.devlog_columns,
+        row=profile.devlog_row,
+    )
     if interrupted:
         raise KeyboardInterrupt
     return record
 
 
-def _dump_task(
-    cfg: BenchConfig,
-    key: RunKey,
-    run_dir: Path,
-    grader: Grader,
-    progress: _Progress,
-) -> None:
-    progress.dataset_digest = dataset_digest(cfg.moulinette)
+def _dump_task(ctx: RunContext, grader: Grader, profile: BenchProfile) -> None:
+    ctx.dataset_digest = profile.dataset_digest(ctx.cfg.moulinette)
     try:
-        grader.dump(cfg.benchmark, key.task_id, run_dir / "task.json")
+        grader.dump(
+            ctx.cfg.benchmark, ctx.key.task_id, ctx.run_dir / "task.json"
+        )
     except GraderError as exc:
-        progress.dump_error = str(exc)
+        ctx.dump_error = str(exc)
 
 
-def _solve(
-    cfg: BenchConfig,
-    key: RunKey,
-    run_dir: Path,
-    grader: Grader,
-    agent: AgentCommand,
-    progress: _Progress,
-) -> tuple[str, str]:
-    task_file = run_dir / "task.json"
-    solution_file = run_dir / "solution.json"
-    progress.agent = agent(key, task_file, solution_file, run_dir)
-    progress.solution = _load_solution(solution_file)
-    progress.sidecar = _load_sidecar(run_dir / "final_check.json")
-    if progress.solution is not None:
-        progress.verdict = grader.validate(
-            cfg.benchmark,
-            task_file,
-            solution_file,
-            log_to=run_dir / "validate.txt",
-        )
-        probes = _probe_false_rejections(
-            cfg, run_dir, grader, task_file, solution_file, progress.sidecar
-        )
-        if probes is not None:
-            progress.false_rejections, progress.false_rejection_unknown = (
-                probes
-            )
-    return classify(_facts(progress))
-
-
-def _facts(progress: _Progress, interrupted: bool = False) -> RunFacts:
-    agent_out = progress.agent
+def _interrupt_facts(ctx: RunContext) -> RunFacts:
+    agent_out = ctx.agent_outcome
     return RunFacts(
         exit_code=agent_out.exit_code if agent_out else None,
         timed_out=agent_out.timed_out if agent_out else False,
-        solution=progress.solution,
-        grader=progress.verdict,
-        dump_error=progress.dump_error,
-        interrupted=interrupted,
+        solution=ctx.solution,
+        grader=ctx.grader,
+        dump_error=ctx.dump_error,
+        interrupted=True,
     )
 
 
@@ -347,14 +357,15 @@ def _build_record(
     commit: str,
     dirty: bool,
     started_at: str,
-    progress: _Progress,
+    ctx: RunContext,
+    facts: RunFacts | None,
     outcome: str,
     detail: str,
 ) -> RunRecord:
-    agent_out = progress.agent
-    sidecar = progress.sidecar
-    solution = progress.solution
-    verdict = progress.verdict
+    agent_out = ctx.agent_outcome
+    sidecar = ctx.sidecar
+    solution = ctx.solution
+    verdict = ctx.grader
     return RunRecord(
         label=key.label,
         split=key.split,
@@ -391,10 +402,11 @@ def _build_record(
         final_check_ms=[int(ms) for ms in sidecar["durations_ms"]]
         if sidecar
         else [],
-        false_rejections=progress.false_rejections,
-        false_rejection_unknown=progress.false_rejection_unknown,
+        false_rejections=ctx.false_rejections,
+        false_rejection_unknown=ctx.false_rejection_unknown,
         agent_args=list(cfg.agent_args),
-        dataset_digest=progress.dataset_digest,
+        dataset_digest=ctx.dataset_digest,
+        extras=facts.extras if facts is not None else None,
     )
 
 
@@ -419,90 +431,6 @@ def _finish_event(key: RunKey, record: RunRecord) -> dict[str, object]:
     }
 
 
-def _read_json_object(path: Path) -> dict[str, Any] | None:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    return data
-
-
-def _load_solution(path: Path) -> SolutionOutput | None:
-    data = _read_json_object(path)
-    if data is None:
-        return None
-    try:
-        return SolutionOutput.model_validate(data)
-    except ValueError:
-        return None
-
-
-def _load_sidecar(path: Path) -> dict[str, Any] | None:
-    if not path.is_file():
-        return None
-    data = json.loads(path.read_text(encoding="utf-8"))
-    return {
-        "arm": data["arm"],
-        "checks": int(data["checks"]),
-        "rejections": int(data["rejections"]),
-        "infra_failures": int(data["infra_failures"]),
-        "durations_ms": [int(ms) for ms in data["durations_ms"]],
-        "rejected": list(data["rejected"]),
-    }
-
-
-def _probe_false_rejections(
-    cfg: BenchConfig,
-    run_dir: Path,
-    grader: Grader,
-    task_file: Path,
-    solution_file: Path,
-    sidecar: dict[str, Any] | None,
-) -> tuple[int, int] | None:
-    """(false rejections, undecided rechecks), or None when not measured."""
-    if sidecar is None or not cfg.check_false_rejections:
-        return None
-    raw = _read_json_object(solution_file)
-    if raw is None:
-        return None
-    try:
-        return _run_probes(cfg, run_dir, grader, task_file, sidecar, raw)
-    except Exception:  # noqa: BLE001 — a probe crash is diagnostic only
-        return None
-
-
-def _run_probes(
-    cfg: BenchConfig,
-    run_dir: Path,
-    grader: Grader,
-    task_file: Path,
-    sidecar: dict[str, Any],
-    raw: dict[str, Any],
-) -> tuple[int, int]:
-    false_count = unknown = 0
-    for index, rejection in enumerate(sidecar["rejected"], start=1):
-        probe = dict(raw)
-        probe["solution"] = rejection["answer"]
-        probe["success"] = True
-        probe["error"] = None
-        probe_file = run_dir / f"rejected_check_{index}.json"
-        probe_file.write_text(json.dumps(probe), encoding="utf-8")
-        try:
-            verdict = grader.validate(
-                cfg.benchmark, task_file, probe_file, skip_metrics=True
-            )
-        except Exception:  # noqa: BLE001 — a failed probe is undecided
-            unknown += 1
-            continue
-        if verdict.overall is True:
-            false_count += 1
-        elif verdict.overall is None:
-            unknown += 1
-    return false_count, unknown
-
-
 def run_batch(
     cfg: BenchConfig,
     keys: Sequence[RunKey],
@@ -512,6 +440,7 @@ def run_batch(
     sleep: Callable[[float], None] = time.sleep,
     git_state_fn: Callable[[Path], tuple[str, bool]] = git_state,
     on_record: Callable[[RunRecord], None] | None = None,
+    limits: dict[str, float] | None = None,
 ) -> BatchResult:
     """Run the unrecorded keys under the artifacts directory's lock."""
     with batch_lock(cfg.ledger_path.parent):
@@ -543,6 +472,7 @@ def run_batch(
                 agent=agent,
                 commit=commit,
                 dirty=dirty,
+                limits=limits,
             )
             records.append(record)
             if on_record is not None:

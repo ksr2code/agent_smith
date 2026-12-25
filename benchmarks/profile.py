@@ -1,0 +1,46 @@
+"""The generic bench profile: one BenchProfile per benchmark module."""
+
+from __future__ import annotations
+
+import dataclasses
+import importlib
+from collections.abc import Callable
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from argparse import ArgumentParser, Namespace
+
+    from benchmarks.outcomes import RunFacts
+    from benchmarks.records import RunKey, RunRecord
+    from benchmarks.runner import BenchConfig, RunContext
+
+
+@dataclasses.dataclass
+class BenchProfile:
+    """Everything one benchmark contributes to the shared bench core."""
+
+    name: str
+    agent_module: str
+    cli_description: str
+    run_help: str
+    artifacts_dir_name: str
+    devlog_file_name: str
+    devlog_title: str
+    devlog_columns: tuple[str, ...]
+    devlog_row: Callable[[RunRecord], str]
+    targets: tuple[float, float]
+    final_check_section: Callable[[dict], str]
+    dataset_digest: Callable[[Path], str]
+    select: Callable[[Namespace, Path], list[RunKey]]
+    agent_argv: Callable[[BenchConfig, Path, Path, Path], list[str]]
+    build_facts: Callable[[RunContext], RunFacts]
+    add_arguments: Callable[[ArgumentParser], None]
+    preflight_checks: Callable[[Namespace], list[tuple[bool, str]]]
+
+
+def profile_for(name: str) -> BenchProfile:
+    """The profile of benchmarks.<name>, imported by name — plug-in point."""
+    module = importlib.import_module(f"benchmarks.{name}")
+    profile: BenchProfile = module.PROFILE
+    return profile

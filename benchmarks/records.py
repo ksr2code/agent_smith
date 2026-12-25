@@ -5,7 +5,7 @@ import errno
 import fcntl
 import json
 import os
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -130,6 +130,7 @@ class RunRecord:
     false_rejection_unknown: int = 0
     agent_args: list[str] = dataclasses.field(default_factory=list)
     dataset_digest: str = ""
+    extras: dict[str, Any] | None = None
 
     @property
     def run_id(self) -> str:
@@ -138,7 +139,10 @@ class RunRecord:
         )
 
     def to_dict(self) -> dict[str, object]:
-        return dataclasses.asdict(self)
+        data = dataclasses.asdict(self)
+        if self.extras is None:
+            del data["extras"]
+        return data
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "RunRecord":
@@ -220,35 +224,8 @@ def batch_lock(root: Path) -> Iterator[None]:
         yield
 
 
-def append_devlog_rows(path: Path, records: Sequence[RunRecord]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.is_file() or path.stat().st_size == 0:
-        path.write_text(_preamble(), encoding="utf-8")
-    rows = "".join(_row(record) + "\n" for record in records)
-    with path.open("a", encoding="utf-8") as stream:
-        stream.write(rows)
-
-
-def rows_missing_from_devlog(
-    path: Path, records: Sequence[RunRecord]
-) -> list[RunRecord]:
-    present: set[str] = set()
-    if path.is_file():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if line.startswith("|"):
-                cells = line.split("|")
-                if len(cells) > 1:
-                    present.add(cells[1].strip())
-    return [record for record in records if record.run_id not in present]
-
-
-def _preamble() -> str:
-    header = "| " + " | ".join(DEVLOG_COLUMNS) + " |"
-    alignment = "| " + " | ".join(["---"] * len(DEVLOG_COLUMNS)) + " |"
-    return DEVLOG_HEADER + "\n" + header + "\n" + alignment + "\n"
-
-
-def _row(record: RunRecord) -> str:
+def render_row(record: RunRecord) -> str:
+    """One devlog table row for a run record."""
     cells = [
         record.run_id,
         _started_utc(record),
@@ -276,6 +253,41 @@ def _row(record: RunRecord) -> str:
         _artifact(record),
     ]
     return "| " + " | ".join(_clean(cell) for cell in cells) + " |"
+
+
+def append_devlog_rows(
+    path: Path,
+    records: Sequence[RunRecord],
+    *,
+    title: str = DEVLOG_HEADER,
+    columns: Sequence[str] = DEVLOG_COLUMNS,
+    row: Callable[[RunRecord], str] = render_row,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.is_file() or path.stat().st_size == 0:
+        path.write_text(_preamble(title, columns), encoding="utf-8")
+    rows = "".join(row(record) + "\n" for record in records)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(rows)
+
+
+def rows_missing_from_devlog(
+    path: Path, records: Sequence[RunRecord]
+) -> list[RunRecord]:
+    present: set[str] = set()
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("|"):
+                cells = line.split("|")
+                if len(cells) > 1:
+                    present.add(cells[1].strip())
+    return [record for record in records if record.run_id not in present]
+
+
+def _preamble(title: str, columns: Sequence[str]) -> str:
+    header = "| " + " | ".join(columns) + " |"
+    alignment = "| " + " | ".join(["---"] * len(columns)) + " |"
+    return title + "\n" + header + "\n" + alignment + "\n"
 
 
 def _clean(text: str) -> str:

@@ -15,6 +15,7 @@ import pytest
 
 from benchmarks import records as bench_records
 from benchmarks import runner as bench_runner
+from benchmarks.mbpp import MBPP_PROFILE
 from benchmarks.moulinette import GraderError, GraderVerdict
 from benchmarks.records import (
     RunKey,
@@ -286,7 +287,7 @@ def test_a_dataset_read_failure_becomes_an_infra_record(
 ) -> None:
     cfg = bench_helpers.make_cfg(tmp_path)
     keys = plan_batch(cfg, [1], 3)
-    real = bench_runner.dataset_digest
+    real = MBPP_PROFILE.dataset_digest
     calls = {"n": 0}
 
     def flaky(moulinette: Path) -> str:
@@ -295,7 +296,7 @@ def test_a_dataset_read_failure_becomes_an_infra_record(
             raise OSError("disk")
         return real(moulinette)
 
-    monkeypatch.setattr(bench_runner, "dataset_digest", flaky)
+    monkeypatch.setattr(MBPP_PROFILE, "dataset_digest", flaky)
     grader = bench_helpers.FakeGrader(
         validate_results={"solution.json": bench_helpers.passing_verdict()}
     )
