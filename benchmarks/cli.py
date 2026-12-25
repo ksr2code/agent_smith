@@ -209,7 +209,13 @@ def _cmd_compare(args: argparse.Namespace, profile: "BenchProfile") -> int:
 def _cmd_sync(args: argparse.Namespace, profile: "BenchProfile") -> int:
     records = _all_records(args.artifacts_dir)
     missing = rows_missing_from_devlog(args.devlog, records)
-    append_devlog_rows(args.devlog, missing)
+    append_devlog_rows(
+        args.devlog,
+        missing,
+        title=profile.devlog_title,
+        columns=profile.devlog_columns,
+        row=profile.devlog_row,
+    )
     print(f"sync: {len(missing)} devlog rows appended")
     return 0
 
