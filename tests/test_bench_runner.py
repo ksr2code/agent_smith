@@ -1061,3 +1061,32 @@ def test_a_raising_classification_becomes_infra_and_the_batch_continues(
     assert [event["run_id"] for event in finishes] == [
         key.run_id for key in keys
     ]
+
+
+def test_a_raising_classification_on_an_interrupt_still_records_and_reraises(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: a classification failure inside an interrupt handler
+    # escaping run_one after the ledger start, leaving the run
+    # budget-charged with no result.json.
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [1], 6)
+    agent = bench_helpers.make_fake_agent(errors={11: KeyboardInterrupt()})
+
+    def raising(facts: bench_runner.RunFacts) -> tuple[str, str]:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(bench_runner, "classify", raising)
+    with pytest.raises(KeyboardInterrupt):
+        run_batch(cfg, keys, grader=bench_helpers.FakeGrader(), agent=agent)
+    record = load_record(keys[0].dir_under(cfg.artifacts_dir) / "result.json")
+    assert record.outcome == "infra"
+    assert record.detail == "harness error: RuntimeError: boom"
+    events = [
+        json.loads(line)
+        for line in cfg.ledger_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [event["event"] for event in events] == ["start", "finish"]
+    assert events[0]["run_id"] == record.run_id
+    assert events[1]["run_id"] == record.run_id

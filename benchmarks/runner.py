@@ -225,6 +225,14 @@ def plan_batch(
     )
 
 
+def _classify(facts: RunFacts) -> tuple[str, str]:
+    """Classify facts, or record infra when the classification fails."""
+    try:
+        return classify(facts)
+    except Exception as exc:  # noqa: BLE001 — a run never aborts the batch
+        return "infra", _harness_detail(exc)
+
+
 def run_one(
     cfg: BenchConfig,
     key: RunKey,
@@ -286,11 +294,11 @@ def run_one(
                 grader=None,
                 dump_error=ctx.dump_error,
             )
-            outcome, detail = classify(facts)
+            outcome, detail = _classify(facts)
     except KeyboardInterrupt:
         interrupted = True
         facts = _interrupt_facts(ctx)
-        outcome, detail = classify(facts)
+        outcome, detail = _classify(facts)
     except Exception as exc:  # noqa: BLE001 — a run never aborts the batch
         outcome, detail = "infra", _harness_detail(exc)
     if dump_ok:
@@ -299,11 +307,11 @@ def run_one(
         append_event(cfg.ledger_path, _start_event(key))
         try:
             facts = profile.build_facts(ctx)
-            outcome, detail = classify(facts)
+            outcome, detail = _classify(facts)
         except KeyboardInterrupt:
             interrupted = True
             facts = _interrupt_facts(ctx)
-            outcome, detail = classify(facts)
+            outcome, detail = _classify(facts)
         except Exception as exc:  # noqa: BLE001 — a run never aborts the batch
             facts = None
             outcome, detail = "infra", _harness_detail(exc)
