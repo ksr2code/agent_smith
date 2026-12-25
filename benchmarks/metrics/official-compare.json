@@ -1,0 +1,767 @@
+{
+  "label_a": "official-sandbox",
+  "label_b": "official-mcp",
+  "same_model": true,
+  "same_split": true,
+  "paired": 40,
+  "unmatched_a": 0,
+  "unmatched_b": 0,
+  "duplicates_a": 0,
+  "duplicates_b": 0,
+  "both_pass": 37,
+  "only_a": 0,
+  "only_b": 1,
+  "neither": 2,
+  "pairs": [
+    {
+      "seed": 101,
+      "task_id": 74,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1544,
+        "output_tokens": 275,
+        "requests": 2,
+        "wall_seconds": 6.986355817003641
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1558,
+        "output_tokens": 286,
+        "requests": 2,
+        "wall_seconds": 9.295468886994058
+      }
+    },
+    {
+      "seed": 101,
+      "task_id": 89,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1320,
+        "output_tokens": 101,
+        "requests": 2,
+        "wall_seconds": 8.348203617002582
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1317,
+        "output_tokens": 98,
+        "requests": 2,
+        "wall_seconds": 9.49825579499884
+      }
+    },
+    {
+      "seed": 101,
+      "task_id": 98,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1551,
+        "output_tokens": 212,
+        "requests": 2,
+        "wall_seconds": 9.696581170006539
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1520,
+        "output_tokens": 182,
+        "requests": 2,
+        "wall_seconds": 12.066082633013139
+      }
+    },
+    {
+      "seed": 101,
+      "task_id": 143,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 4254,
+        "output_tokens": 779,
+        "requests": 4,
+        "wall_seconds": 19.349978864993318
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 3478,
+        "output_tokens": 446,
+        "requests": 4,
+        "wall_seconds": 26.985670419002417
+      }
+    },
+    {
+      "seed": 101,
+      "task_id": 224,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1388,
+        "output_tokens": 159,
+        "requests": 2,
+        "wall_seconds": 8.14938920098939
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1351,
+        "output_tokens": 122,
+        "requests": 2,
+        "wall_seconds": 7.193016747987713
+      }
+    },
+    {
+      "seed": 101,
+      "task_id": 226,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1413,
+        "output_tokens": 143,
+        "requests": 2,
+        "wall_seconds": 7.896379244994023
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1415,
+        "output_tokens": 140,
+        "requests": 2,
+        "wall_seconds": 10.004744055011543
+      }
+    },
+    {
+      "seed": 101,
+      "task_id": 237,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 4138,
+        "output_tokens": 984,
+        "requests": 3,
+        "wall_seconds": 13.565431904993602
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 2031,
+        "output_tokens": 535,
+        "requests": 2,
+        "wall_seconds": 12.970170114000211
+      }
+    },
+    {
+      "seed": 101,
+      "task_id": 238,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1394,
+        "output_tokens": 144,
+        "requests": 2,
+        "wall_seconds": 6.741839317997801
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1404,
+        "output_tokens": 159,
+        "requests": 2,
+        "wall_seconds": 6.7404193240072345
+      }
+    },
+    {
+      "seed": 101,
+      "task_id": 244,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1402,
+        "output_tokens": 166,
+        "requests": 2,
+        "wall_seconds": 8.305721988988807
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1402,
+        "output_tokens": 168,
+        "requests": 2,
+        "wall_seconds": 7.0432818410045
+      }
+    },
+    {
+      "seed": 101,
+      "task_id": 264,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1399,
+        "output_tokens": 215,
+        "requests": 2,
+        "wall_seconds": 7.042605302995071
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1486,
+        "output_tokens": 258,
+        "requests": 2,
+        "wall_seconds": 7.343856298000901
+      }
+    },
+    {
+      "seed": 101,
+      "task_id": 282,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1438,
+        "output_tokens": 159,
+        "requests": 2,
+        "wall_seconds": 7.597122520994162
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1429,
+        "output_tokens": 152,
+        "requests": 2,
+        "wall_seconds": 8.698248236003565
+      }
+    },
+    {
+      "seed": 101,
+      "task_id": 306,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 4002,
+        "output_tokens": 955,
+        "requests": 3,
+        "wall_seconds": 14.073513989002095
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 3945,
+        "output_tokens": 1035,
+        "requests": 3,
+        "wall_seconds": 18.69080553999811
+      }
+    },
+    {
+      "seed": 101,
+      "task_id": 308,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1684,
+        "output_tokens": 250,
+        "requests": 2,
+        "wall_seconds": 12.067334229999688
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1691,
+        "output_tokens": 256,
+        "requests": 2,
+        "wall_seconds": 7.24408922001021
+      }
+    },
+    {
+      "seed": 101,
+      "task_id": 398,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1546,
+        "output_tokens": 270,
+        "requests": 2,
+        "wall_seconds": 9.002304135006852
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1513,
+        "output_tokens": 229,
+        "requests": 2,
+        "wall_seconds": 10.960671822002041
+      }
+    },
+    {
+      "seed": 101,
+      "task_id": 404,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1328,
+        "output_tokens": 110,
+        "requests": 2,
+        "wall_seconds": 10.659281574000488
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1326,
+        "output_tokens": 116,
+        "requests": 2,
+        "wall_seconds": 10.607023573000333
+      }
+    },
+    {
+      "seed": 101,
+      "task_id": 443,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 2518,
+        "output_tokens": 430,
+        "requests": 3,
+        "wall_seconds": 15.932546653988538
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 5503,
+        "output_tokens": 986,
+        "requests": 5,
+        "wall_seconds": 24.472787838996737
+      }
+    },
+    {
+      "seed": 101,
+      "task_id": 446,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1495,
+        "output_tokens": 170,
+        "requests": 2,
+        "wall_seconds": 7.343409869004972
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 2352,
+        "output_tokens": 170,
+        "requests": 3,
+        "wall_seconds": 11.815392251999583
+      }
+    },
+    {
+      "seed": 101,
+      "task_id": 459,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1463,
+        "output_tokens": 170,
+        "requests": 2,
+        "wall_seconds": 12.21737870099605
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1461,
+        "output_tokens": 166,
+        "requests": 2,
+        "wall_seconds": 8.549917263997486
+      }
+    },
+    {
+      "seed": 101,
+      "task_id": 461,
+      "a": {
+        "outcome": "budget",
+        "input_tokens": 5491,
+        "output_tokens": 412,
+        "requests": 6,
+        "wall_seconds": 34.52204787899973
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 4678,
+        "output_tokens": 596,
+        "requests": 5,
+        "wall_seconds": 23.46686784400663
+      }
+    },
+    {
+      "seed": 101,
+      "task_id": 471,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1381,
+        "output_tokens": 138,
+        "requests": 2,
+        "wall_seconds": 8.0977654849994
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 5263,
+        "output_tokens": 313,
+        "requests": 6,
+        "wall_seconds": 56.16768799199781
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 71,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1637,
+        "output_tokens": 306,
+        "requests": 2,
+        "wall_seconds": 7.745798653995735
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1637,
+        "output_tokens": 296,
+        "requests": 2,
+        "wall_seconds": 10.761377453993191
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 79,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1328,
+        "output_tokens": 110,
+        "requests": 2,
+        "wall_seconds": 7.142138415001682
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1360,
+        "output_tokens": 139,
+        "requests": 2,
+        "wall_seconds": 7.645260499004507
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 96,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1368,
+        "output_tokens": 157,
+        "requests": 2,
+        "wall_seconds": 7.796643501002109
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1361,
+        "output_tokens": 155,
+        "requests": 2,
+        "wall_seconds": 6.439917052994133
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 124,
+      "a": {
+        "outcome": "budget",
+        "input_tokens": 6694,
+        "output_tokens": 949,
+        "requests": 6,
+        "wall_seconds": 37.38580254300905
+      },
+      "b": {
+        "outcome": "budget",
+        "input_tokens": 6677,
+        "output_tokens": 1350,
+        "requests": 5,
+        "wall_seconds": 25.784961736993864
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 133,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1556,
+        "output_tokens": 193,
+        "requests": 2,
+        "wall_seconds": 7.444581460003974
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1552,
+        "output_tokens": 192,
+        "requests": 2,
+        "wall_seconds": 7.847484546000487
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 135,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1328,
+        "output_tokens": 114,
+        "requests": 2,
+        "wall_seconds": 7.091896533005638
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1331,
+        "output_tokens": 121,
+        "requests": 2,
+        "wall_seconds": 8.551339450001251
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 162,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1408,
+        "output_tokens": 147,
+        "requests": 2,
+        "wall_seconds": 7.193482454997138
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1392,
+        "output_tokens": 134,
+        "requests": 2,
+        "wall_seconds": 9.455278480993002
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 170,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1573,
+        "output_tokens": 191,
+        "requests": 2,
+        "wall_seconds": 9.353926854993915
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1583,
+        "output_tokens": 202,
+        "requests": 2,
+        "wall_seconds": 8.048090869007865
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 171,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1340,
+        "output_tokens": 111,
+        "requests": 2,
+        "wall_seconds": 6.641466732995468
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1344,
+        "output_tokens": 119,
+        "requests": 2,
+        "wall_seconds": 7.596606454986613
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 244,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1404,
+        "output_tokens": 170,
+        "requests": 2,
+        "wall_seconds": 7.396318131010048
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1394,
+        "output_tokens": 157,
+        "requests": 2,
+        "wall_seconds": 7.745882118993904
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 247,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1545,
+        "output_tokens": 311,
+        "requests": 2,
+        "wall_seconds": 11.062940874995547
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1551,
+        "output_tokens": 315,
+        "requests": 2,
+        "wall_seconds": 7.344731889999821
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 284,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1400,
+        "output_tokens": 139,
+        "requests": 2,
+        "wall_seconds": 8.549189563986147
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 2390,
+        "output_tokens": 218,
+        "requests": 3,
+        "wall_seconds": 13.120457199998782
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 398,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1607,
+        "output_tokens": 319,
+        "requests": 2,
+        "wall_seconds": 7.493510016007349
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1523,
+        "output_tokens": 243,
+        "requests": 2,
+        "wall_seconds": 9.905815858001006
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 410,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1469,
+        "output_tokens": 183,
+        "requests": 2,
+        "wall_seconds": 6.841884547990048
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 2363,
+        "output_tokens": 205,
+        "requests": 3,
+        "wall_seconds": 12.265837244005525
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 413,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1747,
+        "output_tokens": 255,
+        "requests": 2,
+        "wall_seconds": 6.940580920010689
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1752,
+        "output_tokens": 257,
+        "requests": 2,
+        "wall_seconds": 6.639905436008121
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 429,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1590,
+        "output_tokens": 214,
+        "requests": 2,
+        "wall_seconds": 7.092580012002145
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1584,
+        "output_tokens": 205,
+        "requests": 2,
+        "wall_seconds": 6.5401759990054416
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 438,
+      "a": {
+        "outcome": "budget",
+        "input_tokens": 5156,
+        "output_tokens": 1350,
+        "requests": 4,
+        "wall_seconds": 17.74233159299183
+      },
+      "b": {
+        "outcome": "budget",
+        "input_tokens": 6557,
+        "output_tokens": 1087,
+        "requests": 5,
+        "wall_seconds": 22.260937857005047
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 445,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1882,
+        "output_tokens": 322,
+        "requests": 2,
+        "wall_seconds": 7.5444785809959285
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1895,
+        "output_tokens": 331,
+        "requests": 2,
+        "wall_seconds": 6.843298986001173
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 474,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1383,
+        "output_tokens": 150,
+        "requests": 2,
+        "wall_seconds": 6.53970394100179
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1381,
+        "output_tokens": 138,
+        "requests": 2,
+        "wall_seconds": 8.4497620559996
+      }
+    },
+    {
+      "seed": 102,
+      "task_id": 479,
+      "a": {
+        "outcome": "pass",
+        "input_tokens": 1370,
+        "output_tokens": 143,
+        "requests": 2,
+        "wall_seconds": 6.642047196000931
+      },
+      "b": {
+        "outcome": "pass",
+        "input_tokens": 1341,
+        "output_tokens": 121,
+        "requests": 2,
+        "wall_seconds": 7.294295876999968
+      }
+    }
+  ],
+  "medians": {
+    "a": {
+      "input_tokens": 1482.0,
+      "requests": 2.0,
+      "wall_seconds": 7.846511372998066,
+      "final_check_ms": 174.0
+    },
+    "b": {
+      "input_tokens": 1537.0,
+      "requests": 2.0,
+      "wall_seconds": 8.996858561498811,
+      "final_check_ms": 42.0
+    }
+  },
+  "final_check": {
+    "a": {
+      "rejections": 3,
+      "runs_with_rejection": 2,
+      "recovered": 0,
+      "false_rejections": 1,
+      "false_rejection_unknown": 0
+    },
+    "b": {
+      "rejections": 4,
+      "runs_with_rejection": 4,
+      "recovered": 2,
+      "false_rejections": 1,
+      "false_rejection_unknown": 0
+    }
+  }
+}

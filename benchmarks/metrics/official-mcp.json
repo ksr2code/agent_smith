@@ -1,0 +1,87 @@
+{
+  "label": "official-mcp",
+  "model": "gemini-3.5-flash-lite",
+  "final_check": {
+    "arm": [
+      "mcp"
+    ],
+    "runs_with_log": 40,
+    "checks": 42,
+    "rejections": 4,
+    "runs_with_rejection": 4,
+    "recovered": 2,
+    "false_rejections": 1,
+    "false_rejection_unknown": 0,
+    "infra_failures": 0,
+    "duration_ms_median": 42.0
+  },
+  "split": [
+    "test"
+  ],
+  "seeds": [
+    101,
+    102
+  ],
+  "n_tasks": 38,
+  "commits": [
+    "50dd17e3bcd2f40dbce91c511293369e445c9ca7"
+  ],
+  "dirty": false,
+  "runs": 40,
+  "outcomes": {
+    "pass": 38,
+    "logic": 0,
+    "budget": 2,
+    "latency": 0,
+    "crash": 0,
+    "provider": 0,
+    "infra": 0
+  },
+  "pass_rate": 0.95,
+  "pass_rate_ci95": [
+    0.834958291820748,
+    0.9861796228538989
+  ],
+  "runs_excluding_infra": 40,
+  "pass_rate_excluding_infra": 0.95,
+  "targets": {
+    "pass_rate": 0.8,
+    "p95_wall_s": 100.0,
+    "pass_rate_met": true,
+    "p95_met": true
+  },
+  "input_tokens": {
+    "median": 1537.0,
+    "mean": 2202.275,
+    "max": 6677.0
+  },
+  "output_tokens": {
+    "median": 203.5,
+    "mean": 309.95,
+    "max": 1350.0
+  },
+  "requests": {
+    "median": 2.0,
+    "max": 6.0,
+    "total": 102
+  },
+  "retries_total": 0,
+  "wall_seconds": {
+    "median": 8.996858561498811,
+    "mean": 12.258896869050659,
+    "max": 56.16768799199781,
+    "p95": 25.784961736993864
+  },
+  "agent_time_seconds": {
+    "median": 7.4861762809960055,
+    "mean": 10.781482159300504,
+    "max": 54.71523122600047
+  },
+  "grader_disagreements": {
+    "overclaims": 0,
+    "underclaims": 0
+  },
+  "dataset_digests": [
+    "8e0e852f1c14a6d6"
+  ]
+}
