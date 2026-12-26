@@ -53,7 +53,7 @@ under "Milestones and gates" — that section stays authoritative.)
 | T22 | Docker lifecycle + cleanup | B | todo | may be pulled forward after T02 study |
 | T23 | SWE-bench tools, Docker mode | B | todo | — |
 | T24 | SWE-bench CLI + hard gate | A | todo | critical path |
-| T25 | SWE-bench harness + tuning ≥4/6 | A+B | todo | critical path |
+| T25 | SWE-bench harness + tuning ≥4/6 | A+B | in-progress | harness on feat/agt-swebench-bench (stage A: PR #26); tuning ≥4/6 and the official runs pending. critical path |
 | T26 | Red-team pass + allowlist audit | B+A | todo | never cut |
 | T27 | Unknown-server compatibility | A | todo | — |
 | T28 | Quality pass + Linux + FREEZE | A | todo | critical path |
