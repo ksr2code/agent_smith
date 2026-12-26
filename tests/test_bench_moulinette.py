@@ -1,5 +1,6 @@
 """Grader access: dir resolution, env hygiene, validate parsing, commands."""
 
+import socket
 from pathlib import Path
 
 import pytest
@@ -176,7 +177,7 @@ def test_grader_env_hygiene(tmp_path: Path) -> None:
 
     socket = runtime_dir / "podman" / "podman.sock"
     socket.parent.mkdir()
-    socket.touch()
+    _make_socket(socket)
     env = grader_env(grader, base=base, runtime_dir=runtime_dir)
     assert env["DOCKER_HOST"] == f"unix://{runtime_dir}/podman/podman.sock"
 
@@ -190,8 +191,8 @@ def test_docker_socket_is_preferred_over_podman(tmp_path: Path) -> None:
     runtime_dir = tmp_path / "run"
     podman = runtime_dir / "podman"
     podman.mkdir(parents=True)
-    (podman / "podman.sock").touch()
-    (runtime_dir / "docker.sock").touch()
+    _make_socket(podman / "podman.sock")
+    _make_socket(runtime_dir / "docker.sock")
     assert (
         default_docker_host(runtime_dir) == f"unix://{runtime_dir}/docker.sock"
     )
@@ -381,3 +382,41 @@ def test_grader_validate_never_raises_on_task_failure(tmp_path: Path) -> None:
         str(task_file.resolve()),
         str(solution_file.resolve()),
     ]
+
+
+def _make_socket(path: Path) -> None:
+    """Create a Unix socket file at path that outlives the bind."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.bind(str(path))
+    sock.close()
+
+
+def test_a_regular_file_named_docker_sock_does_not_shadow_podman(
+    tmp_path: Path,
+) -> None:
+    grader = _make_grader(tmp_path / "grader")
+    runtime_dir = tmp_path / "run"
+    (runtime_dir / "podman").mkdir(parents=True)
+    _make_socket(runtime_dir / "podman" / "podman.sock")
+    (runtime_dir / "docker.sock").touch()
+    assert (
+        default_docker_host(runtime_dir)
+        == f"unix://{runtime_dir}/podman/podman.sock"
+    )
+    base = {"PATH": "x"}
+    env = grader_env(grader, base=base, runtime_dir=runtime_dir)
+    assert env["DOCKER_HOST"] == f"unix://{runtime_dir}/podman/podman.sock"
+
+
+def test_regular_files_are_not_sockets(tmp_path: Path) -> None:
+    grader = _make_grader(tmp_path / "grader")
+    runtime_dir = tmp_path / "run"
+    runtime_dir.mkdir()
+    (runtime_dir / "docker.sock").touch()
+    podman = runtime_dir / "podman"
+    podman.mkdir()
+    (podman / "podman.sock").touch()
+    assert default_docker_host(runtime_dir) is None
+    base = {"PATH": "x"}
+    env = grader_env(grader, base=base, runtime_dir=runtime_dir)
+    assert "DOCKER_HOST" not in env
