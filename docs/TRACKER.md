@@ -53,7 +53,7 @@ under "Milestones and gates" — that section stays authoritative.)
 | T22 | Docker lifecycle + cleanup | B | todo | may be pulled forward after T02 study |
 | T23 | SWE-bench tools, Docker mode | B | todo | — |
 | T24 | SWE-bench CLI + hard gate | A | in-progress | critical path — PR #21 on `feat/agt-swebench-cli` (local path, patch rescue, container path); the hard gate (one real pool task: `moulinette_eval validate swebench` → PASSED) waits on T22/T23 |
-| T25 | SWE-bench harness + tuning ≥4/6 | A+B | todo | critical path |
+| T25 | SWE-bench harness + tuning ≥4/6 | A+B | in-progress | harness on feat/agt-swebench-bench (stage A: PR #26); tuning ≥4/6 and the official runs pending. |
 | T26 | Red-team pass + allowlist audit | B+A | todo | never cut |
 | T27 | Unknown-server compatibility | A | done | merged to main (PR #22, merge a08a4ff); tests in `tests/test_unknown_server.py` on both transports; no product-code change |
 | T28 | Quality pass + Linux + FREEZE | A | todo | critical path; planned: consolidate the two `agent_cli_help` copies (`benchmarks/mbpp.py` from PR #26; `benchmarks/swebench.py` from PR #27) into one shared helper with a subprocess timeout; reassess `benchmarks/swebench.py` from PR #27 (about 700 lines) for cohesion and maintainability — split only if technically justified |

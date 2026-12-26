@@ -4,16 +4,26 @@ from __future__ import annotations
 
 import dataclasses
 import importlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from argparse import ArgumentParser, Namespace
+    from argparse import ArgumentParser, Namespace, _SubParsersAction
 
     from benchmarks.outcomes import RunFacts
     from benchmarks.records import RunKey, RunRecord
     from benchmarks.runner import BenchConfig, RunContext
+
+
+def no_retry(ctx: RunContext, facts: RunFacts) -> bool:
+    """The default retry hook: never run a second attempt."""
+    return False
+
+
+def no_verbs(sub: _SubParsersAction) -> None:
+    """The default verb hook: register no extra CLI verbs."""
+    return
 
 
 @dataclasses.dataclass
@@ -37,6 +47,11 @@ class BenchProfile:
     build_facts: Callable[[RunContext], RunFacts]
     add_arguments: Callable[[ArgumentParser], None]
     preflight_checks: Callable[[Namespace], list[tuple[bool, str]]]
+    max_attempts: int = 1
+    retry: Callable[[RunContext, RunFacts], bool] = no_retry
+    phases: Mapping[str, int] | None = None
+    dirty_refusal_splits: tuple[str, ...] = ("test",)
+    add_verbs: Callable[[_SubParsersAction], None] = no_verbs
 
 
 def profile_for(name: str) -> BenchProfile:

@@ -865,9 +865,12 @@ beside the artifact); a validated PASS is overridden to FAIL on any
 hit; crash handling NEVER clobbers an artifact the CLI already wrote
 (stamp the crash reason only into artifacts carrying no error of
 their own); keep the CLI's captured output in `agent.log` beside the
-artifact; retry a 0-iteration nonzero-exit crash ONCE (completed work
-is never re-run or double-charged); validation via the moulinette's
-own Docker eval (fresh container, pristine checkout); hold-outs via
+artifact; retry ONCE a first attempt that made no progress — no
+loadable artifact, or an unsuccessful one with zero iterations, after
+exit 0 or a signal death (a timeout, a usage error or any artifact
+that records model work is never re-run or double-charged); validation
+via the moulinette's own Docker eval (fresh container, pristine
+checkout); hold-outs via
 `list_instances --repo-pattern "django|requests|scikit-learn|astropy"`.
 Tuning: the 6 example-pool instances; categorize failures (exploration
 waste, no test rerun before submit, patch context drift, budget
