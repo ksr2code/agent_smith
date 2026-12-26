@@ -282,6 +282,11 @@ def test_list_instances_cmd_is_pinned(tmp_path: Path) -> None:
                 "django__django-11099\n"
                 "['django__django-11066', 'sympy__sympy-14711']\n"
                 "requests__requests-2330\n"
+                "scikit-learn__scikit-learn-13703\n"
+                "pydata__xarray-4629\n"
+                "foo\n"
+                "a__b-c\n"
+                "django__django-11066:latest\n"
             ),
             stderr="",
             timed_out=False,
@@ -290,7 +295,12 @@ def test_list_instances_cmd_is_pinned(tmp_path: Path) -> None:
     ids = Grader(grader_dir, run=runner).list_swebench_instances(
         "django|requests"
     )
-    assert ids == ["django__django-11099", "requests__requests-2330"]
+    assert ids == [
+        "django__django-11099",
+        "requests__requests-2330",
+        "scikit-learn__scikit-learn-13703",
+        "pydata__xarray-4629",
+    ]
     cmd, cwd, env, timeout = runner.calls[-1]
     assert cmd == [
         "uv",

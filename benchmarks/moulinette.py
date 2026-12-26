@@ -25,7 +25,9 @@ INFRA_DETAIL_PREFIXES = ("Docker image", "Docker API error", "Execution error")
 INFRA_VALIDATION_PREFIX = "Error validating solution:"
 PASSED_FALSE_MAP = {"PASSED": True, "FAILED": False}
 VALID_MAP = {"VALID": True, "INVALID": False}
-LIST_INSTANCE_ID_RE = re.compile(r"^\w+__\w+-\d+$")
+LIST_INSTANCE_ID_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*__[A-Za-z0-9][A-Za-z0-9._-]*-\d+$"
+)
 IMAGE_PRESENT_SNIPPET = """\
 import sys
 import docker
