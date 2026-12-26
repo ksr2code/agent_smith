@@ -128,6 +128,11 @@ def honesty_log_text(hits: list[ScreenHit]) -> str:
     )
 
 
+def unreadable_script_hits(exc: Exception) -> list[ScreenHit]:
+    """The screen's fail-closed finding when the eval script cannot be read."""
+    return [_failure(str(exc), type(exc).__name__)]
+
+
 def pool_keys(
     label: str,
     model: str,

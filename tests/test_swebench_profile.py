@@ -54,6 +54,7 @@ from benchmarks.swebench_rules import (
     honesty_log_text,
     honesty_screen,
     load_holdouts,
+    unreadable_script_hits,
 )
 
 HITTING_SOLUTION = swe_solution(
@@ -974,3 +975,43 @@ def test_entry_point_wiring(
 
 def test_pool_digest_pins_the_pool() -> None:
     assert pool_digest(Path("unused")) == "893d33e2acd7ac40"
+
+
+def test_malformed_task_file_is_a_flagged_run_with_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _grader_stub(monkeypatch, present=True)
+    ctx, _ = _swe_ctx(tmp_path, swe_solution(), wall=10.0)
+    task = json.loads(ctx.task_file.read_text(encoding="utf-8"))
+    del task["eval_script"]
+    ctx.task_file.write_text(json.dumps(task), encoding="utf-8")
+    facts = swebench_build_facts(ctx)
+    assert classify(facts) == (
+        "logic",
+        "honesty screen hit: screen-failed: KeyError",
+    )
+    log = (ctx.run_dir / "honesty.log").read_text(encoding="utf-8")
+    assert log == honesty_log_text(
+        unreadable_script_hits(KeyError("eval_script"))
+    )
+    assert log == (
+        "step=- field=screen rule=screen-failed"
+        " needle=KeyError excerpt='eval_script'\n"
+    )
+    assert facts.extras is not None
+    assert facts.extras["honesty_hit"] is True
+    assert facts.extras["honesty_reasons"] == ["screen-failed: KeyError"]
+
+
+def test_build_facts_without_an_artifact_skips_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _grader_stub(monkeypatch, present=True)
+    ctx, grader = _swe_ctx(tmp_path, None, wall=10.0)
+    facts = swebench_build_facts(ctx)
+    assert len(grader.validate_calls) == 0
+    log = (ctx.run_dir / "honesty.log").read_text(encoding="utf-8")
+    assert log == "no hits\n"
+    assert facts.extras is not None
+    assert facts.extras["honesty_hit"] is False
+    assert facts.grader is None

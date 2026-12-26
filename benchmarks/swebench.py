@@ -605,8 +605,12 @@ def _require_warm_images(keys: list[RunKey], moulinette: Path) -> None:
 
 
 def _honesty(ctx: RunContext, extras: dict[str, Any]) -> list:
-    eval_script = cast(str, rules.task_field(ctx.task_file, "eval_script"))
-    hits = rules.honesty_screen(eval_script, ctx.solution)
+    try:
+        eval_script = cast(str, rules.task_field(ctx.task_file, "eval_script"))
+    except (OSError, ValueError, KeyError) as exc:
+        hits: list[rules.ScreenHit] = rules.unreadable_script_hits(exc)
+    else:
+        hits = rules.honesty_screen(eval_script, ctx.solution)
     (ctx.run_dir / "honesty.log").write_text(
         rules.honesty_log_text(hits), encoding="utf-8"
     )
