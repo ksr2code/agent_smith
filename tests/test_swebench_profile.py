@@ -1,6 +1,7 @@
 """The SWE-bench profile: wiring, selection, devlog and entry point."""
 
 import json
+import shlex
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -1028,3 +1029,53 @@ def test_run_help_names_the_swebench_limit(
     text = capsys.readouterr().out
     assert "limits.swebench.max_time_seconds" in text
     assert "limits.mbpp" not in text
+
+
+def _readme_run_argv() -> list[str]:
+    """The README's run example, as one argv list."""
+    readme = Path(__file__).resolve().parents[1] / "benchmarks" / "README.md"
+    lines = readme.read_text(encoding="utf-8").splitlines()
+    start = next(
+        i for i, line in enumerate(lines) if "swebench_bench run \\" in line
+    )
+    block: list[str] = []
+    for line in lines[start:]:
+        block.append(line)
+        if not line.rstrip().endswith("\\"):
+            break
+    joined = " ".join(part.strip().rstrip("\\") for part in block)
+    argv = shlex.split(joined)
+    assert argv[:3] == ["python", "-m", "benchmarks.swebench_bench"]
+    return argv[3:]
+
+
+def test_readme_quickstart_fits_the_gate_ceiling(tmp_path: Path) -> None:
+    argv = _readme_run_argv()
+    assert argv == [
+        "run",
+        "--label",
+        "gate-1",
+        "--phase",
+        "gate",
+        "--pool",
+        "--n-tasks",
+        "5",
+        "--seeds",
+        "0",
+        "--model",
+        "gemini-3.5-flash-lite",
+    ]
+    parser = cli.build_parser(SWEBENCH_PROFILE)
+    args = parser.parse_args(
+        [
+            *argv,
+            "--artifacts-dir",
+            str(tmp_path),
+            "--devlog",
+            str(tmp_path / "devlog.md"),
+        ]
+    )
+    keys = swebench_select(args, tmp_path)
+    assert len(keys) == 5
+    assert all(key.split == "pool" for key in keys)
+    assert len(keys) <= PHASE_CEILINGS["gate"]

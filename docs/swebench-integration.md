@@ -50,6 +50,10 @@ tests collected) — the expected shape of an ordinary run.
   naming the failed ping.
 - The grader directory reachable through `MOULINETTE_DIR`; without
   it the module skips, naming the missing directory.
+- A provider key for the probe model `gpt-oss-120b`; the preflight's
+  exit-0 assert needs one set. `models.json` resolves it through the
+  `groq` provider, whose `keys_env` are `GROQ_API_KEY` and
+  `GROQ_API_KEY_2`.
 - Before a cold `run`, ensure free disk space or `warm` the images
   first; `warm` refuses when fewer than 5 GB per image to pull are
   free.

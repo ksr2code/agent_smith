@@ -37,7 +37,8 @@ and `benchmarks/swebench_devlog.md`.
 
     python -m benchmarks.swebench_bench run \
         --label gate-1 --phase gate \
-        --pool --seeds 0 --model <model>
+        --pool --n-tasks 5 --seeds 0 \
+        --model gemini-3.5-flash-lite
 
 The pool is the grader's exam pool, six instances:
 django__django-11066, pydata__xarray-4629,
@@ -83,8 +84,9 @@ refuses with exit 2 before anything runs. Retry starts are charged
 to the phase too: a retried attempt's start counts, and a retry
 that would cross the ceiling is refused and noted in the record
 (`retry_refused` in `result.json`) instead of running.
-`ledger --phase <name>` reports per-phase usage; `--add-manual`
-with `--phase` charges manual runs to that phase.
+`ledger` prints every phase's usage; `--add-manual` with `--phase`
+charges manual runs to that phase; `--phase` with
+`--max-phase-runs` shows a lowered ceiling.
 
 ### Images: warm, cache status
 
@@ -94,8 +96,9 @@ with `--phase` charges manual runs to that phase.
 `warm` dumps each selected instance's task file, cross-checks its
 `docker_image` against the grader's computed name, pulls the
 missing images (pinned to `linux/amd64`) and writes `warm.json`:
-per-image cache status before and after, pull results, the name
-check, and free disk before and after. The 5 GB-per-image disk
+per image, `present` (the cache status after the run), whether it
+was `pulled`, any `error`, and the name check; plus free disk
+before and after. The 5 GB-per-image disk
 check (`--min-free-gb-per-image`) is `warm`'s alone: it reads the
 grader directory's filesystem and refuses with exit 2 when the free
 space cannot cover the pulls. A cold `run` is not refused and does
@@ -138,9 +141,10 @@ run) or `none` — read from the artifact fields only.
 
 A no-progress first attempt — no loadable artifact, or
 `success: false` with `iterations == 0`, on exit 0 or a signal
-death — runs once more; a timeout or a non-zero exit never
-retries. The first attempt's files move to `attempt-1/`, and the
-devlog keeps one row, the second attempt's record.
+death — runs once more; a timeout, a usage error (exit 1 or 2) or
+an unknown exit status never retries. The first attempt's files
+move to `attempt-1/`, and the devlog keeps one row, the second
+attempt's record.
 
 Wall time over the 900 s limit is overtime: the outcome becomes
 `latency` even with a passing artifact.
