@@ -1015,3 +1015,16 @@ def test_build_facts_without_an_artifact_skips_validation(
     assert facts.extras is not None
     assert facts.extras["honesty_hit"] is False
     assert facts.grader is None
+
+
+def test_run_help_names_the_swebench_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("COLUMNS", "80")
+    with pytest.raises(SystemExit) as exc:
+        cli.build_parser(SWEBENCH_PROFILE).parse_args(["run", "--help"])
+    assert exc.value.code == 0
+    text = capsys.readouterr().out
+    assert "limits.swebench.max_time_seconds" in text
+    assert "limits.mbpp" not in text

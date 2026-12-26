@@ -251,7 +251,16 @@ def swebench_add_arguments(parser: ArgumentParser) -> None:
     cli.add_n_tasks(parser)
     parser.set_defaults(n_tasks=None)
     cli.add_agent_arg(parser)
-    cli.add_config(parser)
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help=(
+            "Models config read only for limits.swebench.max_time_seconds, "
+            "the agent kill timeout; the harness never forwards it to "
+            "the agent"
+        ),
+    )
     cli.add_pause(parser)
     cli.add_provider_cooldown(parser)
     cli.add_max_total_runs(parser)
