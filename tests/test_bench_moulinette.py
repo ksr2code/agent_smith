@@ -11,6 +11,7 @@ from benchmarks.moulinette import (
     Grader,
     GraderError,
     GraderNotFound,
+    default_docker_host,
     grader_env,
     moulinette_dir,
     parse_validate_output,
@@ -182,6 +183,21 @@ def test_grader_env_hygiene(tmp_path: Path) -> None:
     with_docker = {**base, "DOCKER_HOST": "tcp://kept:2375"}
     env = grader_env(grader, base=with_docker, runtime_dir=runtime_dir)
     assert env["DOCKER_HOST"] == "tcp://kept:2375"
+
+
+def test_docker_socket_is_preferred_over_podman(tmp_path: Path) -> None:
+    grader = _make_grader(tmp_path / "grader")
+    runtime_dir = tmp_path / "run"
+    podman = runtime_dir / "podman"
+    podman.mkdir(parents=True)
+    (podman / "podman.sock").touch()
+    (runtime_dir / "docker.sock").touch()
+    assert (
+        default_docker_host(runtime_dir) == f"unix://{runtime_dir}/docker.sock"
+    )
+    base = {"PATH": "x"}
+    env = grader_env(grader, base=base, runtime_dir=runtime_dir)
+    assert env["DOCKER_HOST"] == f"unix://{runtime_dir}/docker.sock"
 
 
 @pytest.mark.parametrize(

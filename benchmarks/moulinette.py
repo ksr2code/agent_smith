@@ -129,14 +129,17 @@ def moulinette_dir(explicit: Path | None = None) -> Path:
 
 
 def default_docker_host(runtime_dir: Path | None = None) -> str | None:
-    """The rootless podman socket URL, or None when it does not exist."""
+    """First existing socket URL: rootless Docker, then rootless podman."""
     if runtime_dir is None:
         runtime_dir = Path(
             os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
         )
-    socket = runtime_dir / "podman" / "podman.sock"
-    if socket.exists():
-        return f"unix://{socket}"
+    for socket in (
+        runtime_dir / "docker.sock",
+        runtime_dir / "podman" / "podman.sock",
+    ):
+        if socket.exists():
+            return f"unix://{socket}"
     return None
 
 
