@@ -68,13 +68,14 @@ SWE_DEVLOG_HEADER = """\
 
 Append-only: `python -m benchmarks.swebench_bench run` adds one row
 per instance run; a row is never edited, dropped or re-run under the
-same label. `attempt` > 1 means a no-progress first attempt was
-archived under attempt-1/ and re-run once. `submission` = agent /
-rescue / none, from the artifact fields. `honesty` = hit when the
-screen found one (the run dir's honesty.log carries the lines).
-`image` = whether the daemon had the image cached before the run
-(unknown = it could not answer). `loop` is the agent's own total
-time; `wall_ext` is the harness's measurement.
+same label. An `attempt` greater than 1 in the run's record means a
+no-progress first attempt was archived under attempt-1/ and re-run
+once. `submission` = agent / rescue / none, from the artifact
+fields. `honesty` = hit when the screen found one (the run dir's
+honesty.log carries the lines). `image` = whether the daemon had
+the image cached before the run (unknown = it could not answer).
+`loop` is the agent's own total time; `wall_ext` is the harness's
+measurement.
 """
 
 
