@@ -19,13 +19,14 @@ sandbox = "sandbox.cli:main"
 
 [tool.hatch.build.targets.wheel]
 # The five packages (sandbox, agent, llm, mcp_client, benchmarks
-# T20 — the bench harnesses) and the seven root files (models.py T02
+# T20 — the bench harnesses) and the eight root files (models.py T02
 # verbatim grader contract, solution_io.py T03, contracts.py T07,
 # mcp_tools_swebench.py T10,
 # mcp_tools_mbpp.py T11 — ADR-0010, agent_mbpp.py T19 — the MBPP CLI,
+# agent_swebench.py T24 — the SWE-bench CLI)
 # plus models.json (the CLI's default models config, read next to the
-# module)) are selected with only-include, so the built wheel carries
-# all twelve at their top-level locations. The
+# module) are selected with only-include, so the built wheel carries
+# all thirteen at their top-level locations. The
 # EDITABLE install then exposes them from the REPOSITORY FILES via the
 # .pth path entries it writes — no module is copied into site-packages,
 # so an edit is visible to the next test run with no re-sync. Two dead
@@ -46,6 +47,7 @@ only-include = [
     "mcp_tools_swebench.py",
     "mcp_tools_mbpp.py",
     "agent_mbpp.py",
+    "agent_swebench.py",
     "models.json",
     "contracts.py",
 ]
@@ -64,7 +66,7 @@ disallow_untyped_defs = true
 # benchmarks (T20 bench harnesses); models.py stays out (provenance
 # verbatim copy, excluded from our style surface like the moulinette
 # itself).
-files = ["sandbox", "agent", "llm", "mcp_client", "benchmarks", "solution_io.py", "mcp_tools_swebench.py", "mcp_tools_mbpp.py", "agent_mbpp.py", "contracts.py"]
+files = ["sandbox", "agent", "llm", "mcp_client", "benchmarks", "solution_io.py", "mcp_tools_swebench.py", "mcp_tools_mbpp.py", "agent_mbpp.py", "agent_swebench.py", "contracts.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
