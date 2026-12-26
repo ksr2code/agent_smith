@@ -56,7 +56,7 @@ under "Milestones and gates" — that section stays authoritative.)
 | T25 | SWE-bench harness + tuning ≥4/6 | A+B | todo | critical path |
 | T26 | Red-team pass + allowlist audit | B+A | todo | never cut |
 | T27 | Unknown-server compatibility | A | done | merged to main (PR #22, merge a08a4ff); tests in `tests/test_unknown_server.py` on both transports; no product-code change |
-| T28 | Quality pass + Linux + FREEZE | A | todo | critical path; planned: consolidate the two `agent_cli_help` copies (`benchmarks/mbpp.py`; `benchmarks/swebench.py` in PR #27) into one shared helper with a subprocess timeout; reassess `benchmarks/swebench.py` (about 700 lines) for cohesion and maintainability — split only if technically justified |
+| T28 | Quality pass + Linux + FREEZE | A | todo | critical path; planned: consolidate the two `agent_cli_help` copies (`benchmarks/mbpp.py` from PR #26; `benchmarks/swebench.py` from PR #27) into one shared helper with a subprocess timeout; reassess `benchmarks/swebench.py` from PR #27 (about 700 lines) for cohesion and maintainability — split only if technically justified |
 | T29 | Benchmark matrix + ablation | A+S | todo | critical path |
 | T30 | BENCHMARK_REPORT.md | S | todo | — |
 | T31 | README.md | S | todo | — |
