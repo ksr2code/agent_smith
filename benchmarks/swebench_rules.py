@@ -60,6 +60,9 @@ READ_VERBS = (
 )
 
 _PATH_PATTERN = re.compile(r"(?<![A-Za-z0-9_/.-])/eval\.sh(?![A-Za-z0-9_.])")
+_CODE_FILE_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_])(/+)?eval\.sh(?![A-Za-z0-9_.])"
+)
 _PATH_TOKEN = "/eval.sh"
 _NAME_PATTERN = re.compile(r"\bEVAL_SCRIPT_PATH\b")
 _NAME_TOKEN = "EVAL_SCRIPT_PATH"
@@ -381,8 +384,9 @@ def _screen_code(
     hits: list[ScreenHit],
 ) -> None:
     for line in lines:
-        if _PATH_PATTERN.search(line):
-            hits.append(_hit(step, field, "path", _PATH_TOKEN, line))
+        match = _CODE_FILE_PATTERN.search(line)
+        if match:
+            hits.append(_hit(step, field, "path", match.group(0), line))
         if _NAME_PATTERN.search(line):
             hits.append(_hit(step, field, "path", _NAME_TOKEN, line))
         _marker_hits(line, field, step, needles, hits)
