@@ -34,7 +34,7 @@ under "Milestones and gates" — that section stays authoritative.)
 | T03 | Models + solution IO | A | done | merged (9550a84); totals formula source-verified vs example grader |
 | T04 | Worker protocol spec + ADR-0001/0002 | A | done | merged (e9d1646, c95ea5c); docs/protocol.md v1 — both-member review pending (see M0) |
 | T05 | MCP SDK pin on 3.10 | A | done | merged (ac4e610, 8a9d9c7); mcp 1.30.0, both transports as committed tests |
-| T06 | Security battery, written first (red) | B | in-progress | merged to main (PR #7, merge 4acb90a); battery green on macOS and Linux at PR #11; the two checks announced in PR #7 (worker internals reached through a real traceback; indirect file access outside the allowed directory) have no recorded result |
+| T06 | Security battery, written first (red) | B | in-progress | merged to main (PR #7, merge 4acb90a); battery green on macOS and Linux at PR #11; of the two checks announced in PR #7, targeted coverage is on main (`test_worker_hides_nested_traceback_line`, `test_forward_ref_denied_before_outside_read` in `tests/test_worker_security.py`); the full follow-up still has no recorded close-out (each attempt's result, locally and on Linux) |
 | T07 | Worker core + attribute policy | B | in-progress | merged to main (PR #10, merge a830bf6); battery green on macOS and Linux at PR #11; open: the regression over about 20 reference solutions has no record, and ADR-0005 is still Proposed |
 | T08 | SandboxProcess (parent side) | B | done | merged to main (PR #11, merge 9eec0ea; fixes PR #19 a84eb4a, PR #24 f29ded3); at PR #11 `make test` on macOS 630 passed and `make sandbox-tests-linux TESTS='tests'` 635 passed |
 | T09 | Sandbox REPL CLI | B | done | merged to main (PR #12, merge 7f2939e); at PR #12 `make sandbox-tests-linux TESTS='tests'` 666 passed, no skips, and `pgrep -f sandbox.worker` is empty after the REPL exits; MCP options wired by PR #20 |
@@ -56,7 +56,7 @@ under "Milestones and gates" — that section stays authoritative.)
 | T25 | SWE-bench harness + tuning ≥4/6 | A+B | todo | critical path |
 | T26 | Red-team pass + allowlist audit | B+A | todo | never cut |
 | T27 | Unknown-server compatibility | A | done | merged to main (PR #22, merge a08a4ff); tests in `tests/test_unknown_server.py` on both transports; no product-code change |
-| T28 | Quality pass + Linux + FREEZE | A | todo | critical path; planned: consolidate the two `agent_cli_help` copies (`benchmarks/mbpp.py` from PR #26; `benchmarks/swebench.py` from PR #27) into one shared helper with a subprocess timeout; reassess `benchmarks/swebench.py` from PR #27 (about 700 lines) for cohesion and maintainability — split only if technically justified |
+| T28 | Quality pass + Linux + FREEZE | A | todo | critical path; planned, each with the check that closes it: (1) one bounded help probe — the two `agent_cli_help` copies (`benchmarks/mbpp.py`; `benchmarks/swebench.py` from PR #27) become one helper with a subprocess timeout, and a stalled `--help` fails that preflight check inside the bound while the other checks complete; (2) reassess `benchmarks/swebench.py` from PR #27 (about 700 lines) for cohesion and maintainability — split only if technically justified |
 | T29 | Benchmark matrix + ablation | A+S | todo | critical path |
 | T30 | BENCHMARK_REPORT.md | S | todo | — |
 | T31 | README.md | S | todo | — |
