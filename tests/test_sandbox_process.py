@@ -15,6 +15,7 @@ import pytest
 from contracts import ToolArguments, ToolInfo, ToolReply
 from sandbox import process
 from sandbox.config import load_config
+from sandbox.output import FINAL_ANSWER_CAP, OUTPUT_CAP
 from sandbox.process import SandboxError, SandboxProcess
 
 
@@ -909,3 +910,100 @@ input()
     finally:
         parent.shutdown()
     assert parent._reader is None
+
+
+def test_oversized_final_answer_is_rejected_and_the_worker_recovers() -> None:
+    # An oversized answer must be rejected whole, not stored or truncated.
+    parent = SandboxProcess(load_config(None), [], Mock())
+    deadline = time.monotonic() + 30
+    try:
+        result = parent.execute(
+            f'final_answer("A" * {FINAL_ANSWER_CAP + 1})',
+            task_deadline=deadline,
+        )
+        assert result.status == "error", result.error
+        assert result.error
+        assert result.error.startswith(
+            "ValueError: final answer too large: "
+            f"{FINAL_ANSWER_CAP + 1} characters"
+        )
+        assert result.final_answer is None
+        recovered = parent.execute("print(7)", task_deadline=deadline)
+        assert recovered.status == "ok", recovered.error
+        assert recovered.stdout == "7\n"
+    finally:
+        parent.shutdown()
+
+
+def test_final_answer_at_the_limit_is_accepted() -> None:
+    # An answer of exactly one million characters must arrive unchanged.
+    parent = SandboxProcess(load_config(None), [], Mock())
+    try:
+        result = parent.execute(
+            f'final_answer("A" * {FINAL_ANSWER_CAP})',
+            task_deadline=time.monotonic() + 30,
+        )
+        assert result.status == "final", result.error
+        assert result.final_answer is not None
+        assert len(result.final_answer) == FINAL_ANSWER_CAP
+    finally:
+        parent.shutdown()
+
+
+def test_long_exception_text_is_capped() -> None:
+    # A long error keeps its bytes up to the cap, then the truncation note.
+    parent = SandboxProcess(load_config(None), [], Mock())
+    try:
+        result = parent.execute(
+            'raise ValueError("C" * 50_000)',
+            task_deadline=time.monotonic() + 30,
+        )
+        assert result.status == "error", result.error
+        assert result.error
+        assert len(result.error) == OUTPUT_CAP
+        assert result.error.startswith("ValueError: CCCC")
+        assert "truncated" in result.error
+    finally:
+        parent.shutdown()
+
+
+def test_oversized_result_fields_are_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A result field over its cap must fail validation in the parent.
+    template = """
+import json
+input()
+print('{"v":1,"type":"ready"}', flush=True)
+input()
+result = dict(v=1, type="result", exec_id=1, status="STATUS",
+              stdout="", error=ERROR, final_answer=ANSWER)
+print(json.dumps(result), flush=True)
+"""
+    cases = (
+        (
+            "final",
+            "None",
+            f'"A" * ({FINAL_ANSWER_CAP} + 1)',
+            "invalid final answer",
+        ),
+        (
+            "error",
+            f'"C" * ({OUTPUT_CAP} + 1)',
+            "None",
+            "invalid error description",
+        ),
+    )
+    for status, error, answer, reason in cases:
+        code = template.replace("STATUS", status)
+        code = code.replace("ERROR", error)
+        code = code.replace("ANSWER", answer)
+        with monkeypatch.context() as patch:
+            patch.setattr(process, "_COMMAND", [sys.executable, "-c", code])
+            parent = SandboxProcess(load_config(None), [], Mock())
+            try:
+                with pytest.raises(SandboxError, match=reason):
+                    parent.execute("pass", task_deadline=time.monotonic() + 30)
+                assert parent._proc is None
+            finally:
+                parent.shutdown()

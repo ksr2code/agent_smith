@@ -14,7 +14,7 @@ from typing import Any
 
 from contracts import ToolArguments, ToolDispatcher, ToolInfo, ToolReply
 from models import SandboxConfig
-from sandbox.output import OUTPUT_CAP, capped_output
+from sandbox.output import FINAL_ANSWER_CAP, OUTPUT_CAP, capped_output
 
 _COMMAND = [sys.executable, "-m", "sandbox.worker"]
 _START_TIMEOUT = 10.0
@@ -498,6 +498,10 @@ class SandboxProcess:
                 raise SandboxError("missing final answer")
         elif answer is not None:
             raise SandboxError("unexpected final answer")
+        if isinstance(error, str) and len(error) > OUTPUT_CAP:
+            raise SandboxError("invalid error description")
+        if isinstance(answer, str) and len(answer) > FINAL_ANSWER_CAP:
+            raise SandboxError("invalid final answer")
         if (status == "system_exit") != ("exit_code" in message):
             raise SandboxError("invalid exit code field")
 

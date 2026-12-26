@@ -25,7 +25,7 @@ from sandbox.attributes import (
     compile_checked,
 )
 from sandbox.module_proxy import SafeModuleProxy
-from sandbox.output import OUTPUT_CAP, capped_output
+from sandbox.output import FINAL_ANSWER_CAP, OUTPUT_CAP, capped_output
 from sandbox.security import REMOVED_BUILTINS
 from sandbox.worker_protocol import (
     Execute,
@@ -143,8 +143,14 @@ class FinalAnswerSignal(BaseException):
 def final_answer(answer: str) -> NoReturn:
     """The Worker keeps the first answer if user code catches the signal."""
     global _answer
+    text = str(answer)
+    if len(text) > FINAL_ANSWER_CAP:
+        raise ValueError(
+            f"final answer too large: {len(text)} characters "
+            f"(limit {FINAL_ANSWER_CAP})"
+        )
     if _answer is None:
-        _answer = str(answer)
+        _answer = text
     raise FinalAnswerSignal()
 
 
@@ -276,7 +282,8 @@ def _execute(
         # If the code runs 1 / 0, return the error and accept the next entry.
         except BaseException as exc:  # noqa: BLE001
             result.status = "error"
-            result.error = f"{type(exc).__name__}: {exc}"
+            text = f"{type(exc).__name__}: {exc}"
+            result.error = capped_output(text, len(text))
         finally:
             answer = take_final_answer()
     result.stdout = output.output()
