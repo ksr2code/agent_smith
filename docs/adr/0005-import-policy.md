@@ -24,9 +24,10 @@ datetime.strptime can import _strptime through the caller's import hook.
 Allow _strptime for that reason and apply the same proxy checks to it,
 including denial of sys. CPython's `datetime.strftime` imports `time`
 through the caller's import hook in the same way; allow `time` for that
-reason and apply the same proxy checks to it: it offers no file,
-process or network access, and `time.sleep` is bounded by the parent's
-wall clock. Never allowlist modules that provide unrestricted
+reason and apply the same proxy checks to it: it offers no Python-level
+file, process or network access; changing the system clock through it
+needs a privilege the worker does not have; and `time.sleep` is bounded
+by the parent's wall clock. Never allowlist modules that provide unrestricted
 file access or code execution, including io, codecs, tempfile, pickle and
 shelve.
 
