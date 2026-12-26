@@ -1,0 +1,12 @@
+# Bench report — L
+- Model: m — final check: sandbox — split: train — seeds: 1 — tasks: 1
+- Commit: abc1234def
+- Runs: 1 — pass 1, logic 0, budget 0, latency 0, crash 0, provider 0, infra 0
+- Pass: 1/1 = 100.0% (95% CI 0.207–1.000) — target >=80%: met
+- Pass excluding infra: 1/1 = 100.0% (95% CI 0.207–1.000) — target >=80%: met
+- Wall time (harness, s): median 11.5 | p95 11.5 | max 11.5 — p95 <= 100 s: met
+- Agent time (s): median 9.0 | max 9.0
+- Tokens in: median 120 | mean 120 | max 120 — out: median 40 | mean 40 | max 40
+- Requests: median 4 | max 4 | total 4 — retries 1
+- Final check: 3 checks | 1 rejections in 1 runs | recovered 1 | false rejections 0 | infra failures 0 | median 20.0 ms
+- Grader disagreements: over-claims 0 | under-claims 0

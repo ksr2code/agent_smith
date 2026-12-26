@@ -7,7 +7,7 @@ from typing import Any
 import bench_helpers
 import pytest
 
-from benchmarks import mbpp_bench
+from benchmarks import cli, mbpp, mbpp_bench
 from benchmarks import records as bench_records
 from benchmarks.moulinette import GraderError
 from benchmarks.records import append_event, runs_used, write_record
@@ -55,10 +55,8 @@ def _patch(
     solutions: dict[int, tuple[int, bool, dict[str, Any] | None]]
     | None = None,
 ) -> None:
-    monkeypatch.setattr(mbpp_bench, "Grader", lambda moulinette: fake)
-    monkeypatch.setattr(
-        mbpp_bench, "git_state", lambda repo: ("abc1234def", False)
-    )
+    monkeypatch.setattr(cli, "Grader", lambda moulinette: fake)
+    monkeypatch.setattr(cli, "git_state", lambda repo: ("abc1234def", False))
 
     def capture(cfg: Any) -> Any:
         captured["cfg"] = cfg
@@ -66,7 +64,7 @@ def _patch(
         captured["agent"] = agent
         return agent
 
-    monkeypatch.setattr(mbpp_bench, "agent_command_for", capture)
+    monkeypatch.setattr(cli, "agent_command_for", capture)
 
 
 def _run_argv(root: Path, art: Path, devlog: Path, *extra: str) -> list[str]:
@@ -126,9 +124,7 @@ def test_run_refuses_a_dirty_test_split_with_exit_2(
     captured: dict[str, Any] = {}
     _patch(monkeypatch, _fake_grader(), captured, _all_solutions())
     _set_dummy_key(monkeypatch)
-    monkeypatch.setattr(
-        mbpp_bench, "git_state", lambda repo: ("abc1234def", True)
-    )
+    monkeypatch.setattr(cli, "git_state", lambda repo: ("abc1234def", True))
     argv = _run_argv(root, art, devlog, "--split", "test")
     assert mbpp_bench.main(argv) == 2
     assert "--allow-dirty" in capsys.readouterr().err
@@ -290,7 +286,7 @@ def test_run_interrupt_exits_130_with_a_stderr_note(
     def interrupt(cfg: Any) -> Any:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(mbpp_bench, "agent_command_for", interrupt)
+    monkeypatch.setattr(cli, "agent_command_for", interrupt)
     assert mbpp_bench.main(_run_argv(root, art, devlog)) == 130
     assert "interrupted" in capsys.readouterr().err
     assert not (art / "ledger.jsonl").exists()
@@ -378,12 +374,10 @@ class _DeadDaemon(bench_helpers.FakeGrader):
 def _patch_preflight(
     monkeypatch: pytest.MonkeyPatch, fake: bench_helpers.FakeGrader
 ) -> None:
-    monkeypatch.setattr(mbpp_bench, "Grader", lambda moulinette: fake)
+    monkeypatch.setattr(mbpp, "Grader", lambda moulinette: fake)
+    monkeypatch.setattr(cli, "git_state", lambda repo: ("abc1234def", False))
     monkeypatch.setattr(
-        mbpp_bench, "git_state", lambda repo: ("abc1234def", False)
-    )
-    monkeypatch.setattr(
-        mbpp_bench,
+        mbpp,
         "agent_cli_help",
         lambda repo: (0, "usage: python -m agent_mbpp --final-check ..."),
     )
@@ -533,7 +527,7 @@ def test_preflight_fails_when_models_json_is_unreadable(
     def refuse(repo: Path) -> dict[str, Any]:
         raise OSError("permission denied")
 
-    monkeypatch.setattr(mbpp_bench, "_models_config", refuse)
+    monkeypatch.setattr(cli, "_models_config", refuse)
     code, lines = _preflight(
         capsys, root, art, devlog, "--model", "gemini-3.5-flash-lite"
     )
@@ -553,7 +547,7 @@ def test_preflight_fails_when_the_agent_cli_check_fails(
         monkeypatch,
         bench_helpers.FakeGrader(validate_results={"solution.json": passing}),
     )
-    monkeypatch.setattr(mbpp_bench, "agent_cli_help", lambda repo: (1, ""))
+    monkeypatch.setattr(mbpp, "agent_cli_help", lambda repo: (1, ""))
     code, lines = _preflight(
         capsys, root, art, devlog, "--model", "gemini-3.5-flash-lite"
     )

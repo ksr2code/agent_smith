@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass
+from typing import Any
 
 from benchmarks.moulinette import GraderVerdict, correctness_detail
 from models import SolutionOutput
@@ -27,6 +28,9 @@ class RunFacts:
     grader: GraderVerdict | None
     dump_error: str | None = None
     interrupted: bool = False
+    overtime: bool = False
+    overturned: str | None = None
+    extras: dict[str, Any] | None = None
 
 
 def classify(facts: RunFacts) -> tuple[str, str]:
@@ -37,6 +41,11 @@ def classify(facts: RunFacts) -> tuple[str, str]:
         return ("infra", "interrupted by operator")
     if facts.timed_out:
         return ("latency", "agent killed at the time limit")
+    if facts.overtime:
+        return (
+            "latency",
+            "overtime: wall time exceeded the benchmark time limit",
+        )
     if facts.exit_code not in (0, None):
         return ("crash", f"agent exited with code {facts.exit_code}")
     if facts.solution is None:
@@ -53,6 +62,8 @@ def classify(facts: RunFacts) -> tuple[str, str]:
         return ("infra", "validate did not produce a verdict: " + first_line)
     if grader.infra_detail is not None:
         return ("infra", grader.infra_detail.splitlines()[0])
+    if facts.overturned is not None:
+        return ("logic", facts.overturned)
     if grader.overall:
         return ("pass", "")
     if facts.solution.success:

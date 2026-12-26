@@ -15,6 +15,7 @@ import pytest
 
 from benchmarks import records as bench_records
 from benchmarks import runner as bench_runner
+from benchmarks.mbpp import MBPP_PROFILE
 from benchmarks.moulinette import GraderError, GraderVerdict
 from benchmarks.records import (
     RunKey,
@@ -286,7 +287,7 @@ def test_a_dataset_read_failure_becomes_an_infra_record(
 ) -> None:
     cfg = bench_helpers.make_cfg(tmp_path)
     keys = plan_batch(cfg, [1], 3)
-    real = bench_runner.dataset_digest
+    real = MBPP_PROFILE.dataset_digest
     calls = {"n": 0}
 
     def flaky(moulinette: Path) -> str:
@@ -295,7 +296,7 @@ def test_a_dataset_read_failure_becomes_an_infra_record(
             raise OSError("disk")
         return real(moulinette)
 
-    monkeypatch.setattr(bench_runner, "dataset_digest", flaky)
+    monkeypatch.setattr(MBPP_PROFILE, "dataset_digest", flaky)
     grader = bench_helpers.FakeGrader(
         validate_results={"solution.json": bench_helpers.passing_verdict()}
     )
@@ -998,3 +999,94 @@ def test_a_label_measured_with_the_other_arm_is_reported(
     assert bench_runner.arm_mismatches(cfg) == {"mcp": 2}
     other = bench_helpers.make_cfg(tmp_path, final_check="mcp")
     assert bench_runner.arm_mismatches(other) == {"sandbox": 1}
+
+
+def test_a_raising_classification_becomes_infra_and_the_batch_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: a classification failure on a successful run escaping
+    # run_batch and aborting the batch instead of becoming that run's
+    # infra record.
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [1], 2)
+    grader = bench_helpers.FakeGrader(
+        validate_results={"solution.json": bench_helpers.passing_verdict()}
+    )
+    agent = bench_helpers.make_fake_agent(
+        solutions={
+            key.task_id: (
+                0,
+                False,
+                bench_helpers.solution_dict(
+                    success=True, task_id=str(key.task_id)
+                ),
+            )
+            for key in keys
+        }
+    )
+    real = bench_runner.classify
+
+    def raising(facts: bench_runner.RunFacts) -> tuple[str, str]:
+        if facts.interrupted:
+            return real(facts)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(bench_runner, "classify", raising)
+    result = run_batch(
+        cfg, keys, grader=grader, agent=agent, sleep=lambda _s: None
+    )
+    assert result.exit_code == 1
+    assert [record.outcome for record in result.records] == ["infra", "infra"]
+    for key in keys:
+        run_dir = key.dir_under(cfg.artifacts_dir)
+        record = load_record(run_dir / "result.json")
+        assert record.outcome == "infra"
+        assert record.detail == "harness error: RuntimeError: boom"
+    events = [
+        json.loads(line)
+        for line in cfg.ledger_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [event["event"] for event in events] == [
+        "start",
+        "finish",
+        "start",
+        "finish",
+    ]
+    starts = [event for event in events if event["event"] == "start"]
+    finishes = [event for event in events if event["event"] == "finish"]
+    assert [event["run_id"] for event in starts] == [
+        key.run_id for key in keys
+    ]
+    assert [event["run_id"] for event in finishes] == [
+        key.run_id for key in keys
+    ]
+
+
+def test_a_raising_classification_on_an_interrupt_still_records_and_reraises(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: a classification failure inside an interrupt handler
+    # escaping run_one after the ledger start, leaving the run
+    # budget-charged with no result.json.
+    cfg = bench_helpers.make_cfg(tmp_path)
+    keys = plan_batch(cfg, [1], 6)
+    agent = bench_helpers.make_fake_agent(errors={11: KeyboardInterrupt()})
+
+    def raising(facts: bench_runner.RunFacts) -> tuple[str, str]:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(bench_runner, "classify", raising)
+    with pytest.raises(KeyboardInterrupt):
+        run_batch(cfg, keys, grader=bench_helpers.FakeGrader(), agent=agent)
+    record = load_record(keys[0].dir_under(cfg.artifacts_dir) / "result.json")
+    assert record.outcome == "infra"
+    assert record.detail == "harness error: RuntimeError: boom"
+    events = [
+        json.loads(line)
+        for line in cfg.ledger_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [event["event"] for event in events] == ["start", "finish"]
+    assert events[0]["run_id"] == record.run_id
+    assert events[1]["run_id"] == record.run_id

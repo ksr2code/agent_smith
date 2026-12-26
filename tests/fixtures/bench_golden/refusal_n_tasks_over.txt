@@ -1,0 +1,1 @@
+error: --n-tasks must be between 1 and 6 for split train, got 99

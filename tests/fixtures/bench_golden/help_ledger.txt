@@ -1,0 +1,16 @@
+usage: benchmarks.mbpp_bench ledger [-h] [--moulinette-dir MOULINETTE_DIR]
+                                    [--artifacts-dir ARTIFACTS_DIR]
+                                    [--devlog DEVLOG]
+                                    [--add-manual ADD_MANUAL] [--note NOTE]
+                                    [--max-total-runs MAX_TOTAL_RUNS]
+
+options:
+  -h, --help            show this help message and exit
+  --moulinette-dir MOULINETTE_DIR
+                        Grader dir (default: $MOULINETTE_DIR or ../moulinette)
+  --artifacts-dir ARTIFACTS_DIR
+                        Where run records and the ledger live
+  --devlog DEVLOG       The append-only devlog file
+  --add-manual ADD_MANUAL
+  --note NOTE
+  --max-total-runs MAX_TOTAL_RUNS

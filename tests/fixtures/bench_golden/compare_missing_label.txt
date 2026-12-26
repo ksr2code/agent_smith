@@ -1,0 +1,12 @@
+# Bench comparison — A vs missing-label
+WARNING: Arms: model identical — no; split identical — no
+- Pairs: 0 (unmatched: A 4, B 0; duplicate keys dropped: A 0, B 0) — both pass 0 | only A 0 | only B 0 | neither 0
+- Median input tokens: A 0 | B 0
+- Median requests: A 0 | B 0
+- Median wall (s): A 0.0 | B 0.0
+- Median final check (ms): A 0.0 | B 0.0
+- Final check A: rejections 0 in 0 runs | recovered 0 | false rejections not evaluated
+- Final check B: rejections 0 in 0 runs | recovered 0 | false rejections not evaluated
+
+| seed | task | A | missing-label |
+| --- | --- | --- | --- |
