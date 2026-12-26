@@ -420,7 +420,7 @@ def _free_gb(path: Path) -> float:
 def _warm_ids(args: Namespace, moulinette: Path) -> list[str]:
     """The warm selection: explicit ids, hold-outs, or the pool."""
     if args.instances:
-        return list(args.instances)
+        return list(dict.fromkeys(args.instances))
     if args.holdouts:
         return _holdout_ids(args, moulinette)
     return list(rules.SWEBENCH_POOL)
@@ -434,7 +434,13 @@ def _warm_dump_images(
     for instance_id in ids:
         path = artifacts / "warm" / f"task-{instance_id}.json"
         grader.dump("swebench", instance_id, path)
-        images[instance_id] = cast(str, rules.task_field(path, "docker_image"))
+        try:
+            image = rules.task_field(path, "docker_image")
+        except (OSError, ValueError, KeyError) as exc:
+            raise ValueError(
+                f"task file for {instance_id} has no docker_image: {exc}"
+            ) from exc
+        images[instance_id] = cast(str, image)
     return images
 
 
