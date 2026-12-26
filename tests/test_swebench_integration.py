@@ -32,6 +32,7 @@ except (GraderError, OSError) as exc:
         f"docker daemon: SDK ping failed: {exc}", allow_module_level=True
     )
 
+from benchmarks.records import load_record
 from benchmarks.swebench import DEFAULT_REPO_PATTERN
 from benchmarks.swebench_bench import main
 from benchmarks.swebench_rules import (
@@ -158,4 +159,9 @@ def test_cold_start_in_docker_mode_needs_t22(
     assert artifact.is_file(), (
         f"run exited {code} without {artifact}:\n"
         f"{captured.out}\n{captured.err}"
+    )
+    record = load_record(artifact)
+    assert code in (0, 1) and record.outcome not in ("crash", "infra"), (
+        f"run exited {code}, outcome {record.outcome} "
+        f"({record.detail}):\n{captured.out}\n{captured.err}"
     )

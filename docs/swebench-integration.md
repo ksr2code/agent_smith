@@ -18,9 +18,11 @@ runs stay daemon-free and network-free.
    line — the text the harness maps to `infra` — and pulls no image.
    This probe makes no model call and downloads nothing.
 3. The cold-start probe: one docker-mode CLI run over a pool task
-   leaves the run's artifact (`result.json`) in place. This probe
-   makes a real model call and pulls a real image after the disk
-   check.
+   records a run whose outcome shows a working docker-mode pipeline.
+   The `run` verb itself performs no harness disk check and no
+   harness pull: a cold image is recorded (`image_cached` false) and
+   the agent's own missing-image pull downloads it; the 5 GB per
+   image check and the harness pull belong to `warm`.
 
 ## How to run it
 
@@ -48,6 +50,9 @@ tests collected) — the expected shape of an ordinary run.
   naming the failed ping.
 - The grader directory reachable through `MOULINETTE_DIR`; without
   it the module skips, naming the missing directory.
+- Before a cold `run`, ensure free disk space or `warm` the images
+  first; `warm` refuses when fewer than 5 GB per image to pull are
+  free.
 
 ## The cold-start gate
 
