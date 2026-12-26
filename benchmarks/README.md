@@ -80,9 +80,10 @@ Flags:
 | rehearsal | 10 |
 
 A batch that would push its phase's ledger count past the ceiling
-refuses with exit 2 before anything runs. Retry starts are charged
-to the phase too: a retried attempt's start counts, and a retry
-that would cross the ceiling is refused and noted in the record
+refuses with exit 2 before anything runs. A retried attempt's start
+counts against the run cap and the phase, and a retry starts only
+when both still have room for the first attempts the batch already
+admitted; otherwise it is refused and noted in the record
 (`retry_refused` in `result.json`) instead of running.
 `ledger` prints every phase's usage; `--add-manual` with `--phase`
 charges manual runs to that phase; `--phase` with
@@ -142,9 +143,10 @@ run) or `none` — read from the artifact fields only.
 A no-progress first attempt — no loadable artifact, or
 `success: false` with `iterations == 0`, on exit 0 or a signal
 death — runs once more; a timeout, a usage error (exit 1 or 2) or
-an unknown exit status never retries. The first attempt's files
-move to `attempt-1/`, and the devlog keeps one row, the second
-attempt's record.
+an unknown exit status never retries, and an artifact recording
+any model iteration is never re-run, even when it failed. The
+first attempt's files move to `attempt-1/`, and the devlog keeps
+one row, the second attempt's record.
 
 Wall time over the 900 s limit is overtime: the outcome becomes
 `latency` even with a passing artifact.

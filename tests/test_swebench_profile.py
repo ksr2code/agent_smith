@@ -1079,3 +1079,72 @@ def test_readme_quickstart_fits_the_gate_ceiling(tmp_path: Path) -> None:
     assert len(keys) == 5
     assert all(key.split == "pool" for key in keys)
     assert len(keys) <= PHASE_CEILINGS["gate"]
+
+
+def test_first_attempt_with_paid_work_is_never_rerun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _grader_stub(monkeypatch, present=True)
+    cfg = bench_helpers.make_cfg(
+        tmp_path,
+        benchmark="swebench",
+        agent_module="agent_swebench",
+        phase="gate",
+    )
+    key = RunKey("L", "pool", 1, "sympy__sympy-14711", cfg.model)
+    calls: list[str] = []
+    spent = swe_solution(success=False, iterations=3)
+
+    class _Grader:
+        def dump(self, benchmark: str, task_id: Any, output: Path) -> None:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(
+                json.dumps(
+                    {
+                        "instance_id": str(task_id),
+                        "eval_script": SWE_TASK_EVAL_SCRIPT,
+                        "docker_image": grader_image_name(str(task_id)),
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        def validate(
+            self,
+            benchmark: str,
+            task_file: Path,
+            solution_file: Path,
+            *,
+            skip_metrics: bool = False,
+            log_to: Path | None = None,
+        ) -> Any:
+            if log_to is not None:
+                log_to.parent.mkdir(parents=True, exist_ok=True)
+                log_to.write_text(
+                    "$ validate swebench\nOverall: FAILED\n",
+                    encoding="utf-8",
+                )
+            return bench_helpers.failing_verdict()
+
+    def agent(
+        key: RunKey, task_file: Path, solution_file: Path, run_dir: Path
+    ) -> AgentOutcome:
+        calls.append(key.task_id)
+        solution_file.write_text(spent.model_dump_json(), encoding="utf-8")
+        return AgentOutcome(0, False, 10.0)
+
+    record = run_one(
+        cfg,
+        key,
+        grader=_Grader(),
+        agent=agent,
+        commit="abc1234def",
+        dirty=False,
+        limits={"max_time_seconds": 900.0},
+    )
+    assert calls == [key.task_id]
+    run_dir = key.dir_under(cfg.artifacts_dir)
+    assert not (run_dir / "attempt-1").exists()
+    assert record.extras is not None
+    assert "attempt" not in record.extras
+    assert "retry_refused" not in record.extras

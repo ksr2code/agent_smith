@@ -264,6 +264,7 @@ def run_one(
     commit: str,
     dirty: bool,
     limits: dict[str, float] | None = None,
+    reserve: int = 0,
 ) -> RunRecord:
     run_dir = key.dir_under(cfg.artifacts_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -350,7 +351,7 @@ def run_one(
                 outcome, detail = "infra", _harness_detail(exc)
                 break
             if profile.retry(ctx, facts) and attempt < profile.max_attempts:
-                refusal = _phase_refusal(cfg)
+                refusal = _retry_refusal(cfg, reserve)
                 if refusal is not None:
                     break
                 append_event(
@@ -538,18 +539,27 @@ def _archive_attempt(run_dir: Path, attempt: int) -> None:
         entry.rename(target / entry.name)
 
 
-def _phase_refusal(cfg: BenchConfig) -> str | None:
-    """Why a retry would cross the phase ceiling, or None when allowed."""
+def _retry_refusal(cfg: BenchConfig, reserve: int = 0) -> str | None:
+    """Why a retry would cross a ceiling, or None when it may start."""
+    used = runs_used(cfg.ledger_path)
+    planned = 1 + reserve
+    if used + planned > cfg.max_total_runs:
+        remaining = max(0, cfg.max_total_runs - used)
+        return (
+            f"retry refused: run cap: {used} used + {planned} planned "
+            f"> {cfg.max_total_runs} max (remaining {remaining})"
+        )
     if cfg.phase is None:
         return None
     ceiling = (cfg.phase_ceilings or {}).get(cfg.phase)
     if ceiling is None:
         return None
-    used = runs_used(cfg.ledger_path, phase=cfg.phase)
-    if used + 1 > ceiling:
+    used_phase = runs_used(cfg.ledger_path, phase=cfg.phase)
+    if used_phase + planned > ceiling:
+        remaining = max(0, ceiling - used_phase)
         return (
-            f"retry refused: phase {cfg.phase}: {used} used + 1 planned "
-            f"> {ceiling} max (remaining {ceiling - used})"
+            f"retry refused: phase {cfg.phase}: {used_phase} used + "
+            f"{planned} planned > {ceiling} max (remaining {remaining})"
         )
     return None
 
@@ -606,6 +616,13 @@ def run_batch(
             # finished this key while earlier runs of this batch were going
             if (key.dir_under(cfg.artifacts_dir) / "result.json").is_file():
                 continue
+            reserve = sum(
+                1
+                for later in pending[index + 1 :]
+                if not (
+                    later.dir_under(cfg.artifacts_dir) / "result.json"
+                ).is_file()
+            )
             record = run_one(
                 cfg,
                 key,
@@ -614,6 +631,7 @@ def run_batch(
                 commit=commit,
                 dirty=dirty,
                 limits=limits,
+                reserve=reserve,
             )
             records.append(record)
             if on_record is not None:
