@@ -1,12 +1,16 @@
 """Manage short-lived SWE-bench containers from the host agent."""
 
+import atexit
 import os
 import re
+import signal
 import subprocess
 import sys
-from collections.abc import Sequence
+import time
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import FrameType
 
 from models import SWEBenchTaskInput
 
@@ -143,3 +147,45 @@ def start_instance_container(
         raise RuntimeError("Docker returned an invalid container ID")
     _OWNED[container_id] = os.getpid()
     return Container(id=container_id, name=container_name)
+
+
+@atexit.register
+def _cleanup() -> None:
+    """Clean up this process's remaining containers on normal exit.
+
+    During a normal run, Container.remove() explicitly removes one container.
+    SIGTERM cleanup is handled separately by the signal handler.
+    SIGKILL cleanup relies on the container timer and Docker's --rm.
+    """
+    pid = os.getpid()
+    # Make a list of the container IDs and process IDs in _OWNED.
+    # After removing a container, _remove() deletes its entry from _OWNED.
+    # The loop can keep going because it reads the list.
+    for cid, owner_pid in list(_OWNED.items()):
+        if owner_pid == pid:
+            _remove(cid, timeout=5)
+
+
+def install_sigterm_handler(containers: Iterable[Container]) -> None:
+    """Remove the supplied containers when the main process gets SIGTERM."""
+    boxes = tuple(containers)
+
+    def terminate(signum: int, frame: FrameType | None) -> None:
+        # Ignore repeated SIGTERM while cleanup is running.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        # After 5 s, the alarm exits the Agent Smith main process.
+        # Any remaining container exits on its own timer, then --rm removes it.
+        signal.signal(signal.SIGALRM, lambda *_: os._exit(0))
+        signal.alarm(5)
+        deadline = time.monotonic() + 4
+        try:
+            for box in boxes:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if _OWNED.get(box.id) == os.getpid():
+                    _remove(box.id, timeout=min(remaining, 2))
+        finally:
+            os._exit(0)
+
+    signal.signal(signal.SIGTERM, terminate)
