@@ -34,11 +34,12 @@ point `MOULINETTE_DIR` (or `--moulinette-dir`) at it:
 git clone <moulinette-url> ../moulinette && (cd ../moulinette && uv sync)
 ```
 
-`validate` needs a Docker-compatible daemon. On Fedora with rootless
-podman: `systemctl --user enable --now podman.socket` and export
-`DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock` (the bench
-harness sets this itself when the socket exists and the variable is
-unset).
+`validate` needs a Docker-compatible daemon. Export `DOCKER_HOST`
+yourself for anything else; when it is unset, the bench harness uses
+`$XDG_RUNTIME_DIR/docker.sock` (rootless Docker) or
+`$XDG_RUNTIME_DIR/podman/podman.sock` (rootless podman), whichever
+exists first — enable one with e.g. `systemctl --user enable --now
+docker` or `podman.socket`.
 
 ## Benchmarks (MBPP)
 
