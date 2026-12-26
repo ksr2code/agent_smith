@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from argparse import _SubParsersAction
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -83,6 +84,16 @@ def main(argv: list[str] | None, profile: "BenchProfile") -> int:
         return 130
 
 
+def retry_refusals(records: Sequence[RunRecord]) -> list[tuple[str, str]]:
+    """(run_id, refusal message) of every record whose retry was refused."""
+    pairs: list[tuple[str, str]] = []
+    for record in records:
+        message = (record.extras or {}).get("retry_refused")
+        if message is not None:
+            pairs.append((record.run_id, str(message)))
+    return pairs
+
+
 def _cmd_run(args: argparse.Namespace, profile: "BenchProfile") -> int:
     repo = repo_root()
     moulinette = moulinette_dir(args.moulinette_dir)
@@ -156,6 +167,8 @@ def _cmd_run(args: argparse.Namespace, profile: "BenchProfile") -> int:
         limits=limits,
         on_record=lambda record: print(_run_line(record), flush=True),
     )
+    for run_id, message in retry_refusals(result.records):
+        print(f"warning: {run_id}: {message}", file=sys.stderr)
     for stored, count in sorted(arm_mismatches(cfg).items()):
         print(
             f"warning: {count} completed run(s) under label "

@@ -7,6 +7,7 @@ from typing import Any
 import bench_helpers
 import pytest
 
+from benchmarks import cli
 from benchmarks.mbpp import MBPP_PROFILE, mbpp_build_facts
 from benchmarks.records import RunKey, append_event, load_record
 from benchmarks.runner import AgentOutcome, plan_batch, run_batch, run_one
@@ -220,3 +221,19 @@ def test_interrupt_during_attempt_two_stops_the_loop(
     assert events[3]["attempt"] == 2
     assert events[3]["outcome"] == "infra"
     assert not (keys[1].dir_under(cfg.artifacts_dir) / "result.json").is_file()
+
+
+def test_retry_refusals_pairs_the_refused_records() -> None:
+    refusal = "retry refused: phase gate: 1 used + 1 planned > 1 max"
+    refused = bench_helpers.make_record(extras={"retry_refused": refusal})
+    assert cli.retry_refusals([refused]) == [(refused.run_id, refusal)]
+    assert cli.retry_refusals([bench_helpers.make_record()]) == []
+    assert cli.retry_refusals([bench_helpers.make_record(extras={})]) == []
+    retried = bench_helpers.make_record(extras={"attempt": 2})
+    assert cli.retry_refusals([retried]) == []
+    mixed = [
+        bench_helpers.make_record(),
+        refused,
+        bench_helpers.make_record(extras={}),
+    ]
+    assert cli.retry_refusals(mixed) == [(refused.run_id, refusal)]
