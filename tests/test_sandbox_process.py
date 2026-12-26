@@ -1007,3 +1007,79 @@ print(json.dumps(result), flush=True)
                 assert parent._proc is None
             finally:
                 parent.shutdown()
+
+
+def test_long_exit_code_text_is_capped() -> None:
+    # A long exit code keeps its bytes up to the cap, then the note.
+    parent = SandboxProcess(load_config(None), [], Mock())
+    try:
+        with pytest.raises(SystemExit) as caught:
+            parent.execute(
+                'raise SystemExit("X" * 50_000)',
+                task_deadline=time.monotonic() + 30,
+            )
+        code = caught.value.code
+        assert isinstance(code, str)
+        assert len(code) == OUTPUT_CAP
+        assert code.startswith("XXXX")
+        assert "truncated" in code
+    finally:
+        parent.shutdown()
+
+
+def test_huge_exit_code_int_is_bounded() -> None:
+    # A huge integer exit code is described, not sent in full.
+    parent = SandboxProcess(load_config(None), [], Mock())
+    try:
+        with pytest.raises(SystemExit) as caught:
+            parent.execute(
+                "raise SystemExit(10 ** 5000)",
+                task_deadline=time.monotonic() + 30,
+            )
+        assert caught.value.code == (
+            f"<exit code with {(10**5000).bit_length()} bits>"
+        )
+    finally:
+        parent.shutdown()
+
+
+def test_oversized_exit_code_in_a_worker_message_is_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A forged exit code over the cap must fail validation in the parent.
+    code = """
+import json
+input()
+print('{"v":1,"type":"ready"}', flush=True)
+input()
+result = dict(v=1, type="result", exec_id=1, status="system_exit",
+              stdout="", error=None, final_answer=None,
+              exit_code="E" * (CAP + 1))
+print(json.dumps(result), flush=True)
+""".replace("CAP", str(OUTPUT_CAP))
+    monkeypatch.setattr(process, "_COMMAND", [sys.executable, "-c", code])
+    parent = SandboxProcess(load_config(None), [], Mock())
+    try:
+        with pytest.raises(SandboxError, match="invalid exit code"):
+            parent.execute("pass", task_deadline=time.monotonic() + 30)
+        assert parent._proc is None
+    finally:
+        parent.shutdown()
+
+
+def test_first_answer_survives_an_oversized_second_call() -> None:
+    # The first answer wins even when a later answer is oversized.
+    parent = SandboxProcess(load_config(None), [], Mock())
+    try:
+        code = f"""
+try:
+    final_answer("first")
+except BaseException:
+    pass
+final_answer("A" * {FINAL_ANSWER_CAP + 1})
+"""
+        result = parent.execute(code, task_deadline=time.monotonic() + 30)
+        assert result.status == "final", result.error
+        assert result.final_answer == "first"
+    finally:
+        parent.shutdown()

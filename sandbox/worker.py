@@ -274,11 +274,21 @@ def _execute(
             result.status = "keyboard_interrupt"
         except SystemExit as exc:
             result.status = "system_exit"
-            result.exit_code = (
-                exc.code
-                if isinstance(exc.code, (int, str, type(None)))
-                else str(exc.code)
-            )
+            raw = exc.code
+            # Keep the reported code small: cap text, describe huge ints.
+            if isinstance(raw, str):
+                result.exit_code = capped_output(raw, len(raw))
+            elif (
+                isinstance(raw, int)
+                and not isinstance(raw, bool)
+                and not -(2**63) <= raw < 2**64
+            ):
+                result.exit_code = f"<exit code with {raw.bit_length()} bits>"
+            elif isinstance(raw, (int, str, type(None))):
+                result.exit_code = raw
+            else:
+                text = str(raw)
+                result.exit_code = capped_output(text, len(text))
         # If the code runs 1 / 0, return the error and accept the next entry.
         except BaseException as exc:  # noqa: BLE001
             result.status = "error"

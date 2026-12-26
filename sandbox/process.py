@@ -511,6 +511,8 @@ class SandboxProcess:
             exit_code = message["exit_code"]
             if type(exit_code) not in (int, str, type(None)):
                 raise SandboxError("invalid exit code")
+            if isinstance(exit_code, str) and len(exit_code) > OUTPUT_CAP:
+                raise SandboxError("invalid exit code")
             interrupt = SystemExit(exit_code)
         else:
             return ExecutionResult(status, stdout, error, answer)
