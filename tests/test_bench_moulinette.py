@@ -1,6 +1,9 @@
 """Grader access: dir resolution, env hygiene, validate parsing, commands."""
 
+import shutil
 import socket
+import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -384,11 +387,26 @@ def test_grader_validate_never_raises_on_task_failure(tmp_path: Path) -> None:
     ]
 
 
+_SOCKET_TEMP_DIRS: list[Path] = []
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _remove_socket_temp_dirs() -> Iterator[None]:
+    """Remove the private socket directories when the module ends."""
+    yield
+    for directory in _SOCKET_TEMP_DIRS:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
 def _make_socket(path: Path) -> None:
     """Create a Unix socket file at path that outlives the bind."""
+    real = Path(tempfile.mkdtemp(prefix="sock-"))
+    _SOCKET_TEMP_DIRS.append(real)
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.bind(str(path))
+    sock.bind(str(real / path.name))
     sock.close()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(real / path.name)
 
 
 def test_a_regular_file_named_docker_sock_does_not_shadow_podman(
