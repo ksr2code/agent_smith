@@ -248,7 +248,8 @@ def test_default_import_rules(config: SandboxConfig) -> None:
     # Catches: missing, extra or duplicate import rules.
     # The subject (p. 16) specifies 16 top-level modules and 4 wildcards.
     # The team added _strptime so datetime.strptime can parse date strings.
-    expected = {*DEFAULT_ROOTS, *WILDCARDS, "_strptime"}
+    # The team added time because datetime.strftime loads it to format dates.
+    expected = {*DEFAULT_ROOTS, *WILDCARDS, "_strptime", "time"}
     assert set(config.authorized_imports) == expected
     assert len(config.authorized_imports) == len(expected)
 
@@ -366,6 +367,21 @@ print(datetime.strptime("2026-12-17", "%Y-%m-%d").year)
     result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
     assert result.status == "ok", result.error
     assert result.stdout == "2026\n"
+
+
+def test_strftime_compatibility(sandbox: SandboxProcess) -> None:
+    # Catches: date formatting failing when Python loads time.
+    code = """
+from datetime import date
+d = date(2026, 1, 1)
+print(d.strftime("%Y-%m-%d"))
+print(f"{d:%Y}")
+print(format(d, "%d.%m.%Y"))
+print("{:%Y}".format(d))
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.status == "ok", result.error
+    assert result.stdout == "2026-01-01\n2026\n01.01.2026\n2026\n"
 
 
 # --- Worker imports - allowed and denied examples ------------------------
@@ -1469,7 +1485,7 @@ def test_format_denied_dunder_width(sandbox: SandboxProcess) -> None:
 # --- Public exports of allowed modules ----------------------------------
 
 
-@pytest.mark.parametrize("module", (*DEFAULT_ROOTS, "_strptime"))
+@pytest.mark.parametrize("module", (*DEFAULT_ROOTS, "_strptime", "time"))
 def test_public_module_exports(sandbox: SandboxProcess, module: str) -> None:
     # Catches: a module exposing a blocked name or module.
     # ❌ blocked exports
@@ -1569,3 +1585,42 @@ print(root.__name__)
 # sandbox: exit the context manager, even if an assertion failed
 #   +----> process.shutdown() ----------------> exit
 #   +----> verify no tool calls
+
+
+def test_time_import_is_allowed(sandbox: SandboxProcess) -> None:
+    # Catches: blocking the module that CPython loads to format dates.
+    result = sandbox.execute(
+        "import time\nprint(type(time.sleep).__name__)",
+        task_deadline=time.monotonic() + 30,
+    )
+    assert result.status == "ok", result.error
+    assert result.stdout == "builtin_function_or_method\n"
+
+
+def test_time_sleep_ends_at_the_execution_timeout(
+    config: SandboxConfig,
+) -> None:
+    # Catches: time.sleep outliving the parent's wall-clock limit.
+    # The protocol adds 5 seconds of grace to the 1-second limit.
+    limited = config.model_copy(update={"max_execution_time_seconds": 1})
+    with _running_sandbox(limited) as process:
+        deadline = time.monotonic() + 30
+        result = process.execute(
+            'import time\nprint("before", flush=True)\ntime.sleep(30)',
+            task_deadline=deadline,
+        )
+        assert result.status == "timeout", result.error
+        assert result.stdout == "before\n"
+        assert result.error and "execution timed out" in result.error
+
+        recovered = process.execute("print(7)", task_deadline=deadline)
+        assert recovered.status == "ok", recovered.error
+        assert recovered.stdout == "7\n"
+
+
+def test_time_private_names_are_denied(sandbox: SandboxProcess) -> None:
+    # Catches: a computed private name slipping through on time.
+    code = 'import time\nprint(getattr(time, "_" + "_name_", "fallback"))'
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.status == "error", result
+    assert result.error and "attribute access denied" in result.error
