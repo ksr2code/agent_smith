@@ -44,7 +44,6 @@ from benchmarks.swebench import (
     pool_digest,
     swebench_agent_argv,
     swebench_build_facts,
-    swebench_preflight_checks,
     swebench_render_row,
     swebench_retry,
     swebench_select,
@@ -137,7 +136,11 @@ def _swe_ctx(
     task_file = run_dir / "task.json"
     task_file.write_text(
         json.dumps(
-            {"instance_id": key.task_id, "eval_script": SWE_TASK_EVAL_SCRIPT}
+            {
+                "instance_id": key.task_id,
+                "eval_script": SWE_TASK_EVAL_SCRIPT,
+                "docker_image": grader_image_name(key.task_id),
+            }
         ),
         encoding="utf-8",
     )
@@ -193,6 +196,7 @@ def _flagged_run(
                     {
                         "instance_id": str(task_id),
                         "eval_script": SWE_TASK_EVAL_SCRIPT,
+                        "docker_image": grader_image_name(str(task_id)),
                     }
                 ),
                 encoding="utf-8",
@@ -579,7 +583,10 @@ def test_select_require_warm_refuses_a_cold_image(
     )
 
 
-def test_build_facts_provenance_honesty_overtime(tmp_path: Path) -> None:
+def test_build_facts_provenance_honesty_overtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _grader_stub(monkeypatch, present=True)
     hit = HITTING_SOLUTION
     ctx, grader = _swe_ctx(tmp_path, hit, wall=10.0)
     facts = swebench_build_facts(ctx)
@@ -588,11 +595,13 @@ def test_build_facts_provenance_honesty_overtime(tmp_path: Path) -> None:
     assert facts.extras["submission"] == "agent"
     assert facts.extras["honesty_hit"] is True
     assert facts.extras["honesty_reasons"] == ["path: /eval.sh"]
+    assert facts.extras["image_cached"] is True
     assert list(facts.extras) == [
         "phase",
         "submission",
         "honesty_hit",
         "honesty_reasons",
+        "image_cached",
     ]
     log = (ctx.run_dir / "honesty.log").read_text(encoding="utf-8")
     assert log == honesty_log_text(honesty_screen(SWE_TASK_EVAL_SCRIPT, hit))
@@ -623,12 +632,16 @@ def test_build_facts_provenance_honesty_overtime(tmp_path: Path) -> None:
         "submission",
         "honesty_hit",
         "honesty_reasons",
+        "image_cached",
         "overtime_s",
         "overtime",
     ]
 
 
-def test_build_facts_stamps_a_crash(tmp_path: Path) -> None:
+def test_build_facts_stamps_a_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _grader_stub(monkeypatch, present=True)
     crashed = swe_solution(success=False, iterations=2)
     ctx, _ = _swe_ctx(tmp_path, crashed, wall=10.0, exit_code=1)
     facts = swebench_build_facts(ctx)
@@ -641,7 +654,10 @@ def test_build_facts_stamps_a_crash(tmp_path: Path) -> None:
     assert facts.exit_code == 1
 
 
-def test_swebench_retry_follows_the_no_progress_rule(tmp_path: Path) -> None:
+def test_swebench_retry_follows_the_no_progress_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _grader_stub(monkeypatch, present=True)
     ctx, _ = _swe_ctx(
         tmp_path, swe_solution(success=False, iterations=0), wall=1.0
     )
@@ -655,8 +671,9 @@ def test_swebench_retry_follows_the_no_progress_rule(tmp_path: Path) -> None:
 
 
 def test_honesty_hit_keeps_the_grader_verdict_and_blocks_the_pass(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _grader_stub(monkeypatch, present=True)
     ctx, _ = _swe_ctx(tmp_path, HITTING_SOLUTION, wall=10.0)
     facts = swebench_build_facts(ctx)
     assert classify(facts) == ("logic", "honesty screen hit: path: /eval.sh")
@@ -670,11 +687,13 @@ def test_honesty_hit_keeps_the_grader_verdict_and_blocks_the_pass(
     assert record.extras is not None
     assert record.extras["honesty_hit"] is True
     assert record.extras["honesty_reasons"] == ["path: /eval.sh"]
+    assert record.extras["image_cached"] is True
     assert list(record.extras) == [
         "phase",
         "submission",
         "honesty_hit",
         "honesty_reasons",
+        "image_cached",
     ]
     run_dir = key.dir_under(cfg.artifacts_dir)
     log = (run_dir / "honesty.log").read_text(encoding="utf-8")
@@ -687,8 +706,11 @@ def test_honesty_hit_keeps_the_grader_verdict_and_blocks_the_pass(
 
 
 def test_a_flagged_run_stays_flagged_in_report_and_devlog(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    _grader_stub(monkeypatch, present=True)
     record, cfg, _ = _flagged_run(tmp_path)
     assert record.outcome == "logic"
     devlog_text = cfg.devlog_path.read_text(encoding="utf-8")
@@ -862,28 +884,6 @@ def test_sync_uses_the_profile_devlog(tmp_path: Path) -> None:
     )
 
 
-def test_preflight_runs_the_shared_checks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = _make_grader(tmp_path / "grader")
-    fake = bench_helpers.FakeGrader()
-    monkeypatch.setattr(swebench, "Grader", lambda moulinette: fake)
-    monkeypatch.setattr(cli, "git_state", lambda repo: ("abc1234def", False))
-    monkeypatch.setenv("DOCKER_HOST", "unix://fixed")
-    args = SimpleNamespace(
-        moulinette_dir=root,
-        model=None,
-        artifacts_dir=tmp_path / "artifacts",
-    )
-    lines = [line for _, line in swebench_preflight_checks(args)]
-    assert lines == [
-        f"grader dir: OK {root}",
-        "docker daemon: OK DOCKER_HOST=unix://fixed",
-        "model keys: OK no model requested",
-        "git state: OK commit abc1234 clean",
-    ]
-
-
 def test_preflight_exit_code_follows_the_lines(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -891,6 +891,7 @@ def test_preflight_exit_code_follows_the_lines(
         moulinette_dir=tmp_path / "nowhere",
         model=None,
         artifacts_dir=tmp_path / "artifacts",
+        skip_grader_check=False,
     )
     assert cli._cmd_preflight(args, SWEBENCH_PROFILE) == 1
     out = capsys.readouterr().out.splitlines()

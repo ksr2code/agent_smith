@@ -2,8 +2,10 @@
 
 import dataclasses
 import json
+import math
 import re
-from collections.abc import Sequence
+import shutil
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from benchmarks.records import RunKey
@@ -221,6 +223,42 @@ def grader_image_name(instance_id: str) -> str:
     return (
         "swebench/sweb.eval.x86_64."
         f"{instance_id.lower().replace('__', '_1776_')}:latest"
+    )
+
+
+def disk_free_bytes(path: Path) -> int:
+    """The free bytes on the filesystem holding path."""
+    return shutil.disk_usage(path).free
+
+
+def warm_plan(
+    selected: Sequence[str], presence: dict[str, bool | None]
+) -> list[str]:
+    """The selected ids whose image is not cached, in selection order."""
+    return [
+        task_id for task_id in selected if presence.get(task_id) is not True
+    ]
+
+
+def disk_refusal(
+    grader_dir: Path,
+    images_to_pull: int,
+    min_free_gb: float,
+    free_fn: Callable[[Path], int] | None = None,
+) -> str | None:
+    """Why the free space is too low for the pulls, or None when allowed."""
+    if images_to_pull == 0:
+        return None
+    lookup = disk_free_bytes if free_fn is None else free_fn
+    need = math.ceil(min_free_gb * 1024**3) * images_to_pull
+    free = lookup(grader_dir)
+    if free >= need:
+        return None
+    need_gb = need / 1024**3
+    have_gb = free / 1024**3
+    return (
+        f"warm needs {need_gb:.1f} GB free for {images_to_pull} "
+        f"image(s) to pull, found {have_gb:.1f} GB free on {grader_dir}"
     )
 
 

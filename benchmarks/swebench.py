@@ -1,8 +1,11 @@
 """The SWE-bench profile: selection, run facts, devlog and CLI flags."""
 
 import hashlib
+import json
+import subprocess
 import sys
-from argparse import ArgumentParser, Namespace
+import time
+from argparse import ArgumentParser, Namespace, _SubParsersAction
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
@@ -18,7 +21,7 @@ from benchmarks.moulinette import (
 )
 from benchmarks.outcomes import RunFacts
 from benchmarks.profile import BenchProfile
-from benchmarks.records import RunKey, RunRecord
+from benchmarks.records import RunKey, RunRecord, runs_used
 from benchmarks.runner import BenchConfig, RunContext, load_solution
 from solution_io import save_solution
 
@@ -30,6 +33,8 @@ PHASE_CEILINGS = {
     "rehearsal": 10,
 }
 DEFAULT_REPO_PATTERN = "django|requests|scikit-learn|astropy"
+
+_disk_free_bytes = rules.disk_free_bytes
 
 SWE_DEVLOG_COLUMNS: tuple[str, ...] = (
     "run_id",
@@ -173,6 +178,14 @@ def swebench_agent_argv(
 
 def swebench_build_facts(ctx: RunContext) -> RunFacts:
     """Run the agent, grade its solution and screen it into facts."""
+    grader = Grader(ctx.cfg.moulinette)
+    try:
+        cached = grader.image_present(
+            ctx.cfg.benchmark,
+            cast(str, rules.task_field(ctx.task_file, "docker_image")),
+        )
+    except GraderError:
+        cached = None
     ctx.agent_outcome = ctx.agent()
     agent_out = ctx.agent_outcome
     ctx.solution = load_solution(ctx.solution_file)
@@ -206,6 +219,7 @@ def swebench_build_facts(ctx: RunContext) -> RunFacts:
         facts.overturned = (
             f"honesty screen hit: {first.rule}: {first.needle}"
         )[:200]
+    extras["image_cached"] = cached
     _overtime(ctx, agent_out, facts, extras)
     facts.extras = extras
     return facts
@@ -257,7 +271,7 @@ def swebench_add_arguments(parser: ArgumentParser) -> None:
 
 
 def swebench_preflight_checks(args: Namespace) -> list[tuple[bool, str]]:
-    """The shared preflight checks that fit SWE-bench today."""
+    """Every SWE-bench preflight check, in the CLI's documented order."""
     repo = repo_root()
     results: list[tuple[bool, str]] = []
     moulinette: Path | None = None
@@ -268,9 +282,258 @@ def swebench_preflight_checks(args: Namespace) -> list[tuple[bool, str]]:
         results.append((False, f"grader dir: FAIL {exc}"))
     grader = Grader(moulinette) if moulinette is not None else None
     results.append(cli.daemon_check(grader))
+    results.append(_pool_dump_check(grader, args))
     results.append(cli.model_keys_check(repo, args.model))
+    results.append(_agent_cli_check(repo))
     results.append(cli.git_check(repo))
+    results.append(_budget_check(args))
+    results.append(_image_name_check(args))
+    results.append(_grader_check(grader, args))
     return results
+
+
+def agent_cli_help(repo: Path) -> tuple[int, str]:
+    """Exit code and text of `python -m agent_swebench --help`."""
+    proc = subprocess.run(
+        [sys.executable, "-m", "agent_swebench", "--help"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def _pool_dump_check(
+    grader: Grader | None, args: Namespace
+) -> tuple[bool, str]:
+    if grader is None:
+        return (False, "dataset: FAIL no grader dir")
+    task_file = args.artifacts_dir / "preflight" / "task.json"
+    task_file.unlink(missing_ok=True)
+    try:
+        grader.dump("swebench", rules.SWEBENCH_POOL[0], task_file)
+    except (GraderError, OSError) as exc:
+        return (False, f"dataset: FAIL {exc}")
+    return (True, f"dataset: OK dumped {rules.SWEBENCH_POOL[0]}")
+
+
+def _agent_cli_check(repo: Path) -> tuple[bool, str]:
+    code, text = agent_cli_help(repo)
+    if code == 0 and "--docker" in text:
+        return (True, "agent cli: OK --help exits 0, lists --docker")
+    if code == 0:
+        return (False, "agent cli: FAIL --help lists no --docker")
+    return (
+        False,
+        f"agent cli: FAIL python -m agent_swebench --help exits {code}",
+    )
+
+
+def _budget_check(args: Namespace) -> tuple[bool, str]:
+    ledger = args.artifacts_dir / "ledger.jsonl"
+    parts = [
+        f"{phase} {runs_used(ledger, phase)}/{ceiling}"
+        for phase, ceiling in PHASE_CEILINGS.items()
+    ]
+    return (True, "budget: OK " + ", ".join(parts))
+
+
+def _image_name_check(args: Namespace) -> tuple[bool, str]:
+    task_file = args.artifacts_dir / "preflight" / "task.json"
+    if not task_file.is_file():
+        return (False, "image names: FAIL no dumped task file")
+    try:
+        image = str(rules.task_field(task_file, "docker_image"))
+        instance_id = str(rules.task_field(task_file, "instance_id"))
+    except (OSError, ValueError, KeyError) as exc:
+        return (False, f"image names: FAIL {exc}")
+    grader_image = rules.grader_image_name(instance_id)
+    if image != grader_image:
+        return (
+            False,
+            (
+                f"image names: FAIL task file has {image}, "
+                f"grader computes {grader_image}"
+            ),
+        )
+    return (True, "image names: OK task file matches the grader name")
+
+
+def _grader_check(grader: Grader | None, args: Namespace) -> tuple[bool, str]:
+    if args.skip_grader_check:
+        return (True, "grader check: OK skipped")
+    if grader is None:
+        return (False, "grader check: FAIL no grader dir")
+    task_file = args.artifacts_dir / "preflight" / "task.json"
+    if not task_file.is_file():
+        return (False, "grader check: FAIL no dumped task file")
+    solution_file = task_file.parent / "solution.json"
+    try:
+        task_id = str(rules.task_field(task_file, "instance_id"))
+        solution_file.write_text(
+            json.dumps(_dummy_solution(task_id)), encoding="utf-8"
+        )
+        verdict = grader.validate("swebench", task_file, solution_file)
+    except (GraderError, OSError, ValueError, KeyError) as exc:
+        return (False, f"grader check: FAIL {exc}")
+    if verdict.overall is False and (
+        "Solution doesn't look like a git patch" in verdict.output
+    ):
+        return (
+            True,
+            "grader check: OK grader alive: rejected a non-patch solution",
+        )
+    if verdict.overall is None:
+        return (False, "grader check: FAIL no Overall line in the output")
+    return (False, "grader check: FAIL unexpected grader verdict")
+
+
+def _dummy_solution(task_id: str) -> dict[str, object]:
+    return {
+        "task_id": task_id,
+        "benchmark": "swebench",
+        "success": True,
+        "solution": "this is not a patch",
+        "iterations": 1,
+        "total_requests": 0,
+        "total_input_tokens": 0,
+        "total_output_tokens": 0,
+        "total_time_seconds": 0.0,
+        "error": None,
+    }
+
+
+def _presence(grader: Grader, image: str) -> bool | None:
+    """The daemon's answer for one image, or None when it cannot."""
+    try:
+        return grader.image_present("swebench", image)
+    except GraderError:
+        return None
+
+
+def _free_gb(path: Path) -> float:
+    """The free space on the path's filesystem, in GB."""
+    return rules.disk_free_bytes(path) / 1024**3
+
+
+def _warm_ids(args: Namespace, moulinette: Path) -> list[str]:
+    """The warm selection: explicit ids, hold-outs, or the pool."""
+    if args.instances:
+        return list(args.instances)
+    if args.holdouts:
+        return _holdout_ids(args, moulinette)
+    return list(rules.SWEBENCH_POOL)
+
+
+def _warm_dump_images(
+    grader: Grader, artifacts: Path, ids: list[str]
+) -> dict[str, str]:
+    """Dump each id's task once; map the id to its task-file image."""
+    images: dict[str, str] = {}
+    for instance_id in ids:
+        path = artifacts / "warm" / f"task-{instance_id}.json"
+        grader.dump("swebench", instance_id, path)
+        images[instance_id] = cast(str, rules.task_field(path, "docker_image"))
+    return images
+
+
+def _warm(args: Namespace) -> int:
+    """The warm flow: dump, check disk, pull, verify, record."""
+    moulinette = moulinette_dir(args.moulinette_dir)
+    grader = Grader(moulinette)
+    ids = _warm_ids(args, moulinette)
+    started = time.monotonic()
+    images = _warm_dump_images(grader, args.artifacts_dir, ids)
+    presence = {
+        instance_id: _presence(grader, image)
+        for instance_id, image in images.items()
+    }
+    to_pull = rules.warm_plan(ids, presence)
+    refusal = rules.disk_refusal(
+        moulinette,
+        len(to_pull),
+        args.min_free_gb_per_image,
+        free_fn=_disk_free_bytes,
+    )
+    if refusal is not None:
+        raise ValueError(refusal)
+    free_before = _free_gb(moulinette)
+    errors: dict[str, str] = {}
+    for instance_id in to_pull:
+        try:
+            grader.pull_image(images[instance_id])
+        except GraderError as exc:
+            errors[instance_id] = str(exc)
+    free_after = _free_gb(moulinette)
+    elapsed = time.monotonic() - started
+    rows: list[dict[str, object]] = []
+    for instance_id in ids:
+        image = images[instance_id]
+        grader_image = rules.grader_image_name(instance_id)
+        rows.append(
+            {
+                "instance_id": instance_id,
+                "image": image,
+                "grader_image": grader_image,
+                "names_match": image == grader_image,
+                "present": _presence(grader, image),
+                "pulled": (
+                    instance_id in to_pull and instance_id not in errors
+                ),
+                "error": errors.get(instance_id),
+            }
+        )
+    cli._write_json(
+        {
+            "free_gb_before": free_before,
+            "free_gb_after": free_after,
+            "elapsed_s": elapsed,
+            "images": rows,
+        },
+        args.artifacts_dir / "warm.json",
+    )
+    for row in rows:
+        state = "OK" if row["present"] is True else "FAIL"
+        print(f"warm {row['instance_id']}: {row['image']} {state}")
+    for row in rows:
+        if row["names_match"] is False:
+            print(
+                f"image names: FAIL task file has {row['image']}, "
+                f"grader computes {row['grader_image']}"
+            )
+    present = sum(1 for row in rows if row["present"] is True)
+    print(f"warm: {present}/{len(rows)} images present")
+    failed = (
+        present < len(rows)
+        or any(row["names_match"] is False for row in rows)
+        or any(row["error"] is not None for row in rows)
+    )
+    return 1 if failed else 0
+
+
+def _cmd_warm(args: Namespace, profile: BenchProfile) -> int:
+    """Warm the selected images; report cache status and name checks."""
+    try:
+        return _warm(args)
+    except (ValueError, GraderError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _add_warm(sub: _SubParsersAction) -> None:
+    """The warm verb: mode selection, repo pattern and the disk budget."""
+    parser = sub.add_parser(
+        "warm", help="Pre-pull the selected SWE-bench images"
+    )
+    cli._common(parser, repo_root(), SWEBENCH_PROFILE)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--pool", action="store_true")
+    mode.add_argument("--holdouts", action="store_true")
+    mode.add_argument("--instances", nargs="+")
+    parser.add_argument("--repo-pattern", default=DEFAULT_REPO_PATTERN)
+    parser.add_argument("--min-free-gb-per-image", type=float, default=5.0)
+    parser.set_defaults(func=_cmd_warm)
 
 
 SWEBENCH_PROFILE = BenchProfile(
@@ -295,6 +558,7 @@ SWEBENCH_PROFILE = BenchProfile(
     retry=swebench_retry,
     phases=PHASE_CEILINGS,
     dirty_refusal_splits=("holdout",),
+    add_verbs=_add_warm,
 )
 
 PROFILE = SWEBENCH_PROFILE

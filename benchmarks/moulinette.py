@@ -38,10 +38,17 @@ except docker.errors.ImageNotFound:
     print('absent')
 """
 
+IMAGE_PULL_SNIPPET = """\
+import sys
+import docker
+docker.from_env().images.pull(sys.argv[1], platform='linux/amd64')
+"""
+
 DUMP_TIMEOUT_S = 120.0
 VALIDATE_TIMEOUT_S = 240.0
 PING_TIMEOUT_S = 60.0
 LIST_TIMEOUT_S = 900.0
+PULL_TIMEOUT_S = 1800.0
 
 
 @dataclass(frozen=True)
@@ -408,6 +415,21 @@ class Grader:
         raise GraderError(
             f"image_present failed (exit {result.returncode}): {_tail(result)}"
         )
+
+    def pull_image(self, image: str) -> None:
+        """Pull one image in the grader env, pinned to linux/amd64."""
+        cmd = ["uv", "run", "python", "-c", IMAGE_PULL_SNIPPET, image]
+        result = self.run(
+            cmd,
+            cwd=self.moulinette,
+            env=grader_env(self.moulinette),
+            timeout=PULL_TIMEOUT_S,
+        )
+        if result.timed_out or result.returncode != 0:
+            raise GraderError(
+                f"image pull failed (exit {result.returncode}): "
+                f"{_tail(result)}"
+            )
 
 
 def _write_log(path: Path, cmd: list[str], result: CommandResult) -> None:
