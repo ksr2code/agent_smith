@@ -23,6 +23,27 @@ uv sync          # Python 3.10 project environment
 make test        # unit tests (no network, no LLM calls)
 ```
 
+### Docker lifecycle tests (T22)
+
+Run `uv run pytest -q tests/test_docker_env.py` for the default tests.
+They simulate Docker to check CLI arguments, ownership, cleanup retries,
+signal time limits and the age threshold for removing old containers.
+
+For real containers, start Docker and cache the test image first:
+
+```bash
+docker pull --platform=linux/amd64 debian:bookworm-slim
+T22_DOCKER_TESTS=1 uv run pytest -v tests/test_docker_env.py
+```
+
+This also checks the local image cache, startup, command execution, file
+copying, removal, SIGTERM cleanup, SIGKILL self-removal and an isolated
+sweep. The tests use Debian and do not require a SWE-bench task.
+
+`uv run python -m docker_env sweep` removes containers labeled
+`agent-smith=1` older than 30 minutes. **`make clean-containers` removes
+all containers with that label, including active tasks.**
+
 ### Grader (moulinette)
 
 The grader lives NEXT TO this repository — the exam's own layout

@@ -1,5 +1,6 @@
 """Manage short-lived SWE-bench containers from the host agent."""
 
+import argparse
 import atexit
 import os
 import re
@@ -7,7 +8,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,6 +17,7 @@ from types import FrameType
 from models import SWEBenchTaskInput
 
 LABEL = "agent-smith=1"
+_STALE_MINUTES = 30
 _PLATFORM = "linux/amd64"
 # {CID (container ID): PID (Python process ID)}: records which Python
 # process started each container so only that process can remove it here.
@@ -82,6 +84,11 @@ def _remove(cid: str, timeout: float) -> bool:
         return False  # Keep the ID so cleanup can retry.
     _OWNED.pop(cid, None)  # Return None if the container ID is absent.
     return True
+
+
+def startup_sweep() -> int:
+    """Leave active runs alone by allowing more than the 960 s lifetime."""
+    return sweep(_STALE_MINUTES)
 
 
 def sweep(older_than_minutes: int) -> int:
@@ -209,7 +216,9 @@ def _cleanup() -> None:
             _remove(cid, timeout=5)
 
 
-def install_sigterm_handler(containers: Iterable[Container]) -> None:
+def install_sigterm_handler(
+    containers: Iterable[Container],
+) -> Callable[[], None]:
     """Remove the supplied containers when the main process gets SIGTERM."""
     boxes = tuple(containers)
 
@@ -231,7 +240,33 @@ def install_sigterm_handler(containers: Iterable[Container]) -> None:
         finally:
             os._exit(0)
 
-    signal.signal(signal.SIGTERM, terminate)
+    previous = signal.signal(signal.SIGTERM, terminate)
+
+    def restore() -> None:
+        """Restore the previous handler when the task ends."""
+        signal.signal(signal.SIGTERM, previous)
+
+    return restore
+
+
+def main() -> None:
+    """Run a label-scoped sweep from the command line."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["sweep"])
+    parser.add_argument(
+        "--older-than-minutes",
+        type=int,
+        default=_STALE_MINUTES,
+        help="Default: 30 minutes. Use 0 to remove all labeled containers.",
+    )
+    args = parser.parse_args()
+    if args.older_than_minutes < 0:
+        parser.error("Age cannot be negative")
+    print(f"Removed {sweep(args.older_than_minutes)} project containers")
+
+
+if __name__ == "__main__":
+    main()
 
 
 # Container cleanup flow
@@ -240,13 +275,13 @@ def install_sigterm_handler(containers: Iterable[Container]) -> None:
 #                         |
 #                        / \
 #                       /   \
-#              < Task reaches teardown? >
+#    < Can Agent Smith call container.remove() at task end? >
 #                       \   /
 #                        \ /
 #                Yes /       \ No (Python exits first)
 #                   v         v
 #      [container.remove()]  [Exit fallbacks]
-#        If still present --> |-- Normal exit -> _cleanup()
+#        If still present --> |-- Python exits normally -> _cleanup()
 #                              |-- SIGTERM -> signal handler
 #                              `-- SIGKILL -> container timer -> Docker --rm
 #

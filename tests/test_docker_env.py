@@ -497,3 +497,33 @@ def test_exit_retries_failed_removal_and_skips_foreign_pid(monkeypatch):
     # The last Docker call must remove our box with a five-second timeout.
     docker.assert_called_with("rm", "-f", box.id, timeout=5)
     assert list(owners) == [other.id]
+
+
+def test_restore_sigterm_handler(monkeypatch):
+    """Restore the original handler after the task finishes."""
+    register = Mock(return_value=signal.SIG_DFL)
+    monkeypatch.setattr(signal, "signal", register)
+    restore = env.install_sigterm_handler([])
+    restore()
+    register.assert_called_with(signal.SIGTERM, signal.SIG_DFL)
+
+
+def test_startup_sweep(monkeypatch):
+    """Leave runs within the 960-second container lifetime alone."""
+    sweep = Mock(return_value=2)
+    monkeypatch.setattr(env, "sweep", sweep)
+    assert env.startup_sweep() == 2
+    sweep.assert_called_once_with(30)
+
+
+@pytest.mark.parametrize(
+    "options, minutes", [([], 30), (["--older-than-minutes", "0"], 0)]
+)
+def test_sweep_cli(monkeypatch, capsys, options, minutes):
+    """Check the default threshold and the explicit full cleanup option."""
+    sweep = Mock(return_value=2)
+    monkeypatch.setattr(env, "sweep", sweep)
+    monkeypatch.setattr(sys, "argv", ["docker_env", "sweep", *options])
+    env.main()
+    sweep.assert_called_once_with(minutes)
+    assert "Removed 2" in capsys.readouterr().out
