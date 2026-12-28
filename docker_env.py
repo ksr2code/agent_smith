@@ -9,6 +9,7 @@ import sys
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import FrameType
 
@@ -81,6 +82,48 @@ def _remove(cid: str, timeout: float) -> bool:
         return False  # Keep the ID so cleanup can retry.
     _OWNED.pop(cid, None)  # Return None if the container ID is absent.
     return True
+
+
+def sweep(older_than_minutes: int) -> int:
+    """Remove old labeled containers and return the number removed."""
+    if older_than_minutes < 0:
+        raise ValueError("Container age threshold must be non-negative")
+    try:
+        rows = _docker(
+            "ps",
+            "--all",
+            "--filter",
+            f"label={LABEL}",
+            "--no-trunc",
+            "--format",
+            "{{.ID}} {{.CreatedAt}}",
+            timeout=30,
+        )
+    except _ERRORS as exc:
+        print(f"Could not list containers for cleanup: {exc}", file=sys.stderr)
+        return 0
+
+    now = datetime.now(timezone.utc)
+    max_age = timedelta(minutes=older_than_minutes)
+    removed = 0
+    for row in rows.splitlines():
+        cid, _, created_text = row.partition(" ")
+        if not re.fullmatch(r"[0-9a-f]{64}", cid):
+            continue
+        if older_than_minutes > 0:
+            # Docker gives "2026-12-25 14:59:09 +0100 CET".
+            # Keep the first three fields: "2026-12-25 14:59:09 +0100".
+            timestamp = " ".join(created_text.split()[:3])
+            try:
+                created = datetime.strptime(timestamp, "%Y-%m-%d %H:%M:%S %z")
+            except ValueError:
+                continue
+            age = now - created
+            if age <= max_age:
+                continue
+        if _remove(cid, timeout=5):
+            removed += 1
+    return removed
 
 
 @dataclass(frozen=True)
@@ -189,3 +232,22 @@ def install_sigterm_handler(containers: Iterable[Container]) -> None:
             os._exit(0)
 
     signal.signal(signal.SIGTERM, terminate)
+
+
+# Container cleanup flow
+#
+#            [start_instance_container()]
+#                         |
+#                        / \
+#                       /   \
+#              < Task reaches teardown? >
+#                       \   /
+#                        \ /
+#                Yes /       \ No (Python exits first)
+#                   v         v
+#      [container.remove()]  [Exit fallbacks]
+#        If still present --> |-- Normal exit -> _cleanup()
+#                              |-- SIGTERM -> signal handler
+#                              `-- SIGKILL -> container timer -> Docker --rm
+#
+#      [Later sweep(): remove any expired, tagged containers still left]
