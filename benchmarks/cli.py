@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from argparse import _SubParsersAction
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -83,6 +84,16 @@ def main(argv: list[str] | None, profile: "BenchProfile") -> int:
         return 130
 
 
+def retry_refusals(records: Sequence[RunRecord]) -> list[tuple[str, str]]:
+    """(run_id, refusal message) of every record whose retry was refused."""
+    pairs: list[tuple[str, str]] = []
+    for record in records:
+        message = (record.extras or {}).get("retry_refused")
+        if message is not None:
+            pairs.append((record.run_id, str(message)))
+    return pairs
+
+
 def _cmd_run(args: argparse.Namespace, profile: "BenchProfile") -> int:
     repo = repo_root()
     moulinette = moulinette_dir(args.moulinette_dir)
@@ -115,6 +126,13 @@ def _cmd_run(args: argparse.Namespace, profile: "BenchProfile") -> int:
     except (OSError, ValueError) as exc:
         print(f"error: cannot read the models config: {exc}", file=sys.stderr)
         return 2
+    phase = getattr(args, "phase", None)
+    phase_ceilings: dict[str, int] | None = None
+    if phase is not None:
+        phase_ceilings = dict(profile.phases or {})
+        max_phase_runs = getattr(args, "max_phase_runs", None)
+        if max_phase_runs is not None:
+            phase_ceilings[phase] = max_phase_runs
     cfg = BenchConfig(
         repo_root=repo,
         artifacts_dir=args.artifacts_dir,
@@ -135,6 +153,8 @@ def _cmd_run(args: argparse.Namespace, profile: "BenchProfile") -> int:
         allow_dirty=args.allow_dirty,
         benchmark=profile.name,
         agent_module=profile.agent_module,
+        phase=phase,
+        phase_ceilings=phase_ceilings,
     )
     grader = Grader(moulinette)
     agent = agent_command_for(cfg)
@@ -147,6 +167,8 @@ def _cmd_run(args: argparse.Namespace, profile: "BenchProfile") -> int:
         limits=limits,
         on_record=lambda record: print(_run_line(record), flush=True),
     )
+    for run_id, message in retry_refusals(result.records):
+        print(f"warning: {run_id}: {message}", file=sys.stderr)
     for stored, count in sorted(arm_mismatches(cfg).items()):
         print(
             f"warning: {count} completed run(s) under label "
@@ -200,9 +222,45 @@ def _cmd_compare(args: argparse.Namespace, profile: "BenchProfile") -> int:
 def _cmd_sync(args: argparse.Namespace, profile: "BenchProfile") -> int:
     records = _all_records(args.artifacts_dir)
     missing = rows_missing_from_devlog(args.devlog, records)
-    append_devlog_rows(args.devlog, missing)
+    append_devlog_rows(
+        args.devlog,
+        missing,
+        title=profile.devlog_title,
+        columns=profile.devlog_columns,
+        row=profile.devlog_row,
+    )
     print(f"sync: {len(missing)} devlog rows appended")
     return 0
+
+
+def _manual_event(args: argparse.Namespace) -> dict[str, object]:
+    event: dict[str, object] = {
+        "event": "manual",
+        "n": args.add_manual,
+        "note": args.note,
+    }
+    phase = getattr(args, "phase", None)
+    if phase is not None:
+        event["phase"] = phase
+    return event
+
+
+def _phase_lines(
+    ledger: Path, args: argparse.Namespace, profile: "BenchProfile"
+) -> None:
+    phases = profile.phases
+    if phases is None:
+        return
+    for name in sorted(phases):
+        ceiling = phases[name]
+        if name == getattr(args, "phase", None):
+            requested = getattr(args, "max_phase_runs", None)
+            if requested is not None:
+                ceiling = requested
+        used = runs_used(ledger, phase=name)
+        print(
+            f"phase {name}: {used}/{ceiling} used, {ceiling - used} remaining"
+        )
 
 
 def _cmd_ledger(args: argparse.Namespace, profile: "BenchProfile") -> int:
@@ -216,13 +274,11 @@ def _cmd_ledger(args: argparse.Namespace, profile: "BenchProfile") -> int:
         return 2
     if args.add_manual is not None:
         with batch_lock(args.artifacts_dir):
-            append_event(
-                ledger,
-                {"event": "manual", "n": args.add_manual, "note": args.note},
-            )
+            append_event(ledger, _manual_event(args))
     used = runs_used(ledger)
     left = args.max_total_runs - used
     print(f"ledger: {used}/{args.max_total_runs} used, {left} remaining")
+    _phase_lines(ledger, args, profile)
     return 0
 
 
@@ -385,6 +441,7 @@ def build_parser(profile: "BenchProfile") -> argparse.ArgumentParser:
     _add_sync(sub, repo, profile)
     _add_ledger(sub, repo, profile)
     _add_preflight(sub, repo, profile)
+    profile.add_verbs(sub)
     return parser
 
 
@@ -513,6 +570,11 @@ def _add_ledger(
     parser.add_argument("--add-manual", type=int, default=None)
     parser.add_argument("--note", default="")
     parser.add_argument("--max-total-runs", type=int, default=DEFAULT_CEILING)
+    if profile.phases is not None:
+        parser.add_argument(
+            "--phase", choices=sorted(profile.phases), default=None
+        )
+        parser.add_argument("--max-phase-runs", type=int, default=None)
     parser.set_defaults(func=_cmd_ledger)
 
 

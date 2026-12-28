@@ -73,6 +73,8 @@ class BenchConfig:
     allow_dirty: bool = False
     benchmark: str = "mbpp"
     agent_module: str = "agent_mbpp"
+    phase: str | None = None
+    phase_ceilings: Mapping[str, int] | None = None
 
     @property
     def ledger_path(self) -> Path:
@@ -191,6 +193,26 @@ def read_limits(config_path: Path, benchmark: str) -> dict[str, float]:
         ) from None
 
 
+def read_json_object(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data
+
+
+def load_solution(path: Path) -> SolutionOutput | None:
+    data = read_json_object(path)
+    if data is None:
+        return None
+    try:
+        return SolutionOutput.model_validate(data)
+    except ValueError:
+        return None
+
+
 def git_state(repo_root: Path) -> tuple[str, bool]:
     try:
         head = subprocess.run(
@@ -242,6 +264,7 @@ def run_one(
     commit: str,
     dirty: bool,
     limits: dict[str, float] | None = None,
+    reserve: int = 0,
 ) -> RunRecord:
     run_dir = key.dir_under(cfg.artifacts_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -267,18 +290,21 @@ def run_one(
             log_to=log_to,
         )
 
-    ctx = RunContext(
-        cfg=cfg,
-        key=key,
-        run_dir=run_dir,
-        task_file=task_file,
-        solution_file=solution_file,
-        limits=limits if limits is not None else {},
-        commit=commit,
-        dirty=dirty,
-        agent=call_agent,
-        validate=call_validate,
-    )
+    def fresh_ctx() -> RunContext:
+        return RunContext(
+            cfg=cfg,
+            key=key,
+            run_dir=run_dir,
+            task_file=task_file,
+            solution_file=solution_file,
+            limits=limits if limits is not None else {},
+            commit=commit,
+            dirty=dirty,
+            agent=call_agent,
+            validate=call_validate,
+        )
+
+    ctx = fresh_ctx()
     facts: RunFacts | None = None
     interrupted = False
     outcome, detail = "", ""
@@ -301,25 +327,58 @@ def run_one(
         outcome, detail = _classify(facts)
     except Exception as exc:  # noqa: BLE001 — a run never aborts the batch
         outcome, detail = "infra", _harness_detail(exc)
+    attempt = 1
+    refusal: str | None = None
     if dump_ok:
         # the ledger start is persistence: an unwritable ledger must stop
         # the batch before any run is spent
-        append_event(cfg.ledger_path, _start_event(key))
-        try:
-            facts = profile.build_facts(ctx)
-            outcome, detail = _classify(facts)
-        except KeyboardInterrupt:
-            interrupted = True
-            facts = _interrupt_facts(ctx)
-            outcome, detail = _classify(facts)
-        except Exception as exc:  # noqa: BLE001 — a run never aborts the batch
-            facts = None
-            outcome, detail = "infra", _harness_detail(exc)
+        ledger_phase = cfg.phase if profile.phases is not None else None
+        while True:
+            append_event(
+                cfg.ledger_path,
+                _start_event(key, attempt=attempt, phase=ledger_phase),
+            )
+            try:
+                facts = profile.build_facts(ctx)
+                outcome, detail = _classify(facts)
+            except KeyboardInterrupt:
+                interrupted = True
+                facts = _interrupt_facts(ctx)
+                outcome, detail = _classify(facts)
+                break
+            except Exception as exc:  # noqa: BLE001 — a run never aborts
+                facts = None
+                outcome, detail = "infra", _harness_detail(exc)
+                break
+            if profile.retry(ctx, facts) and attempt < profile.max_attempts:
+                refusal = _retry_refusal(cfg, reserve)
+                if refusal is not None:
+                    break
+                append_event(
+                    cfg.ledger_path,
+                    _attempt_finish_event(key, outcome, attempt),
+                )
+                _archive_attempt(run_dir, attempt)
+                ctx = fresh_ctx()
+                attempt += 1
+                continue
+            break
+    merged: dict[str, Any] = {}
+    if facts is not None and facts.extras:
+        merged.update(facts.extras)
+    if refusal is not None:
+        merged["retry_refused"] = refusal
+    if attempt > 1:
+        merged["attempt"] = attempt
     record = _build_record(
         cfg, key, commit, dirty, started_at, ctx, facts, outcome, detail
     )
+    record.extras = merged or None
     write_record(record, run_dir / "result.json")
-    append_event(cfg.ledger_path, _finish_event(key, record))
+    append_event(
+        cfg.ledger_path,
+        _finish_event(key, record, attempt=attempt if attempt > 1 else None),
+    )
     append_devlog_rows(
         cfg.devlog_path,
         [record],
@@ -425,17 +484,84 @@ def _grader_str(verdict: GraderVerdict | None) -> str:
     return "PASSED" if verdict.overall else "FAILED"
 
 
-def _start_event(key: RunKey) -> dict[str, object]:
-    return {"event": "start", "run_id": key.run_id, "ts": _utc_now()}
+def _start_event(
+    key: RunKey, attempt: int = 1, phase: str | None = None
+) -> dict[str, object]:
+    event: dict[str, object] = {
+        "event": "start",
+        "run_id": key.run_id,
+        "ts": _utc_now(),
+    }
+    if attempt > 1:
+        event["attempt"] = attempt
+    if phase is not None:
+        event["phase"] = phase
+    return event
 
 
-def _finish_event(key: RunKey, record: RunRecord) -> dict[str, object]:
-    return {
+def _finish_event(
+    key: RunKey, record: RunRecord, attempt: int | None = None
+) -> dict[str, object]:
+    event: dict[str, object] = {
         "event": "finish",
         "run_id": key.run_id,
         "outcome": record.outcome,
         "ts": record.finished_at,
     }
+    if attempt is not None:
+        event["attempt"] = attempt
+    return event
+
+
+def _attempt_finish_event(
+    key: RunKey, outcome: str, attempt: int
+) -> dict[str, object]:
+    """The ledger finish of a moved attempt, written before the archive."""
+    return {
+        "event": "finish",
+        "run_id": key.run_id,
+        "outcome": outcome,
+        "ts": _utc_now(),
+        "attempt": attempt,
+    }
+
+
+def _archive_attempt(run_dir: Path, attempt: int) -> None:
+    """Move one attempt's files into attempt-<k>/; task.json stays."""
+    index = attempt
+    while (run_dir / f"attempt-{index}").is_dir():
+        index += 1
+    target = run_dir / f"attempt-{index}"
+    target.mkdir()
+    for entry in sorted(run_dir.iterdir()):
+        if entry.name == "task.json" or entry.name.startswith("attempt-"):
+            continue
+        entry.rename(target / entry.name)
+
+
+def _retry_refusal(cfg: BenchConfig, reserve: int = 0) -> str | None:
+    """Why a retry would cross a ceiling, or None when it may start."""
+    used = runs_used(cfg.ledger_path)
+    planned = 1 + reserve
+    if used + planned > cfg.max_total_runs:
+        remaining = max(0, cfg.max_total_runs - used)
+        return (
+            f"retry refused: run cap: {used} used + {planned} planned "
+            f"> {cfg.max_total_runs} max (remaining {remaining})"
+        )
+    if cfg.phase is None:
+        return None
+    ceiling = (cfg.phase_ceilings or {}).get(cfg.phase)
+    if ceiling is None:
+        return None
+    used_phase = runs_used(cfg.ledger_path, phase=cfg.phase)
+    if used_phase + planned > ceiling:
+        remaining = max(0, ceiling - used_phase)
+        return (
+            f"retry refused: phase {cfg.phase}: {used_phase} used + "
+            f"{planned} planned > {ceiling} max (remaining {remaining})"
+        )
+    return None
 
 
 def run_batch(
@@ -463,15 +589,40 @@ def run_batch(
                 f"{cfg.max_total_runs} max "
                 f"(remaining {cfg.max_total_runs - used})"
             )
+        if cfg.phase is not None:
+            ceiling = (cfg.phase_ceilings or {}).get(cfg.phase)
+            if ceiling is not None:
+                used_phase = runs_used(cfg.ledger_path, phase=cfg.phase)
+                if used_phase + len(pending) > ceiling:
+                    raise BudgetExceeded(
+                        "budget exceeded: phase "
+                        f"{cfg.phase}: {used_phase} used + "
+                        f"{len(pending)} planned > {ceiling} max "
+                        f"(remaining {ceiling - used_phase})"
+                    )
         commit, dirty = git_state_fn(cfg.repo_root)
-        if dirty and cfg.split == "test" and not cfg.allow_dirty:
-            raise DirtyTree(f"test split refused on a dirty tree at {commit}")
+        profile = profile_for(cfg.benchmark)
+        targets = ({cfg.split} if cfg.split else set()) | {
+            key.split for key in pending
+        }
+        refusing = targets & set(profile.dirty_refusal_splits)
+        if dirty and refusing and not cfg.allow_dirty:
+            raise DirtyTree(
+                f"{min(refusing)} split refused on a dirty tree at {commit}"
+            )
         records: list[RunRecord] = []
         for index, key in enumerate(pending):
             # a duplicate in the plan, or a concurrent batch, may have
             # finished this key while earlier runs of this batch were going
             if (key.dir_under(cfg.artifacts_dir) / "result.json").is_file():
                 continue
+            reserve = sum(
+                1
+                for later in pending[index + 1 :]
+                if not (
+                    later.dir_under(cfg.artifacts_dir) / "result.json"
+                ).is_file()
+            )
             record = run_one(
                 cfg,
                 key,
@@ -480,6 +631,7 @@ def run_batch(
                 commit=commit,
                 dirty=dirty,
                 limits=limits,
+                reserve=reserve,
             )
             records.append(record)
             if on_record is not None:
