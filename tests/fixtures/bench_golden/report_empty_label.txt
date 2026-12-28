@@ -1,0 +1,12 @@
+# Bench report — empty-label
+- Model:  — final check:  — split:  — seeds:  — tasks: 0
+- Commit: 
+- Runs: 0 — pass 0, logic 0, budget 0, latency 0, crash 0, provider 0, infra 0
+- Pass: 0/0 — target >=80%: not evaluated
+- Pass excluding infra: 0/0 — target >=80%: not evaluated
+- Wall time (harness, s): - — p95 <= 100 s: not evaluated
+- Agent time (s): median 0.0 | max 0.0
+- Tokens in: median - | mean 0 | max 0 — out: median - | mean 0 | max 0
+- Requests: median - | max 0 | total 0 — retries 0
+- Final check: 0 checks | 0 rejections in 0 runs | recovered 0 | false rejections not evaluated | infra failures 0 | median 0.0 ms
+- Grader disagreements: over-claims 0 | under-claims 0

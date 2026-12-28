@@ -1,6 +1,7 @@
 """The tests exchange JSON Lines messages directly with the Worker."""
 
 import json
+import os
 import subprocess
 import sys
 from typing import Any
@@ -32,6 +33,8 @@ def _session(
         text=True,
         timeout=15,
         check=False,
+        # The same two variables SandboxProcess.start() gives a real Worker.
+        env={**os.environ, "LC_ALL": "C", "PYTHONUTF8": "1"},
     )
     assert (process.returncode != 0) == fails, process.stderr
     ready, *events = [json.loads(line) for line in process.stdout.splitlines()]

@@ -33,7 +33,7 @@ clean-containers:
 	@echo "clean-containers: implemented with docker_env.py in a later task"
 
 bench-mbpp:
-	@echo "benchmark harness lands in a later task"
+	uv run python -m benchmarks.mbpp_bench $(ARGS)
 
 bench-swebench:
 	@echo "benchmark harness lands in a later task"

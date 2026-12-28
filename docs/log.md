@@ -95,3 +95,108 @@ signup-credit caveat (NVIDIA NIM onboarding credits — not a paid
 plan) and the 71 s cold latency observed earlier. The remaining
 open item is the particle-1 slot: retry the tiny call when the
 OpenRouter daily pool resets and add the canonical only on success.
+
+## 2026-12-21 — T17 system prompt size estimate
+
+MBPP head: 1041 characters (cap 1200). Full MBPP system prompt (head
+plus the rendered manual with the real `run_tests` tool): 424
+est-tokens. Cumulative input of a 3-step run (prompt + task + two
+reply/observation rounds at 1200/700/2100 characters): 4272
+est-tokens against the 6000-token input budget. These are
+characters-divided-by-four estimates only; real usage is recorded by
+the bench harness.
+
+After the T14 review fixes the manual renders parameter types, so
+the prompt grew: full MBPP system prompt 443 est-tokens; three-step
+cumulative input 4329 est-tokens (90 % guard 5400, hard cap 6000);
+a fourth request (prompt + task + three history rounds) costs 2843
+est-tokens against 1671 remaining — it does not fit, by design; the
+loop's budget guard owns that boundary. Characters-divided-by-four
+estimates only; real usage is recorded by the harness at T20.
+
+## 2026-12-24 — Worker memory limit and the host locale
+
+Under a UTF-8 locale glibc maps the whole `/usr/lib/locale/locale-archive`
+into every process at startup, and the Worker applies `RLIMIT_AS` after
+that mapping exists. Measured on the development host (archive
+233,385,008 bytes): the Worker's address space after its imports is
+268,384 kB with `LANG=en_US.UTF-8` and 40,372 kB with `LC_ALL=C`. At
+`max_memory_mb: 256` the Worker therefore started above its own limit
+and the next allocation failed with `MemoryError`; the two memory-limit
+tests failed in 4 of 5 runs under the UTF-8 locale and passed in 5 of 5
+under `LC_ALL=C`. At the default 512 about 223 MiB of the limit went to
+locale data.
+
+`SandboxProcess.start()` now starts the Worker with `LC_ALL=C` and
+`PYTHONUTF8=1`: no archive mapping, text encodings still UTF-8. How the
+limit is applied is unchanged. On hosts whose locale archive is small
+the old behaviour passed the tests, which is why this stayed hidden.
+
+## 2026-12-23 — T19 first real run
+
+First real API runs of `python -m agent_mbpp`: task mbpp_11 with
+gemini-3.5-flash-lite via the OpenAI-compatible Google endpoint.
+Limits off (mbpp limits x10): PASSED at the grader — 2 iterations,
+2 requests, 1453 input / 205 output tokens, 12.7 s. Limits on (the
+repo models.json): also PASSED — 2 iterations, 2 requests, 1425
+input / 177 output tokens, 11.4 s. Both artifacts validate mbpp_11
+correctness, and metrics sit far inside the 10 / 6000 / 1500 / 120
+caps.
+
+Raw usage objects from Google carry only completion_tokens,
+prompt_tokens and total_tokens — no reasoning field at all (no
+completion_tokens_details), so nothing is reported either inside or
+outside completion_tokens. The client rule "count reasoning
+separately only when it is not already included in completion"
+therefore reduces to taking completion_tokens as-is, and the
+per-step output_tokens match the raw values exactly (186 and 19
+with limits off, 158 and 19 with limits on); the totals equal the
+per-step sums.
+
+The fresh-sandbox final validator accepted the first final answer
+in both runs — no veto, no re-ask. Each run ended at step 2 with
+success true and error null; step 1 had already shown the public
+tests passing ({"success": true}) in the loop sandbox.
+
+## 2026-12-24 — T20 official test measurement
+
+The official test-split measurement of the MBPP harness, both arms
+measured once on commit 50dd17e with a clean tree, LC_ALL=C,
+`--seeds 101 102 --n-tasks 20` (38 distinct tasks),
+`--model gemini-3.5-flash-lite --pause 5 --provider-cooldown 60`:
+`official-sandbox` with the sandbox final check and `official-mcp`
+with the MCP final check, 40 task runs each on the `test` split.
+Sandbox arm: 37/40 pass (92.5%, 95% CI 0.801–0.974), wall median
+7.8 s / p95 19.3 s / max 37.4 s, median 1482 input / 187 output
+tokens, 95 requests, 0 retries. MCP arm: 38/40 pass (95.0%, 95% CI
+0.835–0.986), wall median 9.0 s / p95 25.8 s / max 56.2 s, median
+1537 input / 204 output tokens, 102 requests, 0 retries. Logic,
+latency, crash, provider and infra outcomes stayed at zero in both
+arms.
+
+Every non-passing run ended on a budget limit. In the sandbox arm:
+task 461 (seed 101) hit "Budget exhausted: input token budget
+reached", task 124 (seed 102) hit "Budget exceeded: hard input
+tokens limit", and task 438 (seed 102) hit "Budget exhausted:
+output token budget reached". In the MCP arm both non-passing runs,
+tasks 124 and 438 (seed 102), hit "Budget exceeded: hard input
+tokens limit".
+
+The paired comparison: model and split identical, all 40 runs pair
+by seed and task, no unmatched or duplicate keys; both pass 37,
+sandbox-only 0, MCP-only 1 (task 461, seed 101), neither 2 (tasks
+124 and 438, seed 102). Median input tokens 1482 vs 1537, median
+requests 2 vs 2, median wall 7.8 s vs 9.0 s, median final-check
+duration 174.0 ms vs 42.0 ms. Both arms meet the T20 targets: pass
+rate >= 80% within the task limits and wall p95 <= 100 s.
+
+Budget ledger: 33 task runs used before the measurement, 113 of 120
+after; the two arms made 197 model requests against the 500/day
+limit.
+
+Before the run, a direct probe checked how the model reports
+thinking tokens with the default request (7 requests, none a task
+run). The native API returned no `thoughtsTokenCount` on three
+prompts, and `completion_tokens` equalled the native
+`candidatesTokenCount` each time, so `output_tokens` is the
+complete output count for this model.

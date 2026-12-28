@@ -1,0 +1,1 @@
+error: no API key for model 'gemini-3.5-flash-lite': set one of GOOGLE_API_KEY, GOOGLE_API_KEY_2

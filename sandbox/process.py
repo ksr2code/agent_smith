@@ -169,6 +169,12 @@ class SandboxProcess:
         env = {
             k: v for k, v in os.environ.items() if "API_KEY" not in k.upper()
         }
+        # The C locale keeps glibc from mapping the host's locale archive
+        # into the Worker, where it would count against the memory limit.
+        # UTF-8 mode keeps the Worker's text encodings independent of the
+        # host locale.
+        env["LC_ALL"] = "C"
+        env["PYTHONUTF8"] = "1"
         try:
             self._proc = subprocess.Popen(
                 _COMMAND,
@@ -373,6 +379,11 @@ class SandboxProcess:
             output = capped_output(output, total)
             self._stop_after_failure(output)
             raise SandboxError(str(exc), output) from exc
+        except (KeyboardInterrupt, SystemExit) as interrupt:
+            # The CLI or agent reads the text streamed before the interrupt.
+            kept = capped_output(output, total)
+            interrupt.stdout = kept  # type: ignore[union-attr]
+            raise
 
     def _stop_after_failure(self, output: str) -> None:
         """The parent stops the Worker and reports any cleanup failure.

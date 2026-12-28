@@ -1,0 +1,86 @@
+{
+  "label": "A",
+  "model": "m",
+  "final_check": {
+    "arm": [
+      "sandbox"
+    ],
+    "runs_with_log": 3,
+    "checks": 9,
+    "rejections": 3,
+    "runs_with_rejection": 3,
+    "recovered": 1,
+    "false_rejections": 0,
+    "false_rejection_unknown": 0,
+    "infra_failures": 0,
+    "duration_ms_median": 20.0
+  },
+  "split": [
+    "train"
+  ],
+  "seeds": [
+    1
+  ],
+  "n_tasks": 4,
+  "commits": [
+    "abc1234def"
+  ],
+  "dirty": false,
+  "runs": 4,
+  "outcomes": {
+    "pass": 1,
+    "logic": 1,
+    "budget": 1,
+    "latency": 0,
+    "crash": 0,
+    "provider": 0,
+    "infra": 1
+  },
+  "pass_rate": 0.25,
+  "pass_rate_ci95": [
+    0.045586062644636216,
+    0.6993639475573634
+  ],
+  "runs_excluding_infra": 3,
+  "pass_rate_excluding_infra": 0.3333333333333333,
+  "targets": {
+    "pass_rate": 0.8,
+    "p95_wall_s": 100.0,
+    "pass_rate_met": false,
+    "p95_met": true
+  },
+  "input_tokens": {
+    "median": 130.0,
+    "mean": 130.0,
+    "max": 140.0
+  },
+  "output_tokens": {
+    "median": 40.0,
+    "mean": 43.333333333333336,
+    "max": 50.0
+  },
+  "requests": {
+    "median": 5.0,
+    "max": 6.0,
+    "total": 15
+  },
+  "retries_total": 3,
+  "wall_seconds": {
+    "median": 12.0,
+    "mean": 9.5,
+    "max": 13.5,
+    "p95": 13.5
+  },
+  "agent_time_seconds": {
+    "median": 9.0,
+    "mean": 9.0,
+    "max": 9.0
+  },
+  "grader_disagreements": {
+    "overclaims": 1,
+    "underclaims": 0
+  },
+  "dataset_digests": [
+    "deadbeefdeadbeef"
+  ]
+}

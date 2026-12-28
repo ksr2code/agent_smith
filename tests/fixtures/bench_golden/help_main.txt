@@ -1,0 +1,17 @@
+usage: benchmarks.mbpp_bench [-h]
+                             {run,report,compare,sync,ledger,preflight} ...
+
+Run, record and report MBPP bench batches.
+
+positional arguments:
+  {run,report,compare,sync,ledger,preflight}
+    run                 Run a batch of MBPP tasks and record every run
+    report              Summarize one label's records
+    compare             Compare two labels
+    sync                Append run records missing from the devlog
+    ledger              Show budget usage, optionally add a manual event
+    preflight           Check grader, daemon, dataset, keys, CLI, git and
+                        budget
+
+options:
+  -h, --help            show this help message and exit

@@ -1489,3 +1489,376 @@ def test_content_list_without_text_parts_is_empty(
     )
     resp = client.generate(_MESSAGES, "zephyr")
     assert resp.text == ""
+
+
+def test_provider_url_override_never_carries_foreign_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: the T19 review regression — an override naming
+    # provider A's URL keeping provider B reachable, so a fallback
+    # after A's 401s sent B's key and B's alias to A's endpoint. B
+    # must be unreachable once A's URL is requested.
+    scripted = _Scripted()
+    scripted.add(401, {"error": {"message": "bad key"}})
+    scripted.add(401, {"error": {"message": "bad key"}})
+    scripted.add(200, _reply())  # the buggy B attempt — must stay unused
+    seen: list[tuple[str, str | None]] = []
+    real_handler = scripted.handler
+
+    def handler_recording(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), request.headers.get("authorization")))
+        return real_handler(request)
+
+    scripted.handler = handler_recording  # type: ignore[method-assign]
+    client = _client(
+        scripted,
+        _models_ab(),
+        monkeypatch,
+        {
+            "T15_KEY_A1": "sk-a1",
+            "T15_KEY_A2": "sk-a2",
+            "T15_KEY_B1": "sk-b1",
+            "T15_KEY_B2": "sk-b2",
+        },
+        provider_url=_A_URL,
+    )
+    with pytest.raises(LLMError, match="all providers exhausted"):
+        client.generate(_MESSAGES, "zephyr")
+    assert seen == [
+        (f"{_A_URL}/chat/completions", "Bearer sk-a1"),
+        (f"{_A_URL}/chat/completions", "Bearer sk-a2"),
+    ]
+    assert len(scripted.auths) == 2  # B's keys never fired
+
+
+def test_no_override_fallback_uses_each_providers_own_url_and_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: the binding rule leaking into the normal path —
+    # without an override each provider serves from its own api_url
+    # with its own key.
+    scripted = _Scripted()
+    scripted.add(429, {"error": {"message": "rate limited"}})
+    scripted.add(429, {"error": {"message": "rate limited"}})
+    scripted.add(200, _reply())
+    seen: list[tuple[str, str | None]] = []
+    real_handler = scripted.handler
+
+    def handler_recording(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), request.headers.get("authorization")))
+        return real_handler(request)
+
+    scripted.handler = handler_recording  # type: ignore[method-assign]
+    client = _client(
+        scripted,
+        _models_ab(),
+        monkeypatch,
+        {
+            "T15_KEY_A1": "sk-a1",
+            "T15_KEY_A2": "sk-a2",
+            "T15_KEY_B1": "sk-b1",
+            "T15_KEY_B2": "sk-b2",
+        },
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert seen == [
+        (f"{_A_URL}/chat/completions", "Bearer sk-a1"),
+        (f"{_A_URL}/chat/completions", "Bearer sk-a2"),
+        (f"{_B_URL}/chat/completions", "Bearer sk-b1"),
+    ]
+    assert resp.api_url == _B_URL
+
+
+def test_override_matching_no_provider_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: a custom proxy URL silently inheriting every
+    # provider's key ring — refused; it needs the provider named, and
+    # the message must use the CLI's flag name, not just the kwarg.
+    scripted = _Scripted()
+    with pytest.raises(
+        LLMError, match="matches no configured provider"
+    ) as excinfo:
+        _client(
+            scripted,
+            _models_ab(),
+            monkeypatch,
+            {
+                "T15_KEY_A1": "sk-a1",
+                "T15_KEY_A2": "sk-a2",
+                "T15_KEY_B1": "sk-b1",
+                "T15_KEY_B2": "sk-b2",
+            },
+            provider_url="https://proxy.example/v1",
+        )
+    message = str(excinfo.value)
+    assert "--provider NAME" in message
+    assert "provider=<name>" in message
+    assert scripted.auths == []
+
+
+def test_override_with_named_provider_binds_only_that_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: provider= naming whose credentials and alias the
+    # override endpoint must use.
+    override = "https://proxy.example/v1"
+    scripted = _Scripted()
+    scripted.add(200, _reply())
+    client = _client(
+        scripted,
+        _models_ab(),
+        monkeypatch,
+        {
+            "T15_KEY_A1": "sk-a1",
+            "T15_KEY_A2": "sk-a2",
+            "T15_KEY_B1": "sk-b1",
+            "T15_KEY_B2": "sk-b2",
+        },
+        provider_url=override,
+        provider="prov_b",
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert scripted.auths == ["Bearer sk-b1"]  # provider B's key only
+    assert scripted.bodies[0]["model"] == "b/zephyr-free"  # B's alias
+    assert resp.api_url == override  # the override is what is reported
+
+
+def test_override_unknown_provider_name_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: a typo'd provider= name silently matching
+    # nothing (or everything).
+    scripted = _Scripted()
+    with pytest.raises(LLMError, match="no configured provider named"):
+        _client(
+            scripted,
+            _models_ab(),
+            monkeypatch,
+            {
+                "T15_KEY_A1": "sk-a1",
+                "T15_KEY_A2": "sk-a2",
+                "T15_KEY_B1": "sk-b1",
+                "T15_KEY_B2": "sk-b2",
+            },
+            provider_url="https://proxy.example/v1",
+            provider="nope",
+        )
+    assert scripted.auths == []
+
+
+def test_provider_url_trailing_slash_is_normalized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: a trailing slash in the override doubling the
+    # path separator (the override matches after rstrip("/"), is kept
+    # verbatim, and the request appends exactly one /chat/completions).
+    scripted = _Scripted()
+    scripted.add(200, _reply())
+    seen: list[str] = []
+    real_handler = scripted.handler
+
+    def handler_recording(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return real_handler(request)
+
+    scripted.handler = handler_recording  # type: ignore[method-assign]
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+        provider_url=f"{_A_URL}/",
+    )
+    client.generate(_MESSAGES, "zephyr")
+    assert seen == ["https://a.example/v1/chat/completions"]
+
+
+def test_reasoning_tokens_reported_separately_are_included(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A reasoning count LARGER than completion_tokens cannot be a
+    # subset — the provider reported it separately; it counts in.
+    usage = {
+        "completion_tokens": 50,
+        "completion_tokens_details": {"reasoning_tokens": 120},
+    }
+    scripted = _Scripted()
+    scripted.add(200, _reply(usage=usage))
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.output_tokens == 170
+    # usage_raw stays the whole provider dict (the rule adds no key).
+    assert resp.usage_raw == {
+        "completion_tokens": 50,
+        "completion_tokens_details": {"reasoning_tokens": 120},
+        "estimated_fields": ["prompt_tokens"],
+    }
+
+
+def test_reasoning_tokens_inside_completion_are_not_double_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: adding the reasoning detail on top although it is
+    # a subset of the reported completion count.
+    usage = {
+        "completion_tokens": 200,
+        "completion_tokens_details": {"reasoning_tokens": 120},
+    }
+    scripted = _Scripted()
+    scripted.add(200, _reply(usage=usage))
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.output_tokens == 200
+
+
+def test_boolean_reasoning_tokens_are_not_added(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: JSON `true` deserializes to True — an int to
+    # isinstance — and True > 0 would add 1 to a zero completion
+    # count. A boolean is not a token count: output_tokens stays 0.
+    usage = {
+        "completion_tokens": 0,
+        "completion_tokens_details": {"reasoning_tokens": True},
+    }
+    scripted = _Scripted()
+    scripted.add(200, _reply(usage=usage))
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.output_tokens == 0
+    # usage_raw stays the whole provider dict, verbatim.
+    assert resp.usage_raw["completion_tokens_details"] == {
+        "reasoning_tokens": True
+    }
+
+
+def test_usage_without_details_is_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discriminates: the no-details payload drifting into the new rule
+    # (plain counts stay verbatim, nothing added).
+    usage = {"prompt_tokens": 100, "completion_tokens": 50}
+    scripted = _Scripted()
+    scripted.add(200, _reply(usage=usage))
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.input_tokens == 100
+    assert resp.output_tokens == 50
+    assert resp.usage_raw == usage
+
+
+def test_openrouter_reasoning_subset_is_counted_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # OpenRouter's documented usage: reasoning_tokens is a breakdown
+    # of completion_tokens — subtracting it gives visible output, so
+    # the completion count already contains the reasoning tokens.
+    # https://openrouter.ai/docs/best-practices/reasoning-tokens
+    usage = {
+        "prompt_tokens": 12,
+        "completion_tokens": 302,
+        "completion_tokens_details": {"reasoning_tokens": 301},
+    }
+    scripted = _Scripted()
+    scripted.add(200, _reply(usage=usage))
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.input_tokens == 12
+    assert resp.output_tokens == 302
+
+
+def test_groq_usage_without_reasoning_field_is_verbatim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Groq's documented usage object carries no reasoning field —
+    # reasoning leaves via the message, not the usage counts.
+    # https://console.groq.com/docs/api-reference#chat-create
+    usage = {
+        "prompt_tokens": 18,
+        "completion_tokens": 556,
+        "total_tokens": 574,
+    }
+    scripted = _Scripted()
+    scripted.add(200, _reply(usage=usage))
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.input_tokens == 18
+    assert resp.output_tokens == 556
+    assert "completion_tokens_details" not in resp.usage_raw
+
+
+def test_google_usage_without_reasoning_field_is_verbatim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Google's OpenAI-compatibility docs are silent on reasoning in
+    # the usage object — thoughts are counted only in the native API.
+    # https://ai.google.dev/gemini-api/docs/openai
+    usage = {"prompt_tokens": 100, "completion_tokens": 50}
+    scripted = _Scripted()
+    scripted.add(200, _reply(usage=usage))
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.input_tokens == 100
+    assert resp.output_tokens == 50
+    assert "completion_tokens_details" not in resp.usage_raw
+
+
+def test_nvidia_reasoning_subset_is_counted_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # NVIDIA's documented usage: completion_tokens stays the combined
+    # total of reasoning and content tokens (5 = 2 reasoning + 3 text).
+    # https://docs.nvidia.com/nim/large-language-models/
+    # 2.0.10/get-started/advanced/get-started-nemotron-3.5-lightning
+    usage = {
+        "prompt_tokens": 41,
+        "completion_tokens": 5,
+        "completion_tokens_details": {"reasoning_tokens": 2},
+    }
+    scripted = _Scripted()
+    scripted.add(200, _reply(usage=usage))
+    client = _client(
+        scripted,
+        _models_a(),
+        monkeypatch,
+        {"T15_KEY_A1": "sk-a1", "T15_KEY_A2": "sk-a2"},
+    )
+    resp = client.generate(_MESSAGES, "zephyr")
+    assert resp.input_tokens == 41
+    assert resp.output_tokens == 5

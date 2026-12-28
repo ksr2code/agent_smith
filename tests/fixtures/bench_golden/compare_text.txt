@@ -1,0 +1,14 @@
+# Bench comparison — A vs B
+- Arms: model identical — yes; split identical — yes
+- Pairs: 2 (unmatched: A 2, B 1; duplicate keys dropped: A 0, B 0) — both pass 1 | only A 0 | only B 1 | neither 0
+- Median input tokens: A 125 | B 120
+- Median requests: A 4 | B 4
+- Median wall (s): A 12.0 | B 11.5
+- Median final check (ms): A 20.0 | B 20.0
+- Final check A: rejections 2 in 2 runs | recovered 1 | false rejections 0
+- Final check B: rejections 2 in 2 runs | recovered 2 | false rejections 0
+
+| seed | task | A | B |
+| --- | --- | --- | --- |
+| 1 | 11 | pass 120/40/4/11.5 | pass 120/40/4/11.5 |
+| 1 | 12 | logic 130/50/5/12.5 | pass 120/40/4/11.5 |

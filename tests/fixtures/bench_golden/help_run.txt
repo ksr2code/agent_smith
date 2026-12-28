@@ -1,0 +1,35 @@
+usage: benchmarks.mbpp_bench run [-h] [--moulinette-dir MOULINETTE_DIR]
+                                 [--artifacts-dir ARTIFACTS_DIR]
+                                 [--devlog DEVLOG] --label LABEL --split SPLIT
+                                 --seeds SEEDS [SEEDS ...] --model MODEL
+                                 [--n-tasks N_TASKS]
+                                 [--final-check {sandbox,mcp}] [--agent-arg A]
+                                 [--config CONFIG] [--pause PAUSE]
+                                 [--provider-cooldown PROVIDER_COOLDOWN]
+                                 [--max-total-runs MAX_TOTAL_RUNS]
+                                 [--allow-dirty] [--no-false-rejection-check]
+
+options:
+  -h, --help            show this help message and exit
+  --moulinette-dir MOULINETTE_DIR
+                        Grader dir (default: $MOULINETTE_DIR or ../moulinette)
+  --artifacts-dir ARTIFACTS_DIR
+                        Where run records and the ledger live
+  --devlog DEVLOG       The append-only devlog file
+  --label LABEL
+  --split SPLIT
+  --seeds SEEDS [SEEDS ...]
+  --model MODEL
+  --n-tasks N_TASKS
+  --final-check {sandbox,mcp}
+  --agent-arg A         Extra agent CLI flag, repeatable
+  --config CONFIG       Models config read only for
+                        limits.mbpp.max_time_seconds, the agent kill timeout;
+                        the harness never forwards it to the agent, which
+                        reads the repository's models.json unless you pass
+                        --agent-arg --config=...
+  --pause PAUSE
+  --provider-cooldown PROVIDER_COOLDOWN
+  --max-total-runs MAX_TOTAL_RUNS
+  --allow-dirty
+  --no-false-rejection-check

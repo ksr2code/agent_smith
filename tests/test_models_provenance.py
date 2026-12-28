@@ -1,22 +1,33 @@
 """Provenance and contract-anchor tests for the root models.py.
 
-models.py must stay a byte-identical copy of the example moulinette's
-models_public.py behind a two-line header comment. The provenance
-test only runs when moulinette/ is present (a fresh grader clone has
-no gitignored reference material and must not fail); it discriminates
-any accidental field drift or edit of the grader contract. The import
-test always runs and pins the field names both our code and the
-grader rely on.
+models.py must stay a byte-identical copy of the moulinette grader's
+models_public.py behind a two-line header comment. The provenance test
+only runs when the grader is found (via $MOULINETTE_DIR or the
+moulinette/ sibling of this repository; a fresh clone has neither and
+must not fail); it discriminates any accidental field drift or edit of
+the grader contract. The import test always runs and pins the field
+names both our code and the grader rely on.
 """
 
 from pathlib import Path
 
 import pytest
 
+from benchmarks.moulinette import GraderNotFound, moulinette_dir
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MODELS_PATH = REPO_ROOT / "models.py"
-MOULINETTE_SOURCE = REPO_ROOT / "moulinette" / "models_public.py"
 HEADER_LINE_COUNT = 2
+
+
+def _grader_models_public() -> Path:
+    try:
+        return moulinette_dir() / "models_public.py"
+    except GraderNotFound:
+        return REPO_ROOT / "no-grader-reference" / "models_public.py"
+
+
+MOULINETTE_SOURCE = _grader_models_public()
 
 
 def test_models_is_verbatim_grader_contract() -> None:

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, call
 
@@ -597,6 +598,66 @@ input()
         parent.shutdown()
 
 
+def test_worker_environment_pins_the_locale_and_utf8(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: the Worker inheriting the host's locale settings, which
+    # map the locale archive into its limited address space, or
+    # PYTHONUTF8=0 turning its text encodings to ASCII.
+    monkeypatch.setenv("LANG", "en_US.UTF-8")
+    monkeypatch.setenv("LC_ALL", "en_US.UTF-8")
+    monkeypatch.setenv("PYTHONUTF8", "0")
+    code = """
+import os
+import sys
+input()
+assert os.environ["LC_ALL"] == "C"
+assert os.environ["PYTHONUTF8"] == "1"
+assert sys.flags.utf8_mode == 1
+assert sys.stdout.encoding.lower() == "utf-8"
+print('{"v":1,"type":"ready"}', flush=True)
+input()
+"""
+    monkeypatch.setattr(process, "_COMMAND", [sys.executable, "-c", code])
+    parent = SandboxProcess(load_config(None), [], Mock())
+    try:
+        parent.start()
+    finally:
+        parent.shutdown()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="Reads /proc; enforces RLIMIT_AS"
+)
+def test_memory_limit_leaves_room_under_a_utf8_locale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Catches: the host's locale archive counted against max_memory_mb,
+    # which left a 256 MB Worker no room for a large allocation.
+    monkeypatch.setenv("LANG", "en_US.UTF-8")
+    monkeypatch.setenv("LC_ALL", "en_US.UTF-8")
+    limited = load_config(None).model_copy(update={"max_memory_mb": 256})
+    parent = SandboxProcess(limited, [], Mock())
+    try:
+        parent.start()
+        assert parent._proc is not None
+        status = Path(f"/proc/{parent._proc.pid}/status").read_text()
+        vm_size_kb = next(
+            int(line.split()[1])
+            for line in status.splitlines()
+            if line.startswith("VmSize")
+        )
+        assert vm_size_kb < 100 * 1024
+        result = parent.execute(
+            "x = bytearray(180 * 1024 * 1024)\nprint(len(x) // (1024 * 1024))",
+            task_deadline=time.monotonic() + 20,
+        )
+        assert result.status == "ok", result.error
+        assert result.stdout == "180\n"
+    finally:
+        parent.shutdown()
+
+
 @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
 def test_worker_interrupt_preserves_output(
     interrupt: type[BaseException],
@@ -736,6 +797,25 @@ def test_dispatch_interrupt_survives_cleanup_failure(
             assert caught.value.__cause__ is failure
     finally:
         # The patch has ended, so shutdown() uses the real _stop().
+        parent.shutdown()
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_interrupt_during_a_tool_call_keeps_the_streamed_output(
+    interrupt: type[BaseException],
+) -> None:
+    # An interrupt inside a tool call must keep the earlier print output.
+    dispatch = Mock()
+    dispatch.call.side_effect = interrupt
+    parent = _tool_parent(dispatch)
+    try:
+        with pytest.raises(interrupt) as caught:
+            parent.execute(
+                "print('before')\nread_item(1)",
+                task_deadline=time.monotonic() + 10,
+            )
+        assert caught.value.stdout == "before\n"
+    finally:
         parent.shutdown()
 
 

@@ -4,6 +4,7 @@
 |---|---|---|
 | 0001 | Restricted worker subprocess as the sandbox isolation unit | Accepted |
 | 0002 | MCP client in the parent, tool stubs in the worker | Accepted |
+| 0003 | [Host sandbox with SWE-bench tools bridging into Docker](0003-swebench-layout.md) | Accepted |
 | 0004 | Action formats | Accepted |
 | 0005 | [Sandbox imports and attribute access](0005-import-policy.md) | Proposed |
 | 0006 | LLM access via one OpenAI-compatible client | Accepted |
