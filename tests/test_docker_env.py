@@ -509,7 +509,7 @@ def test_restore_sigterm_handler(monkeypatch):
 
 
 def test_startup_sweep(monkeypatch):
-    """Leave runs within the 960-second container lifetime alone."""
+    """Check that startup calls sweep(30) once and returns its count."""
     sweep = Mock(return_value=2)
     monkeypatch.setattr(env, "sweep", sweep)
     assert env.startup_sweep() == 2
