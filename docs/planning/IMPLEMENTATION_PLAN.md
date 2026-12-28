@@ -323,7 +323,8 @@ accelerator for `datetime.strptime` imports `_strptime` through the
 caller's `__import__` — allowlist `_strptime` as data; it exports no
 capabilities and re-denies `sys` at the proxy layer) — and
 `datetime.strftime` imports `time` the same way; allowlist `time` as
-data under the same proxy checks.
+data under the same proxy checks, denying its clock setters
+`clock_settime` and `clock_settime_ns` by name.
 
 `sandbox/security.py` — the policy as DATA (define these tables
 exactly; they are the heart of the defense):
