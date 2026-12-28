@@ -25,7 +25,7 @@ from sandbox.attributes import (
     compile_checked,
 )
 from sandbox.module_proxy import SafeModuleProxy
-from sandbox.output import OUTPUT_CAP, capped_output
+from sandbox.output import FINAL_ANSWER_CAP, OUTPUT_CAP, capped_output
 from sandbox.security import REMOVED_BUILTINS
 from sandbox.worker_protocol import (
     Execute,
@@ -143,8 +143,14 @@ class FinalAnswerSignal(BaseException):
 def final_answer(answer: str) -> NoReturn:
     """The Worker keeps the first answer if user code catches the signal."""
     global _answer
+    text = str(answer)
+    if len(text) > FINAL_ANSWER_CAP:
+        raise ValueError(
+            f"final answer too large: {len(text)} characters "
+            f"(limit {FINAL_ANSWER_CAP})"
+        )
     if _answer is None:
-        _answer = str(answer)
+        _answer = text
     raise FinalAnswerSignal()
 
 
@@ -268,15 +274,28 @@ def _execute(
             result.status = "keyboard_interrupt"
         except SystemExit as exc:
             result.status = "system_exit"
-            result.exit_code = (
-                exc.code
-                if isinstance(exc.code, (int, str, type(None)))
-                else str(exc.code)
-            )
+            raw = exc.code
+            if isinstance(raw, bool):
+                raw = int(raw)
+            # Keep the reported code small: cap text, describe huge ints.
+            if isinstance(raw, str):
+                result.exit_code = capped_output(raw, len(raw))
+            elif (
+                isinstance(raw, int)
+                and not isinstance(raw, bool)
+                and not -(2**63) <= raw < 2**64
+            ):
+                result.exit_code = f"<exit code with {raw.bit_length()} bits>"
+            elif isinstance(raw, (int, str, type(None))):
+                result.exit_code = raw
+            else:
+                text = str(raw)
+                result.exit_code = capped_output(text, len(text))
         # If the code runs 1 / 0, return the error and accept the next entry.
         except BaseException as exc:  # noqa: BLE001
             result.status = "error"
-            result.error = f"{type(exc).__name__}: {exc}"
+            text = f"{type(exc).__name__}: {exc}"
+            result.error = capped_output(text, len(text))
         finally:
             answer = take_final_answer()
     result.stdout = output.output()

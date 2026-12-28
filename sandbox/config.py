@@ -31,6 +31,7 @@ DEFAULT_IMPORTS = (
     "array",
     "cmath",
     "_strptime",  # datetime.strptime loads this when parsing a date.
+    "time",  # datetime.strftime loads it when formatting a date.
 )
 
 

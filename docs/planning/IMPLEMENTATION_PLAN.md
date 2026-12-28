@@ -175,8 +175,9 @@ documented provenance files), `.gitignore` (`.env`, `cache/`,
 packages, `sandbox_template.json` (the subject's default allowlist —
 **20 entries**: four `root` + `root.*` pairs plus twelve single
 modules — with `/testbed`, `/tmp/agent`, 30 s, 512 MB; plus the
-`_strptime` runtime shim documented in T07, so the template is
-"subject defaults + one documented addition", never "verbatim").
+`_strptime` and `time` runtime shims documented in T07, so the
+template is "subject defaults + two documented additions", never
+"verbatim").
 
 Makefile: `test`, `sandbox-tests`, `sandbox-tests-linux` (security
 suite inside `ghcr.io/astral-sh/uv:python3.10-bookworm`, repo mounted
@@ -320,7 +321,10 @@ defaults from the config module; the allowlist lives in DATA, mirrored
 in `sandbox_template.json`; known CPython fact to encode now: the C
 accelerator for `datetime.strptime` imports `_strptime` through the
 caller's `__import__` — allowlist `_strptime` as data; it exports no
-capabilities and re-denies `sys` at the proxy layer).
+capabilities and re-denies `sys` at the proxy layer) — and
+`datetime.strftime` imports `time` the same way; allowlist `time` as
+data under the same proxy checks, denying its clock setters
+`clock_settime` and `clock_settime_ns` by name.
 
 `sandbox/security.py` — the policy as DATA (define these tables
 exactly; they are the heart of the defense):

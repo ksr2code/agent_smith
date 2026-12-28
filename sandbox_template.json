@@ -20,7 +20,8 @@
     "datetime.*",
     "array",
     "cmath",
-    "_strptime"
+    "_strptime",
+    "time"
   ],
   "allowed_directories": [
     "/testbed",
