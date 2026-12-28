@@ -384,6 +384,32 @@ print("{:%Y}".format(d))
     assert result.stdout == "2026-01-01\n2026\n01.01.2026\n2026\n"
 
 
+@pytest.mark.parametrize("name", ["clock_settime", "clock_settime_ns"])
+def test_time_clock_setter_denied(sandbox: SandboxProcess, name: str) -> None:
+    # Catches: a clock setter readable in the time proxy.
+    # ❌ time.clock_settime, time.clock_settime_ns
+    code = f"""
+import time
+time.{name}
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    _assert_attribute_denied(result)
+
+
+def test_time_clock_users_still_allowed(sandbox: SandboxProcess) -> None:
+    # Catches: the clock-setter denial breaking time formatting.
+    code = """
+import time
+before = time.monotonic()
+time.sleep(0)
+after = time.monotonic()
+print(before <= after, time.strftime("%Y", time.gmtime(0)))
+"""
+    result = sandbox.execute(code, task_deadline=time.monotonic() + 30)
+    assert result.status == "ok", result.error
+    assert result.stdout == "True 1970\n"
+
+
 # --- Worker imports - allowed and denied examples ------------------------
 
 
@@ -1499,7 +1525,7 @@ blocked_attributes = {{
     "CodeType", "FunctionType", "LambdaType", "FrameType", "TracebackType",
     "BuiltinFunctionType", "MethodType", "ModuleType",
     "attrgetter", "methodcaller", "Formatter", "vformat", "get_field",
-    "ForwardRef", "get_type_hints",
+    "ForwardRef", "get_type_hints", "clock_settime", "clock_settime_ns",
     "singledispatch", "singledispatchmethod", "UserString",
     "update_wrapper", "wraps", "get_args",
 }}
