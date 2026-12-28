@@ -11,7 +11,12 @@ from typing import Any
 import bench_helpers
 import pytest
 from test_bench_moulinette import FakeRunner, _make_grader
-from test_swebench_rules import SWE_TASK_EVAL_SCRIPT, swe_solution, swe_step
+from test_swebench_rules import (
+    SWE_TASK_EVAL_SCRIPT,
+    no_work_solution,
+    swe_solution,
+    swe_step,
+)
 
 from benchmarks import cli, swebench, swebench_bench
 from benchmarks.mbpp import MBPP_PROFILE
@@ -660,9 +665,7 @@ def test_swebench_retry_follows_the_no_progress_rule(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _grader_stub(monkeypatch, present=True)
-    ctx, _ = _swe_ctx(
-        tmp_path, swe_solution(success=False, iterations=0), wall=1.0
-    )
+    ctx, _ = _swe_ctx(tmp_path, no_work_solution(), wall=1.0)
     facts = swebench_build_facts(ctx)
     assert swebench_retry(ctx, facts) is True
     ctx, _ = _swe_ctx(

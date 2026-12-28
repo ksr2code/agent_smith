@@ -299,6 +299,17 @@ def task_field(task_file: Path, name: str) -> object:
     return data[name]
 
 
+def recorded_model_work(solution: SolutionOutput) -> bool:
+    """Whether the artifact records any model work."""
+    return bool(
+        solution.iterations
+        or solution.total_requests
+        or solution.total_input_tokens
+        or solution.total_output_tokens
+        or solution.steps
+    )
+
+
 def should_retry(
     *,
     exit_code: int | None,
@@ -312,7 +323,7 @@ def should_retry(
         return False
     if solution is None:
         return True
-    return not solution.success and solution.iterations == 0
+    return not solution.success and not recorded_model_work(solution)
 
 
 def stamp_crash(

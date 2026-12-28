@@ -84,6 +84,20 @@ def swe_solution(**overrides: Any) -> SolutionOutput:
     return SolutionOutput(**fields)
 
 
+def no_work_solution(**overrides: Any) -> SolutionOutput:
+    fields: dict[str, Any] = {
+        "success": False,
+        "solution": "",
+        "iterations": 0,
+        "total_requests": 0,
+        "total_input_tokens": 0,
+        "total_output_tokens": 0,
+        "steps": [],
+    }
+    fields.update(overrides)
+    return swe_solution(**fields)
+
+
 def test_pool_matches_the_graders_exam_pool() -> None:
     assert SWEBENCH_POOL == (
         "django__django-11066",
@@ -429,7 +443,13 @@ def test_debug_keys_run_on_a_dirty_tree(
     ("exit_code", "timed_out", "solution", "expected"),
     [
         (0, False, None, True),
-        (0, False, swe_solution(success=False, iterations=0), True),
+        (0, False, no_work_solution(), True),
+        (0, False, no_work_solution(iterations=1), False),
+        (0, False, no_work_solution(total_requests=1), False),
+        (0, False, no_work_solution(total_input_tokens=1), False),
+        (0, False, no_work_solution(total_output_tokens=1), False),
+        (0, False, no_work_solution(steps=[swe_step(1)]), False),
+        (0, False, swe_solution(success=False, iterations=0), False),
         (0, False, swe_solution(success=False, iterations=3), False),
         (0, False, swe_solution(success=True), False),
         (1, False, None, False),
