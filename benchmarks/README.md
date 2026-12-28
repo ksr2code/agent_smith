@@ -141,12 +141,13 @@ successful artifact), `rescue` (a non-empty patch from a failed
 run) or `none` — read from the artifact fields only.
 
 A no-progress first attempt — no loadable artifact, or
-`success: false` with `iterations == 0`, on exit 0 or a signal
-death — runs once more; a timeout, a usage error (exit 1 or 2) or
-an unknown exit status never retries, and an artifact recording
-any model iteration is never re-run, even when it failed. The
-first attempt's files move to `attempt-1/`, and the devlog keeps
-one row, the second attempt's record.
+`success: false` with no recorded model work (zero iterations,
+requests and tokens, and no steps), on exit 0 or a signal death —
+runs once more; a timeout, a usage error (exit 1 or 2) or an
+unknown exit status never retries, and an artifact recording any
+model work is never re-run, even when it failed. The first
+attempt's files move to `attempt-1/`, and the devlog keeps one
+row, the second attempt's record.
 
 Wall time over the 900 s limit is overtime: the outcome becomes
 `latency` even with a passing artifact.
