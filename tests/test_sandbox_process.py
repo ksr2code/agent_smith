@@ -1043,6 +1043,27 @@ def test_huge_exit_code_int_is_bounded() -> None:
         parent.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("literal", "expected"),
+    [("True", 1), ("False", 0), ("0", 0), ("1", 1)],
+)
+def test_boolean_exit_code_reaches_parent_as_int(
+    literal: str, expected: int
+) -> None:
+    # A boolean exit code arrives as the matching integer.
+    parent = SandboxProcess(load_config(None), [], Mock())
+    try:
+        with pytest.raises(SystemExit) as caught:
+            parent.execute(
+                f"raise SystemExit({literal})",
+                task_deadline=time.monotonic() + 30,
+            )
+        assert type(caught.value.code) is int
+        assert caught.value.code == expected
+    finally:
+        parent.shutdown()
+
+
 def test_oversized_exit_code_in_a_worker_message_is_invalid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

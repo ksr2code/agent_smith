@@ -275,6 +275,8 @@ def _execute(
         except SystemExit as exc:
             result.status = "system_exit"
             raw = exc.code
+            if isinstance(raw, bool):
+                raw = int(raw)
             # Keep the reported code small: cap text, describe huge ints.
             if isinstance(raw, str):
                 result.exit_code = capped_output(raw, len(raw))
