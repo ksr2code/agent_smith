@@ -143,6 +143,9 @@ def default_docker_host(runtime_dir: Path | None = None) -> str | None:
     return None
 
 
+GRADER_SHIM_DIR = Path(__file__).resolve().parent / "grader_shim"
+
+
 def grader_env(
     moulinette: Path,
     base: Mapping[str, str] | None = None,
@@ -152,6 +155,11 @@ def grader_env(
     env = dict(base) if base is not None else dict(os.environ)
     env.pop("VIRTUAL_ENV", None)
     env["UV_PROJECT_ENVIRONMENT"] = str(moulinette / ".venv")
+    pythonpath = env.get("PYTHONPATH")
+    if pythonpath:
+        env["PYTHONPATH"] = f"{GRADER_SHIM_DIR}{os.pathsep}{pythonpath}"
+    else:
+        env["PYTHONPATH"] = str(GRADER_SHIM_DIR)
     if "DOCKER_HOST" not in env:
         docker_host = default_docker_host(runtime_dir)
         if docker_host is not None:

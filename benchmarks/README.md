@@ -33,6 +33,19 @@ Artifacts live under `cache/mbpp_bench/` and `cache/swebench_bench/`
 by default (`--artifacts-dir`); devlogs at `benchmarks/mbpp_devlog.md`
 and `benchmarks/swebench_devlog.md`.
 
+## Grader (moulinette)
+
+Every grader subprocess runs under the env built by `grader_env()`.
+The shipped grader wraps `multiprocess`'s `ResourceTracker.__del__`
+at import, but multiprocess 0.70.18 no longer defines it, so the CLI
+would die with `AttributeError` before doing its job
+(docs/grader-notes.md, quirk 2). `grader_env()` therefore puts
+`benchmarks/grader_shim/` first on the grader's `PYTHONPATH`; its
+`sitecustomize.py` defines a no-op `__del__` only when the installed
+multiprocess lacks one. The agent keeps the harness environment
+unchanged (`env=None` in `benchmarks/runner.py`) — the shim reaches
+grader subprocesses only.
+
 ## SWE-bench runs
 
     python -m benchmarks.swebench_bench run \

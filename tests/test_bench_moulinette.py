@@ -1,7 +1,10 @@
 """Grader access: dir resolution, env hygiene, validate parsing, commands."""
 
+import os
 import shutil
 import socket
+import subprocess
+import sys
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -187,6 +190,98 @@ def test_grader_env_hygiene(tmp_path: Path) -> None:
     with_docker = {**base, "DOCKER_HOST": "tcp://kept:2375"}
     env = grader_env(grader, base=with_docker, runtime_dir=runtime_dir)
     assert env["DOCKER_HOST"] == "tcp://kept:2375"
+
+
+def test_grader_env_prepends_the_shim_dir_to_pythonpath(
+    tmp_path: Path,
+) -> None:
+    grader = _make_grader(tmp_path / "grader")
+    env = grader_env(grader, base={"PATH": "x"})
+    assert env["PYTHONPATH"] == str(moulinette.GRADER_SHIM_DIR)
+
+
+def test_grader_env_keeps_an_existing_pythonpath_after_the_shim(
+    tmp_path: Path,
+) -> None:
+    grader = _make_grader(tmp_path / "grader")
+    base = {"PATH": "x", "PYTHONPATH": "/existing"}
+    env = grader_env(grader, base=base)
+    assert env["PYTHONPATH"] == os.pathsep.join(
+        [str(moulinette.GRADER_SHIM_DIR), "/existing"]
+    )
+
+
+STUB_WITHOUT_DEL = """\
+class ResourceTracker:
+    def register(self) -> int:
+        return 1
+"""
+
+STUB_WITH_DEL = """\
+class ResourceTracker:
+    def __del__(self) -> None:
+        pass
+"""
+
+PROBE_CALL_DEL = """\
+import multiprocess.resource_tracker as rt
+rt.ResourceTracker().__del__()
+print("call-ok")
+"""
+
+PROBE_DEL_QUALNAME = """\
+import multiprocess.resource_tracker as rt
+print(rt.ResourceTracker.__del__.__qualname__)
+"""
+
+
+def _run_python_with_shim(
+    tmp_path: Path, stub_body: str | None, probe: str
+) -> subprocess.CompletedProcess[str]:
+    pythonpath = str(moulinette.GRADER_SHIM_DIR)
+    if stub_body is not None:
+        stub_root = tmp_path / "stubhome"
+        package = stub_root / "multiprocess"
+        package.mkdir(parents=True)
+        (package / "__init__.py").touch()
+        (package / "resource_tracker.py").write_text(
+            stub_body, encoding="utf-8"
+        )
+        pythonpath += os.pathsep + str(stub_root)
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONPATH": pythonpath,
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    return subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        env=env,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+def test_shim_adds_a_noop_del_when_the_tracker_lacks_one(
+    tmp_path: Path,
+) -> None:
+    proc = _run_python_with_shim(tmp_path, STUB_WITHOUT_DEL, PROBE_CALL_DEL)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "call-ok"
+
+
+def test_shim_leaves_an_existing_del_untouched(tmp_path: Path) -> None:
+    proc = _run_python_with_shim(tmp_path, STUB_WITH_DEL, PROBE_DEL_QUALNAME)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "ResourceTracker.__del__"
+
+
+def test_shim_stays_quiet_when_the_import_fails(tmp_path: Path) -> None:
+    proc = _run_python_with_shim(tmp_path, None, 'print("started")')
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "started"
+    assert "sitecustomize" not in proc.stderr
 
 
 def test_docker_socket_is_preferred_over_podman(tmp_path: Path) -> None:
