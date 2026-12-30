@@ -7,6 +7,7 @@ import ast
 import builtins
 import fnmatch
 import io
+import json
 import os
 import posixpath
 import re
@@ -493,6 +494,36 @@ def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
         proc.kill()
 
 
+# Run once per scan. Send one JSON line per file so embedded newlines
+# and quotes survive the trip from the container to the host.
+_SCAN_FILES = """
+import fnmatch
+import json
+import os
+import sys
+from pathlib import Path
+
+directory, mode, *ignored = sys.argv[1:]
+for parent, dirs, names in os.walk(directory, followlinks=False):
+    if ".git" in dirs:
+        dirs.remove(".git")
+    if mode == "python":
+        dirs[:] = [d for d in dirs if not any(
+            fnmatch.fnmatch(d, pattern) for pattern in ignored
+        )]
+    for name in names:
+        path = Path(parent) / name
+        if mode == "list":
+            print(json.dumps(str(path)))
+        elif name.endswith(".py") and path.is_file():
+            try:
+                text = path.read_bytes().decode("utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            print(json.dumps([str(path), text]))
+"""
+
+
 class DockerBackend:
     """Use the running container selected by AGENT_CONTAINER."""
 
@@ -689,13 +720,72 @@ class DockerBackend:
             ["sh", "-c", command], workdir, None, timeout, strict=strict
         )
 
+    def write_text(self, display: str, text: str) -> None:
+        """Write UTF-8 bytes from stdin to a new or existing regular file.
+
+        Reject paths outside the project and special files before writing.
+        Raise ToolError if the container cannot finish the write.
+        """
+        path = self.confine(display)
+        if self._test("-e", path) and not self._test("-f", path):
+            raise ToolError(f"not a regular file: {path}")
+        # Keep quotes, dollar signs and line endings exactly as supplied.
+        script = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())"
+        )
+        try:
+            result = self.run(
+                ["python3", "-I", "-S", "-c", script, path],
+                ".",
+                text,
+                COMMAND_TIMEOUT_S,
+            )
+        except CommandTimeout as exc:
+            raise ToolError(f"write timed out: {path}") from exc
+        if result.exit_code:
+            raise ToolError(f"cannot write {path}: {result.stderr.strip()}")
+
+    def _scan_files(self, directory: str, mode: str) -> Iterator[bytes]:
+        """Collect all records in one Docker call or raise ToolError."""
+        ignored = [p[:-1] for p in PATCH_IGNORE if p.endswith("/")]
+        # A complete source tree can exceed the user command output cap.
+        result = self._exec(
+            "python3", "-I", "-S", "-c", _SCAN_FILES, directory, mode, *ignored
+        )
+        if result.returncode:
+            detail = result.stderr.decode("utf-8", "replace").strip()
+            raise ToolError(f"cannot scan {directory}: {detail}")
+        yield from io.BytesIO(result.stdout)
+
+    def list_files(self, directory: str) -> list[str]:
+        """Return sorted project-relative paths, excluding .git entries."""
+        directory = self.confine(directory)
+        paths = []
+        for record in self._scan_files(directory, "list"):
+            rel = self.relative_of(json.loads(record))
+            if ".git" not in Path(rel).parts:
+                paths.append(rel)
+        return sorted(paths)
+
+    def iter_python_files(self) -> Iterator[tuple[str, str]]:
+        """Yield each searchable Python file's absolute path and UTF-8 text.
+
+        Skip ignored paths, non-regular files and unreadable source files.
+        The host tools use the same search and formatting rules in both modes.
+        """
+        for record in self._scan_files(self.root, "python"):
+            path, text = json.loads(record)
+            if not _file_ignored(self.relative_of(path)):
+                yield path, text
+
     # Keep unfinished Docker operations from accessing the host.
     def _unavailable(self, *args: object, **kwargs: object) -> NoReturn:
         """Raise ToolError for Docker operations that are still pending."""
         raise ToolError("This operation is not available in Docker mode yet")
 
-    write_text = list_files = _unavailable
-    iter_python_files = base_commit = is_repo_top_level = _unavailable
+    base_commit = is_repo_top_level = _unavailable
 
 
 def get_backend() -> Backend:

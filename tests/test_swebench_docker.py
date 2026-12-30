@@ -14,7 +14,7 @@ import mcp_tools_swebench as tools
 from mcp_tools_swebench import read_file
 from models import SWEBenchTaskInput
 
-# Opt in with T23_DOCKER_TESTS=1 and a cached linux/amd64 Debian image.
+# Opt in with T23_DOCKER_TESTS=1 and a cached linux/amd64 Python image.
 real = pytest.mark.skipif(
     os.getenv("T23_DOCKER_TESTS") != "1",
     reason="Set T23_DOCKER_TESTS=1 to run the real Docker comparison",
@@ -46,7 +46,7 @@ def container(project: Path) -> Iterator[docker_env.Container]:
     task = SWEBenchTaskInput(
         instance_id="fixture",
         problem_statement="",
-        docker_image="debian:bookworm-slim",
+        docker_image="python:3.10-slim-bookworm",
         eval_script="",
     )
     box = docker_env.start_instance_container(task, uuid4().hex)
@@ -262,3 +262,75 @@ def test_container_command_timeout(container: docker_env.Container) -> None:
     # 3. Use container.exec() for a separate check in the same container.
     #    Wait 2 s, then check that the timed-out command never created late.
     container.exec(["sh", "-c", "sleep 2; test ! -e /testbed/late"])
+
+
+@real
+def test_container_file_tools(
+    project: Path,
+    container: docker_env.Container,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compare file edits, listings and searches on the host and in Docker.
+
+    1. Run the same edit and searches on both copies.
+    2. Compare results after accounting for the different project roots.
+    3. Check that later Docker writes leave the host copy alone.
+    """
+
+    def exercise() -> list[str]:
+        return [
+            tools.edit_file("pkg/core.py", "a + b", "a - b"),
+            tools.read_file("pkg/core.py"),
+            tools.list_files("pkg"),
+            tools.search_code("add"),
+            tools.search_function_or_class_definition_in_code("add"),
+            tools.find_references("add", "pkg/core.py", 1),
+        ]
+
+    # Include a real reference, an ignored build file and a hidden Git file.
+    package = project / "pkg"
+    for name in ("usage.py", "build/generated.py", ".git/hidden.py"):
+        path = package / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("answer = add(1, 2)\n", encoding="utf-8")
+    container.copy_in(package, "/testbed")
+    # 1. Save all six host results before switching to Docker.
+    host = exercise()
+    assert "usage.py" in host[-1]
+    monkeypatch.setenv("AGENT_CONTAINER", container.id)
+    monkeypatch.setenv("TESTBED_PATH", "/testbed")
+    # 2. Search results print absolute paths, so match their root prefixes.
+    expected = [result.replace(str(project), "/testbed") for result in host]
+    assert exercise() == expected
+
+    # 3. Change only the container file and check both copies.
+    backend = tools.get_backend()
+    text = "a'b $HOME 你好\r\n"
+    backend.write_text("pkg/core.py", text)
+    assert backend.read_text("pkg/core.py") == text
+    assert "a - b" in (package / "core.py").read_text(encoding="utf-8")
+    with pytest.raises(tools.ToolError, match="escapes"):
+        backend.write_text("../outside", text)
+    with pytest.raises(tools.ToolError, match="regular file"):
+        backend.write_text("pkg", text)
+
+
+def test_one_docker_call_reads_all_python_files(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Read two source files in one call and report a failed scan."""
+    monkeypatch.setattr(tools.DockerBackend, "is_dir", Mock(return_value=True))
+    backend = tools.DockerBackend("box-a", "/testbed")
+    records = b'["/testbed/a.py", "a = 1"]\n["/testbed/b.py", "b = 2"]\n'
+    scan = Mock(return_value=subprocess.CompletedProcess([], 0, records, b""))
+    monkeypatch.setattr(backend, "_exec", scan)
+    assert list(backend.iter_python_files()) == [
+        ("/testbed/a.py", "a = 1"),
+        ("/testbed/b.py", "b = 2"),
+    ]
+    scan.assert_called_once()
+
+    # A failed scan must not look like a project with no Python files.
+    scan.return_value = subprocess.CompletedProcess([], 1, b"", b"scan failed")
+    with pytest.raises(tools.ToolError, match="scan failed"):
+        list(backend.iter_python_files())
