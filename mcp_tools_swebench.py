@@ -47,7 +47,7 @@ SEARCH_LINE_CAP = 2000
 SEARCH_HIT_CAP = 200
 PATCH_ADD_CHUNK = 100  # git add -N argv chunk size (very many paths)
 STREAM_CAP_BYTES = 4 * 1024 * 1024  # kept per stream; the rest is counted
-DRAIN_GRACE_S = 2.0  # post-kill deadline for reader threads
+DRAIN_GRACE_S = 2.0  # Seconds allowed for output to finish.
 
 mcp = FastMCP("swebench-tools")
 
@@ -324,8 +324,14 @@ class LocalBackend:
     ) -> CommandResult:
         if not argv:
             raise ToolError("argv must not be empty")
-        return self._spawn_and_capture(
-            argv, False, workdir, stdin, timeout, strict, argv[0]
+        return _spawn_and_capture(
+            argv,
+            shell=False,
+            cwd=self.root if workdir == "." else Path(workdir),
+            stdin=stdin,
+            timeout=timeout,
+            strict=strict,
+            fail_label=argv[0],
         )
 
     def run_shell(
@@ -336,113 +342,126 @@ class LocalBackend:
         *,
         strict: bool = False,
     ) -> CommandResult:
-        return self._spawn_and_capture(
-            command, True, workdir, None, timeout, strict, "command"
+        return _spawn_and_capture(
+            command,
+            shell=True,
+            cwd=self.root if workdir == "." else Path(workdir),
+            stdin=None,
+            timeout=timeout,
+            strict=strict,
+            fail_label="command",
         )
 
-    def _spawn_and_capture(
-        self,
-        args: list[str] | str,
-        shell: bool,
-        workdir: str,
-        stdin: str | None,
-        timeout: float,
-        strict: bool,
-        fail_label: str,
-    ) -> CommandResult:
-        """Spawn in BYTES mode; capture with bounded, threaded drains."""
-        try:
-            proc = subprocess.Popen(
-                args,
-                cwd=self.root if workdir == "." else Path(workdir),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                shell=shell,
-                start_new_session=True,
-                env=_child_env(),
-            )
-        except OSError as exc:
-            raise ToolError(f"cannot run {fail_label}: {exc}") from exc
-        out_buf: list[bytes] = []
-        err_buf: list[bytes] = []
-        dropped_out = [0]
-        dropped_err = [0]
-        assert proc.stdout is not None and proc.stderr is not None
-        readers = [
-            threading.Thread(
-                target=_drain_stream,
-                args=(proc.stdout, out_buf, dropped_out),
-                daemon=True,
-            ),
-            threading.Thread(
-                target=_drain_stream,
-                args=(proc.stderr, err_buf, dropped_err),
-                daemon=True,
-            ),
-        ]
-        for reader in readers:
-            reader.start()
-        # The stdin write can block forever; keep it off the timed wait.
-        if stdin is not None and proc.stdin is not None:
-            payload = stdin.encode("utf-8")
 
-            def _write_stdin() -> None:
-                try:
-                    proc.stdin.write(payload)  # type: ignore[union-attr]
-                    proc.stdin.close()  # type: ignore[union-attr]
-                except OSError:
-                    pass  # the child exited before reading stdin
+def _spawn_and_capture(
+    args: list[str] | str,
+    *,
+    shell: bool,
+    cwd: Path | None,
+    stdin: str | None,
+    timeout: float,
+    strict: bool,
+    fail_label: str,
+    docker_deadline: float | None = None,
+) -> CommandResult:
+    """Spawn in BYTES mode; capture with bounded, threaded drains."""
+    try:
+        proc = subprocess.Popen(
+            args,
+            cwd=cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=shell,
+            start_new_session=True,
+            env=_child_env(),
+        )
+    except OSError as exc:
+        raise ToolError(f"cannot run {fail_label}: {exc}") from exc
+    out_buf: list[bytes] = []
+    err_buf: list[bytes] = []
+    dropped_out = [0]
+    dropped_err = [0]
+    assert proc.stdout is not None and proc.stderr is not None
+    readers = [
+        threading.Thread(
+            target=_drain_stream,
+            args=(proc.stdout, out_buf, dropped_out),
+            daemon=True,
+        ),
+        threading.Thread(
+            target=_drain_stream,
+            args=(proc.stderr, err_buf, dropped_err),
+            daemon=True,
+        ),
+    ]
+    for reader in readers:
+        reader.start()
+    # The stdin write can block forever; keep it off the timed wait.
+    if stdin is not None and proc.stdin is not None:
+        payload = stdin.encode("utf-8")
 
-            writer = threading.Thread(target=_write_stdin, daemon=True)
-            writer.start()
-        elif proc.stdin is not None:
+        def _write_stdin() -> None:
             try:
-                proc.stdin.close()  # EOF for children reading stdin
+                proc.stdin.write(payload)  # type: ignore[union-attr]
+                proc.stdin.close()  # type: ignore[union-attr]
             except OSError:
-                pass
-        timed_out = False
+                pass  # the child exited before reading stdin
+
+        writer = threading.Thread(target=_write_stdin, daemon=True)
+        writer.start()
+    elif proc.stdin is not None:
         try:
-            proc.wait(timeout=timeout)
+            proc.stdin.close()  # EOF for children reading stdin
+        except OSError:
+            pass
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_tree(proc)
+    # After the process exits or we kill it, give both readers up to
+    # 2 more seconds total to read any remaining stdout and stderr.
+    drain_deadline = time.monotonic() + DRAIN_GRACE_S
+    for reader in readers:
+        remaining = drain_deadline - time.monotonic()
+        if remaining > 0:
+            reader.join(remaining)
+    if timed_out:
+        # Reap the killed child; ignore this wait's own expiry.
+        try:
+            proc.wait(timeout=0.5)
         except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_tree(proc)
-        # Bounded drain: a stray descendant costs at most DRAIN_GRACE_S.
-        drain_deadline = time.monotonic() + DRAIN_GRACE_S
-        for reader in readers:
-            remaining = drain_deadline - time.monotonic()
-            if remaining > 0:
-                reader.join(remaining)
-        if timed_out:
-            # Reap the killed child; ignore this wait's own expiry.
+            pass
+    raw_out = b"".join(out_buf)
+    raw_err = b"".join(err_buf)
+    dropped_total = dropped_out[0] + dropped_err[0]
+    abandoned = any(reader.is_alive() for reader in readers)
+    stdout = raw_out.decode("utf-8", errors="replace")
+    stderr = raw_err.decode("utf-8", errors="replace")
+    # GNU timeout kills its own process group (128 + SIGKILL = 137).
+    # Preserve an explicit exit 137 if it arrived before the deadline.
+    if docker_deadline is not None and proc.returncode == 137:
+        timed_out = timed_out or time.monotonic() >= docker_deadline
+    if timed_out:
+        # A timeout wins over the strict encoding check.
+        raise CommandTimeout(stdout, stderr, dropped_total, abandoned)
+    if strict:
+        for label, raw in (("stdout", raw_out), ("stderr", raw_err)):
             try:
-                proc.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                pass
-        raw_out = b"".join(out_buf)
-        raw_err = b"".join(err_buf)
-        dropped_total = dropped_out[0] + dropped_err[0]
-        abandoned = any(reader.is_alive() for reader in readers)
-        stdout = raw_out.decode("utf-8", errors="replace")
-        stderr = raw_err.decode("utf-8", errors="replace")
-        if timed_out:
-            # A timeout wins over the strict encoding check.
-            raise CommandTimeout(stdout, stderr, dropped_total, abandoned)
-        if strict:
-            for label, raw in (("stdout", raw_out), ("stderr", raw_err)):
-                try:
-                    raw.decode("utf-8")
-                except UnicodeDecodeError as exc:
-                    raise ToolError(
-                        f"command {label} is not valid UTF-8: {exc}"
-                    ) from exc
-        return CommandResult(
-            exit_code=proc.returncode if proc.returncode is not None else -1,
-            stdout=stdout,
-            stderr=stderr,
-            dropped_bytes=dropped_total,
-            abandoned=abandoned,
-        )
+                raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ToolError(
+                    f"command {label} is not valid UTF-8: {exc}"
+                ) from exc
+    return CommandResult(
+        exit_code=proc.returncode if proc.returncode is not None else -1,
+        stdout=stdout,
+        stderr=stderr,
+        dropped_bytes=dropped_total,
+        abandoned=abandoned,
+    )
 
 
 def _drain_stream(
@@ -602,12 +621,80 @@ class DockerBackend:
                 f"cannot decode {display} as UTF-8: {exc}"
             ) from exc
 
+    def run(
+        self,
+        argv: list[str],
+        workdir: str,
+        stdin: str | None,
+        timeout: float,
+        *,
+        strict: bool = False,
+    ) -> CommandResult:
+        """Run a program in the already-running container without a shell.
+
+        For example, run(["cat"], "pkg", "hello\\n", 5) starts cat in
+        /testbed/pkg when the project root is /testbed. Docker sends
+        "hello\\n" to cat's standard input. None sends no input.
+
+        Return the program's exit code, stdout, and stderr in CommandResult.
+        If the command exceeds its time limit, raise CommandTimeout with
+        whatever output was captured before it stopped.
+        Raise ToolError if argv is empty, the working directory path contains
+        NUL or escapes the project root, Docker cannot be started, or output
+        contains invalid UTF-8 with strict=True.
+        """
+        if not argv:
+            raise ToolError("argv must not be empty")
+        directory = self.confine(workdir)
+        # Example: run(["cat"], "pkg", "hello\n", 5) in box-a.
+        # Each row adds to the command above it:
+        #   docker exec
+        #     + -i                          (let cat read the input)
+        #     + -w /testbed/pkg box-a        (folder, then container)
+        #     + timeout -s KILL -- 5 cat     (run cat for up to 5 seconds)
+        # Input: "hello\n" -> cat -> stdout: "hello\n".
+        command = ["docker", "exec"]
+        if stdin is not None:
+            command.append("-i")  # Add one list item.
+        command.extend(["-w", directory, self.container_id])  # Add each item.
+        command.extend(["timeout", "-s", "KILL", "--", str(timeout), *argv])
+        return _spawn_and_capture(
+            command,
+            shell=False,
+            cwd=None,  # -w defaults to the project root (e.g. /testbed).
+            stdin=stdin,
+            # With timeout=5, cat has 5 seconds inside the container.
+            # On the host, Python waits up to 5 + 2 = 7 seconds for
+            # docker exec to exit. The reader wait starts after that.
+            timeout=timeout + DRAIN_GRACE_S,
+            strict=strict,
+            fail_label="docker exec",
+            docker_deadline=time.monotonic() + timeout,
+        )
+
+    def run_shell(
+        self,
+        command: str,
+        workdir: str,
+        timeout: float,
+        *,
+        strict: bool = False,
+    ) -> CommandResult:
+        """Run a shell command in the container and return its captured output.
+
+        Only the container shell interprets pipes and redirects. A timeout
+        raises CommandTimeout with any output collected before the kill.
+        """
+        return self.run(
+            ["sh", "-c", command], workdir, None, timeout, strict=strict
+        )
+
     # Keep unfinished Docker operations from accessing the host.
     def _unavailable(self, *args: object, **kwargs: object) -> NoReturn:
         """Raise ToolError for Docker operations that are still pending."""
         raise ToolError("This operation is not available in Docker mode yet")
 
-    run = run_shell = write_text = list_files = _unavailable
+    write_text = list_files = _unavailable
     iter_python_files = base_commit = is_repo_top_level = _unavailable
 
 

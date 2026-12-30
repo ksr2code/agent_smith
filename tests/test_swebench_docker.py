@@ -142,3 +142,123 @@ def test_container_paths(monkeypatch: pytest.MonkeyPatch) -> None:
         tools.get_backend()
     # Read the last command and skip the leading docker and exec.
     assert run.call_args.args[0][2:] == ["box-b", "test", "-d", "/missing"]
+
+
+def test_container_command_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check three command scenarios with a mock that records each call.
+
+    1. run() passes the container, working directory, and literal arguments.
+       It sends stdin separately and returns the mock's exit code.
+    2. run_shell() passes the full pipeline as one argument to sh -c.
+    3. An empty command or an out-of-project directory raises ToolError
+       before the mock is called.
+    """
+    monkeypatch.setattr(tools.DockerBackend, "is_dir", Mock(return_value=True))
+    backend = tools.DockerBackend("box-a", "/testbed")
+    capture = Mock(return_value=tools.CommandResult(7, "", "error", 0, False))
+    monkeypatch.setattr(tools, "_spawn_and_capture", capture)
+
+    # 1. Valid run(): pass the command arguments and stdin to the mock.
+    result = backend.run(["echo", "two words", "$HOME"], "pkg", "a'b", 5)
+    command = capture.call_args.args[0]
+    assert command[:6] == [
+        "docker",
+        "exec",
+        "-i",
+        "-w",
+        "/testbed/pkg",
+        "box-a",
+    ]
+    # Full command list with indices:
+    #   0 "docker", 1 "exec", 2 "-i", 3 "-w", 4 "/testbed/pkg", 5 "box-a"
+    #   6 "timeout", 7 "-s", 8 "KILL", 9 "--", 10 "5"
+    #   11 "echo" (-3), 12 "two words" (-2), 13 "$HOME" (-1)
+    # There are 14 items, so [-3:] starts at 14 - 3 = 11 and takes 11 to 13.
+    assert command[-3:] == ["echo", "two words", "$HOME"]
+    assert capture.call_args.kwargs["stdin"] == "a'b"
+    assert result.exit_code == 7
+
+    # 2. Valid run_shell(): pass the whole pipeline to sh -c.
+    backend.run_shell("echo a | cat", ".", 5)
+    command = capture.call_args.args[0]
+    assert command[:5] == ["docker", "exec", "-w", "/testbed", "box-a"]
+    # Full command list with indices:
+    #   0 "docker", 1 "exec", 2 "-w", 3 "/testbed", 4 "box-a"
+    #   5 "timeout", 6 "-s", 7 "KILL", 8 "--", 9 "5"
+    #   10 "sh" (-3), 11 "-c" (-2), 12 "echo a | cat" (-1)
+    # There are 13 items, so [-3:] starts at 13 - 3 = 10 and takes 10 to 12.
+    assert command[-3:] == ["sh", "-c", "echo a | cat"]
+
+    # 3. Validation fails for an empty command or a path outside the project.
+    capture.reset_mock()
+    with pytest.raises(tools.ToolError, match="empty"):
+        backend.run([], ".", None, 5)
+    with pytest.raises(tools.ToolError, match="escapes"):
+        backend.run_shell("pwd", "../outside", 5)
+    # The mock recorded zero calls, so both errors were caught before launch.
+    capture.assert_not_called()
+
+
+@real
+def test_container_command_output(
+    container: docker_env.Container, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run real commands on the host and in Docker.
+
+    1. Compare stdout, stderr, and exit status for the same shell command.
+    2. In Docker, check the working directory, unchanged stdin and
+       arguments, exit code 137, and rejection of invalid UTF-8 in strict mode.
+    """
+    # 1. Run the same command on the host and in Docker, then compare results.
+    command = "printf hello | cat; printf problem >&2; exit 7"
+    host_output = tools.run_command(command, "pkg")
+    monkeypatch.setenv("AGENT_CONTAINER", container.id)
+    monkeypatch.setenv("TESTBED_PATH", "/testbed")
+    assert tools.run_command(command, "pkg") == host_output
+
+    # 2. Get the backend for the same container to test each result directly.
+    backend = tools.get_backend()
+    # pwd shows the working directory inside the container.
+    assert backend.run(["pwd"], "pkg", None, 5).stdout == "/testbed/pkg\n"
+    # cat should print exactly what it reads from stdin.
+    text = "a'b $HOME\r\n你好\n"
+    assert backend.run(["cat"], ".", text, 5).stdout == text
+    # printf should print $HOME literally when passed as a normal argument.
+    assert (
+        backend.run(["printf", "%s", "$HOME x"], ".", None, 5).stdout
+        == "$HOME x"
+    )
+    # A command that exits on its own should keep its exit code.
+    assert backend.run_shell("exit 137", ".", 5).exit_code == 137
+    # Strict decoding should reject the invalid UTF-8 byte.
+    with pytest.raises(tools.ToolError, match="not valid UTF-8"):
+        backend.run(["printf", r"\377"], ".", None, 5, strict=True)
+
+
+@real
+def test_container_command_timeout(container: docker_env.Container) -> None:
+    """Check that a timeout stops a real command and keeps its output.
+
+    1. Give the command 0.5 seconds to print, sleep, and create a file.
+    2. Expect CommandTimeout with the output it printed before stopping.
+    3. Check that the file is still absent after the planned write time.
+    """
+    backend = tools.DockerBackend(container.id, "/testbed")
+    # 1. Test run_shell() with a command that lasts longer than 0.5 s.
+    #    Print "started" to stdout and an invalid UTF-8 byte to stderr.
+    #    Then sleep for 2 s before creating the file named late.
+    with pytest.raises(tools.CommandTimeout) as caught:
+        backend.run_shell(
+            r"printf started; printf '\377' >&2; sleep 2; touch late",
+            ".",
+            0.5,
+            strict=True,
+        )
+
+    # 2. Check that the timeout still carries the output printed so far.
+    assert caught.value.stdout == "started"  # Text printed before sleep.
+    assert caught.value.stderr == "\ufffd"  # U+FFFD replaces the invalid byte.
+
+    # 3. Use container.exec() for a separate check in the same container.
+    #    Wait 2 s, then check that the timed-out command never created late.
+    container.exec(["sh", "-c", "sleep 2; test ! -e /testbed/late"])
