@@ -20,7 +20,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any, NoReturn, Protocol, cast
+from typing import IO, Any, Protocol, cast
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -80,6 +80,7 @@ class CommandTimeout(Exception):
 _BASE_COMMITS: dict[str, str | None] = {}
 _BASE_CAPTURED_ROOTS: set[str] = set()
 _BASE_COMMIT_LOCK = threading.Lock()
+_DOCKER_BASES: dict[tuple[str, str], str | None] = {}
 
 
 class Backend(Protocol):
@@ -552,6 +553,9 @@ class DockerBackend:
                 f"TESTBED_PATH is not an existing directory: {root}"
             )
 
+        # Pin HEAD before the first tool can edit files or commit changes.
+        self.base_commit()
+
     def confine(self, raw: str) -> str:
         """Return the normalized absolute path within the project root.
 
@@ -780,12 +784,50 @@ class DockerBackend:
             if not _file_ignored(self.relative_of(path)):
                 yield path, text
 
-    # Keep unfinished Docker operations from accessing the host.
-    def _unavailable(self, *args: object, **kwargs: object) -> NoReturn:
-        """Raise ToolError for Docker operations that are still pending."""
-        raise ToolError("This operation is not available in Docker mode yet")
+    def is_repo_top_level(self) -> bool:
+        """Check that Git found the project itself and not a parent repo."""
+        try:
+            result = self.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                ".",
+                None,
+                COMMAND_TIMEOUT_S,
+            )
+        except (CommandTimeout, ToolError):
+            return False
+        return (
+            result.exit_code == 0 and result.stdout.rstrip("\n") == self.root
+        )
 
-    base_commit = is_repo_top_level = _unavailable
+    def base_commit(self) -> str | None:
+        """Remember the first HEAD for this container and project directory.
+
+        Cache an empty repository as None. Retry failed checks next time.
+        """
+        key = (self.container_id, self.root)
+        with _BASE_COMMIT_LOCK:
+            if key in _DOCKER_BASES:
+                return _DOCKER_BASES[key]
+        if not self.is_repo_top_level():
+            return None
+        try:
+            result = self.run(
+                ["git", "rev-parse", "--verify", "--quiet", "HEAD"],
+                ".",
+                None,
+                COMMAND_TIMEOUT_S,
+            )
+        except (CommandTimeout, ToolError):
+            return None
+        commit = result.stdout.strip()
+        if result.exit_code == 0 and commit:
+            base: str | None = commit
+        elif result.exit_code == 1 and not result.stderr.strip():
+            base = None  # Git confirmed the repo has no commits yet.
+        else:
+            return None
+        with _BASE_COMMIT_LOCK:
+            return _DOCKER_BASES.setdefault(key, base)
 
 
 def get_backend() -> Backend:

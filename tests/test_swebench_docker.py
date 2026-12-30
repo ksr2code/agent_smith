@@ -46,7 +46,7 @@ def container(project: Path) -> Iterator[docker_env.Container]:
     task = SWEBenchTaskInput(
         instance_id="fixture",
         problem_statement="",
-        docker_image="python:3.10-slim-bookworm",
+        docker_image="python:3.10-bookworm",
         eval_script="",
     )
     box = docker_env.start_instance_container(task, uuid4().hex)
@@ -97,6 +97,9 @@ def test_container_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     2. Normalize project paths, make them relative, and reject escapes.
     3. Check /missing in box-b and raise ToolError for the missing root.
     """
+    monkeypatch.setattr(
+        tools.DockerBackend, "base_commit", Mock(return_value=None)
+    )
     # 1. Check /testbed inside box-a.
     # Simulate exit code 0 with empty stdout and stderr.
     run = Mock(return_value=subprocess.CompletedProcess([], 0, b"", b""))
@@ -153,6 +156,9 @@ def test_container_command_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
     3. An empty command or an out-of-project directory raises ToolError
        before the mock is called.
     """
+    monkeypatch.setattr(
+        tools.DockerBackend, "base_commit", Mock(return_value=None)
+    )
     monkeypatch.setattr(tools.DockerBackend, "is_dir", Mock(return_value=True))
     backend = tools.DockerBackend("box-a", "/testbed")
     capture = Mock(return_value=tools.CommandResult(7, "", "error", 0, False))
@@ -319,6 +325,9 @@ def test_one_docker_call_reads_all_python_files(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Read two source files in one call and report a failed scan."""
+    monkeypatch.setattr(
+        tools.DockerBackend, "base_commit", Mock(return_value=None)
+    )
     monkeypatch.setattr(tools.DockerBackend, "is_dir", Mock(return_value=True))
     backend = tools.DockerBackend("box-a", "/testbed")
     records = b'["/testbed/a.py", "a = 1"]\n["/testbed/b.py", "b = 2"]\n'
@@ -334,3 +343,77 @@ def test_one_docker_call_reads_all_python_files(
     scan.return_value = subprocess.CompletedProcess([], 1, b"", b"scan failed")
     with pytest.raises(tools.ToolError, match="scan failed"):
         list(backend.iter_python_files())
+
+
+@real
+def test_container_eval_and_patch(
+    project: Path,
+    container: docker_env.Container,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compare the same evaluation and Git patch on the host and in Docker.
+
+    1. Pin the starting commit before editing a tracked file.
+    2. Run the evaluation script against the edit.
+    3. Include both a later commit and an untracked file in the patch.
+    """
+    script = project.parent / (project.name + "-eval.sh")
+    script.write_text("grep 'return a - b' pkg/core.py\n", encoding="utf-8")
+    container.copy_in(script, "/eval.sh")
+    monkeypatch.setenv("EVAL_SCRIPT_PATH", str(script))
+
+    def exercise() -> tuple[str, str]:
+        backend = tools.get_backend()
+
+        def git(*args: str) -> None:
+            argv = [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+            ]
+            result = backend.run([*argv, *args], ".", None, 10)
+            assert result.exit_code == 0, result.stderr
+
+        git("init", "-q")
+        git("add", "pkg")
+        git("commit", "-qm", "base")
+        assert tools.get_patch() == "No changes detected"
+        tools.edit_file("pkg/core.py", "a + b", "a - b")
+        report = tools.run_tests()
+        assert "Exit code: 0" in report and "return a - b" in report
+        git("commit", "-qam", "edit")
+        backend.write_text(backend.confine("new file.py"), "value = 1\n")
+        patch = tools.get_patch()
+        assert "+    return a - b" in patch and "+value = 1" in patch
+        return report, patch
+
+    host = exercise()
+    monkeypatch.setenv("AGENT_CONTAINER", container.id)
+    monkeypatch.setenv("TESTBED_PATH", "/testbed")
+    monkeypatch.setenv("EVAL_SCRIPT_PATH", "/eval.sh")
+    assert exercise() == host
+
+
+def test_container_base_commit_isolated_by_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep distinct starting commits for two containers using /testbed."""
+    monkeypatch.setattr(tools, "_DOCKER_BASES", {})
+    monkeypatch.setattr(tools.DockerBackend, "is_dir", Mock(return_value=True))
+    monkeypatch.setattr(
+        tools.DockerBackend, "is_repo_top_level", Mock(return_value=True)
+    )
+    run = Mock(
+        side_effect=[
+            tools.CommandResult(0, head, "", 0, False)
+            for head in ("first", "second")
+        ]
+    )
+    monkeypatch.setattr(tools.DockerBackend, "run", run)
+    first = tools.DockerBackend("box-a", "/testbed")
+    second = tools.DockerBackend("box-b", "/testbed")
+    assert first.base_commit() == "first"
+    assert second.base_commit() == "second"
+    assert run.call_count == 2
