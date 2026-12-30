@@ -1,13 +1,16 @@
 """T23 tests for identical SWE-bench tool output on the host and in Docker."""
 
 import os
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 
 import docker_env
+import mcp_tools_swebench as tools
 from mcp_tools_swebench import read_file
 from models import SWEBenchTaskInput
 
@@ -85,3 +88,57 @@ def test_read_file_from_container_copy_matches_original_host_snapshot(
     monkeypatch.setenv("TESTBED_PATH", "/testbed")
     container_copy_output = read_file("pkg/core.py")
     assert container_copy_output == original_host_snapshot
+
+
+def test_container_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check three path scenarios with mocked Docker commands.
+
+    1. Check that /testbed is a directory in box-a.
+    2. Normalize project paths, make them relative, and reject escapes.
+    3. Check /missing in box-b and raise ToolError for the missing root.
+    """
+    # 1. Check /testbed inside box-a.
+    # Simulate exit code 0 with empty stdout and stderr.
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, b"", b""))
+    # Record the subprocess calls without starting Docker.
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setenv("AGENT_CONTAINER", "box-a")
+    monkeypatch.setenv("TESTBED_PATH", "/testbed")
+    # Read the settings above and check the project directory.
+    backend = tools.get_backend()
+    # Verify that Docker receives exactly one directory check.
+    run.assert_called_once_with(
+        ["docker", "exec", "box-a", "test", "-d", "/testbed"],
+        # Return exit code 1 without raising CalledProcessError.
+        # Failure path for test -d (see box-b below):
+        # test -d /missing -> exit 1, empty stderr (no directory at that path).
+        # subprocess.run(check=False) -> result with returncode=1 -> _exec().
+        # _exec() -> passes result to _test() -> returns False.
+        # is_dir() -> passes False to DockerBackend.__init__().
+        # __init__() -> raises ToolError:
+        # "TESTBED_PATH is not an existing directory: /missing"
+        # get_backend() -> propagates ToolError -> pytest.raises() catches it.
+        check=False,
+        capture_output=True,  # Collect stdout and stderr.
+        timeout=30,  # Limit the wait to 30 seconds.
+    )
+
+    # 2. Normalize project paths and reject paths outside /testbed.
+    # Enter pkg and go back one level to reach core.py.
+    assert backend.confine("./pkg/../core.py") == "/testbed/core.py"
+    # Drop the project root to get a project-relative path.
+    assert backend.relative_of("/testbed/pkg/core.py") == "pkg/core.py"
+    # Require an escape error for each path outside the project.
+    for path in ("../outside", "/testbed-other/file", "/etc/passwd"):
+        with pytest.raises(tools.ToolError, match="escapes"):
+            backend.confine(path)
+
+    # 3. Switch to box-b and check its configured project directory.
+    monkeypatch.setenv("AGENT_CONTAINER", "box-b")
+    monkeypatch.setenv("TESTBED_PATH", "/missing")
+    # Exit code 1 means the new path failed the directory check.
+    run.return_value.returncode = 1
+    with pytest.raises(tools.ToolError, match="not an existing directory"):
+        tools.get_backend()
+    # Read the last command and skip the leading docker and exec.
+    assert run.call_args.args[0][2:] == ["box-b", "test", "-d", "/missing"]

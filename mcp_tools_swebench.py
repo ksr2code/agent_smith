@@ -8,6 +8,7 @@ import builtins
 import fnmatch
 import io
 import os
+import posixpath
 import re
 import signal
 import stat as stat_module
@@ -18,7 +19,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any, Protocol, cast
+from typing import IO, Any, NoReturn, Protocol, cast
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -473,16 +474,171 @@ def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
         proc.kill()
 
 
+class DockerBackend:
+    """Use the running container selected by AGENT_CONTAINER."""
+
+    def __init__(self, container_id: str, root: str) -> None:
+        """Store the container identifier and its normalized project root.
+
+        For example, box-a and /testbed/pkg/.. select /testbed in box-a.
+        Raise ToolError if the identifier is invalid, the root is relative
+        or contains NUL, or the directory check in the container fails.
+        """
+        # Start with a letter or digit. Later characters may include _, . and -.
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", container_id):
+            raise ToolError("Invalid AGENT_CONTAINER")
+        # Require a leading slash and reject NUL anywhere in the root.
+        if not posixpath.isabs(root) or "\x00" in root:
+            raise ToolError("TESTBED_PATH must be an absolute container path")
+        self.container_id = container_id
+        # Example root: "//testbed/pkg/.."
+        # lstrip("/") removes leading slashes -> "testbed/pkg/..".
+        # "/" + ... puts back one slash -> "/testbed/pkg/..".
+        # normpath collapses pkg/.. -> "/testbed".
+        self.root = posixpath.normpath("/" + root.lstrip("/"))
+        # Check the directory in this container, even if it is absent locally.
+        if not self.is_dir(self.root):
+            raise ToolError(
+                f"TESTBED_PATH is not an existing directory: {root}"
+            )
+
+    def confine(self, raw: str) -> str:
+        """Return the normalized absolute path within the project root.
+
+        For root /testbed, pkg/core.py returns /testbed/pkg/core.py.
+        Raise ToolError if the input contains NUL or if the normalized
+        path is outside the root, such as ../outside becoming /outside.
+        This check uses path strings. The caller checks file existence.
+        """
+        # Reject a NUL character anywhere in the requested path.
+        if "\x00" in raw:
+            raise ToolError(f"invalid path: {raw!r}")
+        # 1. Join a relative path to the root to make it absolute.
+        # With root /testbed, pkg/core.py becomes /testbed/pkg/core.py.
+        # If raw is already absolute, join returns it as given.
+        path = posixpath.join(self.root, raw)
+        # 2. Normalize the path with the same rule used for the root.
+        # Keep one leading slash and simplify redundant slashes and dot segments.
+        # For example, /testbed/pkg/../core.py becomes /testbed/core.py.
+        display = posixpath.normpath("/" + path.lstrip("/"))
+        # 3. Check that the common directory is the project root.
+        # With root /testbed, /testbed-other/core.py shares only /.
+        if posixpath.commonpath([self.root, display]) != self.root:
+            raise ToolError(f"path escapes the testbed root: {raw}")
+        return display
+
+    def relative_of(self, display: str) -> str:
+        """Return the path relative to the project root.
+
+        Project root: /testbed
+        Before (display): /testbed/pkg/core.py
+        After (return value): pkg/core.py
+
+        confine() raises ToolError if the path contains NUL or escapes
+        the root. relpath() runs only after that check passes.
+        """
+        return posixpath.relpath(self.confine(display), self.root)
+
+    def _exec(self, *args: str) -> subprocess.CompletedProcess[bytes]:
+        """Run docker exec and return its exit code and output as bytes.
+
+        For example, ("cat", "/testbed/core.py") runs cat in the selected
+        container. Nonzero exit codes are returned to the caller.
+        Raise ToolError if Docker cannot be started or times out.
+        """
+        try:
+            return subprocess.run(
+                ["docker", "exec", self.container_id, *args],
+                check=False,  # A failed file test returns exit code 1.
+                capture_output=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ToolError(f"docker exec failed: {exc}") from exc
+
+    def _test(self, flag: str, display: str) -> bool:
+        """Run the container's test command and interpret its exit code.
+
+        For example, -d checks that the path is a directory. With empty
+        stderr, exit code 0 returns True and exit code 1 returns False.
+        Raise ToolError if stderr has output, Docker cannot run, or the
+        command returns any other exit code.
+        """
+        result = self._exec("test", flag, display)
+        if result.returncode not in (0, 1) or result.stderr:
+            raise ToolError(
+                result.stderr.decode("utf-8", "replace").strip()
+                or f"cannot check {display}"
+            )
+        return result.returncode == 0
+
+    def is_dir(self, display: str) -> bool:
+        """Return whether the path is an existing directory in the container.
+
+        Check the project boundary with confine() before running test -d.
+        A missing directory or a regular file returns False. An invalid
+        path, an escape from the root, or a Docker failure raises ToolError.
+        """
+        return self._test("-d", self.confine(display))
+
+    def read_text(self, display: str) -> str:
+        """Read a regular file inside the project and return its UTF-8 text.
+
+        Check the project boundary and file type before running cat.
+        Raise ToolError for an invalid path, a missing or non-regular
+        file, a Docker or read failure, or invalid UTF-8.
+        """
+        display = self.confine(display)
+        if not self._test("-f", display):
+            raise ToolError(f"not a regular file: {display}")
+        result = self._exec("cat", display)
+        if result.returncode:
+            detail = result.stderr.decode("utf-8", "replace").strip()
+            raise ToolError(f"cannot read {display}: {detail}")
+        try:
+            return result.stdout.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ToolError(
+                f"cannot decode {display} as UTF-8: {exc}"
+            ) from exc
+
+    # Keep unfinished Docker operations from accessing the host.
+    def _unavailable(self, *args: object, **kwargs: object) -> NoReturn:
+        """Raise ToolError for Docker operations that are still pending."""
+        raise ToolError("This operation is not available in Docker mode yet")
+
+    run = run_shell = write_text = list_files = _unavailable
+    iter_python_files = base_commit = is_repo_top_level = _unavailable
+
+
 def get_backend() -> Backend:
-    """Select the backend for this call; TESTBED_PATH re-read per call."""
-    return LocalBackend(_testbed_root())
+    """Return the backend selected by the current environment variables.
+
+    Use LocalBackend when AGENT_CONTAINER is unset. Otherwise, use
+    DockerBackend with that container identifier and TESTBED_PATH.
+    Raise ToolError if the configuration or project root is unusable.
+    """
+    container_id = os.environ.get("AGENT_CONTAINER")
+    if container_id is None:
+        return LocalBackend(_testbed_root())
+    return DockerBackend(container_id, _configured_root())
 
 
-def _testbed_root() -> Path:
-    """Read TESTBED_PATH per call; resolve it; never cache."""
+def _configured_root() -> str:
+    """Return TESTBED_PATH as configured, or raise ToolError if empty."""
     raw = os.environ.get("TESTBED_PATH")
     if not raw:
         raise ToolError("TESTBED_PATH is not set")
+    return raw
+
+
+def _testbed_root() -> Path:
+    """Return the resolved host project directory as a Path.
+
+    Raise ToolError if TESTBED_PATH is unset or points to a path that
+    is missing or is not a directory on the host.
+    """
+    raw = _configured_root()
     root = Path(raw)
     if not root.is_dir():
         raise ToolError(f"TESTBED_PATH is not an existing directory: {raw}")
