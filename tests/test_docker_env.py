@@ -208,14 +208,24 @@ def test_sweep(monkeypatch, capsys):
     ],
 )
 def test_unavailable_daemon(monkeypatch, capsys, error):
-    """Report a Docker listing failure and return zero removals.
+    """Warn on startup but fail manual cleanup if Docker cannot list IDs.
 
     Mock a missing executable, a timeout, or a command failure. Check
-    that sweep() returns zero and writes a message to standard error.
+    that the CLI never reports a successful cleanup in these cases.
     """
     monkeypatch.setattr(env, "_docker", Mock(side_effect=error))
-    assert env.sweep(1) == 0
-    assert capsys.readouterr().err
+    assert env.startup_sweep() == 0
+    assert "Could not list containers" in capsys.readouterr().err
+
+    monkeypatch.setattr(
+        sys, "argv", ["docker_env", "sweep", "--older-than-minutes", "0"]
+    )
+    with pytest.raises(SystemExit) as caught:
+        env.main()
+    assert caught.value.code == 1
+    output = capsys.readouterr()
+    assert "Could not list containers" in output.err
+    assert not output.out
 
 
 def test_bad_arguments(monkeypatch):
@@ -258,6 +268,26 @@ def exists(cid):
         timeout=5,  # Wait at most five seconds.
     )
     return cid in ids.splitlines()  # Look for the full ID in the output.
+
+
+@real
+def test_normal_exit_cleanup():
+    """Check that atexit removes the container on normal Python exit."""
+    script = """
+import sys
+import docker_env as env
+from models import SWEBenchTaskInput
+task = SWEBenchTaskInput.model_validate_json(sys.argv[1])
+box = env.start_instance_container(task, sys.argv[2], 60)
+print(box.id, flush=True)
+"""
+    cid = subprocess.check_output(
+        [sys.executable, "-c", script, TASK.model_dump_json(), uuid4().hex],
+        text=True,
+        timeout=40,
+    ).strip()
+    assert len(cid) == 64
+    assert not exists(cid)
 
 
 @real
@@ -423,6 +453,7 @@ def test_sigterm_cleanup_budget(monkeypatch):
     with pytest.raises(SystemExit) as caught:
         handler(signal.SIGTERM, None)
     assert caught.value.code == 0
+    register.assert_any_call(signal.SIGTERM, signal.SIG_IGN)
     alarm.assert_called_once_with(5)  # Five-second exit alarm.
     # Both removals must be attempted in order, even after the timeout.
     assert [c.args for c in docker.call_args_list] == [
@@ -449,6 +480,11 @@ def test_container_operations(monkeypatch, tmp_path):
     assert box == env.Container(cid, "agent-smith-demo")
     args = docker.call_args.args
     assert args[0] == "run"
+    assert "-d" in args
+    assert "--pull=never" in args
+    assert "--name=agent-smith-demo" in args
+    assert "--env=TESTBED_PATH=/testbed" in args
+    assert "--workdir=/testbed" in args
     assert "--label=agent-smith=1" in args
     assert "--rm" in args and "--entrypoint=timeout" in args
     assert "--platform=linux/amd64" in args
@@ -525,5 +561,15 @@ def test_sweep_cli(monkeypatch, capsys, options, minutes):
     monkeypatch.setattr(env, "sweep", sweep)
     monkeypatch.setattr(sys, "argv", ["docker_env", "sweep", *options])
     env.main()
-    sweep.assert_called_once_with(minutes)
+    sweep.assert_called_once_with(minutes, fail_on_list_error=True)
     assert "Removed 2" in capsys.readouterr().out
+
+
+def test_sweep_cli_empty_list(monkeypatch, capsys):
+    """Report zero removals when Docker successfully lists no containers."""
+    monkeypatch.setattr(env, "_docker", Mock(return_value=""))
+    monkeypatch.setattr(sys, "argv", ["docker_env", "sweep"])
+    env.main()
+    output = capsys.readouterr()
+    assert output.out == "Removed 0 project containers\n"
+    assert not output.err

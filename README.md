@@ -29,6 +29,18 @@ Run `uv run pytest -q tests/test_docker_env.py` for the default tests.
 They simulate Docker to check CLI arguments, ownership, cleanup retries,
 signal time limits and the age threshold for removing old containers.
 
+The Docker CLI uses your Docker context or `DOCKER_HOST`. For a direct
+run with rootless Docker, select the rootless context or export the
+user socket in the same shell if you use the default Linux context:
+
+```bash
+export DOCKER_HOST="unix://${XDG_RUNTIME_DIR}/docker.sock"
+docker info
+```
+
+The harness detects the user socket for the grader when
+`DOCKER_HOST` is unset. Direct runs do not inherit that setting.
+
 For real containers, start Docker and cache the test image first:
 
 ```bash
@@ -37,12 +49,14 @@ T22_DOCKER_TESTS=1 uv run pytest -v tests/test_docker_env.py
 ```
 
 This also checks the local image cache, startup, command execution, file
-copying, removal, SIGTERM cleanup, SIGKILL self-removal and an isolated
-sweep. The tests use Debian and do not require a SWE-bench task.
+copying, removal, normal exit, SIGTERM cleanup, SIGKILL self-removal and
+an isolated sweep. The tests use Debian and do not require a SWE-bench task.
 
 `uv run python -m docker_env sweep` removes containers labeled
 `agent-smith=1` older than 30 minutes. **`make clean-containers` removes
 all containers with that label, including active tasks.**
+If Docker cannot list containers, manual cleanup exits with an error.
+The startup sweep logs a warning and lets the task continue.
 
 ### Grader (moulinette)
 

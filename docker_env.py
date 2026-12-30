@@ -81,7 +81,7 @@ def _remove(cid: str, timeout: float) -> bool:
         _docker("rm", "-f", cid, timeout=timeout)
     except _ERRORS as exc:
         print(f"Could not remove container {cid}: {exc}", file=sys.stderr)
-        return False  # Keep the ID so cleanup can retry.
+        return False  # Keep the ID for a later cleanup pass.
     _OWNED.pop(cid, None)  # Return None if the container ID is absent.
     return True
 
@@ -91,8 +91,12 @@ def startup_sweep() -> int:
     return sweep(_STALE_MINUTES)
 
 
-def sweep(older_than_minutes: int) -> int:
-    """Remove old labeled containers and return the number removed."""
+def sweep(older_than_minutes: int, *, fail_on_list_error: bool = False) -> int:
+    """Remove old labeled containers and return the number removed.
+
+    On a listing error, warn and return zero unless the CLI asks us to
+    propagate the failure with fail_on_list_error=True.
+    """
     if older_than_minutes < 0:
         raise ValueError("Container age threshold must be non-negative")
     try:
@@ -108,6 +112,8 @@ def sweep(older_than_minutes: int) -> int:
         )
     except _ERRORS as exc:
         print(f"Could not list containers for cleanup: {exc}", file=sys.stderr)
+        if fail_on_list_error:
+            raise
         return 0
 
     now = datetime.now(timezone.utc)
@@ -141,7 +147,7 @@ class Container:
     name: str  # Container name supplied to Docker with --name.
 
     def exec(self, argv: Sequence[str], *, timeout: float = 30) -> str:
-        """Run a command in this running container and return trimmed stdout."""
+        """Run a command in the container and return trimmed stdout."""
         return _docker(
             "exec",
             self.id,  # Reuse the container started for this task.
@@ -208,9 +214,8 @@ def _cleanup() -> None:
     SIGKILL cleanup relies on the container timer and Docker's --rm.
     """
     pid = os.getpid()
-    # Make a list of the container IDs and process IDs in _OWNED.
-    # After removing a container, _remove() deletes its entry from _OWNED.
-    # The loop can keep going because it reads the list.
+    # Snapshot the IDs because successful removals change _OWNED.
+    # Try each owned ID once, even if an earlier remove() failed.
     for cid, owner_pid in list(_OWNED.items()):
         if owner_pid == pid:
             _remove(cid, timeout=5)
@@ -262,7 +267,12 @@ def main() -> None:
     args = parser.parse_args()
     if args.older_than_minutes < 0:
         parser.error("Age cannot be negative")
-    print(f"Removed {sweep(args.older_than_minutes)} project containers")
+    try:
+        removed = sweep(args.older_than_minutes, fail_on_list_error=True)
+    except _ERRORS:
+        # sweep() already reported the listing failure on stderr.
+        raise SystemExit(1) from None
+    print(f"Removed {removed} project containers")
 
 
 if __name__ == "__main__":
