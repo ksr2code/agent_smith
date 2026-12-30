@@ -7,7 +7,7 @@ import subprocess
 import sys
 from argparse import ArgumentParser, Namespace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from benchmarks.cli import (
     add_agent_arg,
@@ -40,6 +40,12 @@ from benchmarks.records import (
     render_row,
 )
 from benchmarks.report import final_check_section
+from benchmarks.runner import (
+    BenchConfig,
+    RunContext,
+    load_solution,
+    read_json_object,
+)
 from benchmarks.splits import (
     DATASET_RELATIVE,
     dataset_digest,
@@ -47,10 +53,6 @@ from benchmarks.splits import (
     split_ids,
     split_names,
 )
-from models import SolutionOutput
-
-if TYPE_CHECKING:
-    from benchmarks.runner import BenchConfig, RunContext
 
 
 def mbpp_select(args: Namespace, moulinette: Path) -> list[RunKey]:
@@ -108,7 +110,7 @@ def mbpp_agent_argv(
 def mbpp_build_facts(ctx: RunContext) -> RunFacts:
     """Run the agent and grade its solution into one run's facts."""
     ctx.agent_outcome = ctx.agent()
-    ctx.solution = _load_solution(ctx.solution_file)
+    ctx.solution = load_solution(ctx.solution_file)
     ctx.sidecar = _load_sidecar(ctx.run_dir / "final_check.json")
     if ctx.solution is not None:
         ctx.grader = ctx.validate(
@@ -260,26 +262,6 @@ def _dummy_solution(code: str) -> dict[str, object]:
     }
 
 
-def _read_json_object(path: Path) -> dict[str, Any] | None:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    return data
-
-
-def _load_solution(path: Path) -> SolutionOutput | None:
-    data = _read_json_object(path)
-    if data is None:
-        return None
-    try:
-        return SolutionOutput.model_validate(data)
-    except ValueError:
-        return None
-
-
 def _load_sidecar(path: Path) -> dict[str, Any] | None:
     if not path.is_file():
         return None
@@ -301,7 +283,7 @@ def _probe_false_rejections(
     """(false rejections, undecided rechecks), or None when not measured."""
     if sidecar is None or not ctx.cfg.check_false_rejections:
         return None
-    raw = _read_json_object(ctx.solution_file)
+    raw = read_json_object(ctx.solution_file)
     if raw is None:
         return None
     try:

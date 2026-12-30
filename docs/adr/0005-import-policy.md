@@ -22,7 +22,13 @@ Install the allowlist finder only in the worker after its startup imports.
 Keep the default rules in sync with sandbox_template.json. CPython's
 datetime.strptime can import _strptime through the caller's import hook.
 Allow _strptime for that reason and apply the same proxy checks to it,
-including denial of sys. Never allowlist modules that provide unrestricted
+including denial of sys. CPython's `datetime.strftime` imports `time`
+through the caller's import hook in the same way; allow `time` for that
+reason and apply the same proxy checks to it: it offers no Python-level
+file, process or network access; its clock setters `clock_settime` and
+`clock_settime_ns` are denied by name, so the policy does not depend on
+the privilege setting a clock needs; and `time.sleep` is bounded by the
+parent's wall clock. Never allowlist modules that provide unrestricted
 file access or code execution, including io, codecs, tempfile, pickle and
 shelve.
 
@@ -76,9 +82,10 @@ the matching worker tests.
 
 `BuiltinFunctionType`, `CodeType`, `Formatter`, `ForwardRef`, `FrameType`,
 `FunctionType`, `LambdaType`, `MethodType`, `ModuleType`, `TracebackType`,
-`attrgetter`, `eval`, `exec`, `fdopen`, `get_field`, `get_type_hints`,
-`methodcaller`, `open`, `open_code`, `vformat`, `singledispatch`,
-`singledispatchmethod`, `UserString`
+`attrgetter`, `clock_settime`, `clock_settime_ns`, `eval`, `exec`,
+`fdopen`, `get_field`, `get_type_hints`, `methodcaller`, `open`,
+`open_code`, `vformat`, `singledispatch`, `singledispatchmethod`,
+`UserString`
 
 ### FORMAT_NAMES
 

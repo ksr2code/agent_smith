@@ -9,7 +9,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE_PATH = REPO_ROOT / "sandbox_template.json"
 
-# The subject's exact allowlist: its 20 defaults plus _strptime.
+# The subject's exact allowlist: its 20 defaults plus _strptime and time.
 EXPECTED_IMPORTS = {
     "math",
     "math.*",
@@ -32,6 +32,7 @@ EXPECTED_IMPORTS = {
     "array",
     "cmath",
     "_strptime",
+    "time",
 }
 
 

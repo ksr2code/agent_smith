@@ -129,6 +129,9 @@ MODULE_DENIED_EXPORTS: Final = frozenset(
         # get_args can expose a ForwardRef through a typing alias.
         "get_args",
         "get_type_hints",
+        # Setting a clock needs a privilege the worker does not have.
+        "clock_settime",
+        "clock_settime_ns",
     }
 )
 

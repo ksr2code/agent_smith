@@ -18,7 +18,7 @@
 docs/planning/PROJECT_PLAN.md §2 and become ADR files in the tasks
 noted in docs/planning/IMPLEMENTATION_PLAN.md.
 
-sandbox_template.json is the subject's default allowlist plus one
-documented addition (`_strptime` — CPython's datetime.strptime
-imports it through the caller's import hook; full rationale recorded
-with ADR-0005).
+sandbox_template.json is the subject's default allowlist plus two
+documented additions (`_strptime` — CPython's datetime.strptime
+imports it through the caller's import hook; `time` — datetime.strftime
+does the same; full rationale recorded with ADR-0005).

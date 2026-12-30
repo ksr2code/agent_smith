@@ -175,8 +175,9 @@ documented provenance files), `.gitignore` (`.env`, `cache/`,
 packages, `sandbox_template.json` (the subject's default allowlist —
 **20 entries**: four `root` + `root.*` pairs plus twelve single
 modules — with `/testbed`, `/tmp/agent`, 30 s, 512 MB; plus the
-`_strptime` runtime shim documented in T07, so the template is
-"subject defaults + one documented addition", never "verbatim").
+`_strptime` and `time` runtime shims documented in T07, so the
+template is "subject defaults + two documented additions", never
+"verbatim").
 
 Makefile: `test`, `sandbox-tests`, `sandbox-tests-linux` (security
 suite inside `ghcr.io/astral-sh/uv:python3.10-bookworm`, repo mounted
@@ -320,7 +321,10 @@ defaults from the config module; the allowlist lives in DATA, mirrored
 in `sandbox_template.json`; known CPython fact to encode now: the C
 accelerator for `datetime.strptime` imports `_strptime` through the
 caller's `__import__` — allowlist `_strptime` as data; it exports no
-capabilities and re-denies `sys` at the proxy layer).
+capabilities and re-denies `sys` at the proxy layer) — and
+`datetime.strftime` imports `time` the same way; allowlist `time` as
+data under the same proxy checks, denying its clock setters
+`clock_settime` and `clock_settime_ns` by name.
 
 `sandbox/security.py` — the policy as DATA (define these tables
 exactly; they are the heart of the defense):
@@ -865,9 +869,13 @@ beside the artifact); a validated PASS is overridden to FAIL on any
 hit; crash handling NEVER clobbers an artifact the CLI already wrote
 (stamp the crash reason only into artifacts carrying no error of
 their own); keep the CLI's captured output in `agent.log` beside the
-artifact; retry a 0-iteration nonzero-exit crash ONCE (completed work
-is never re-run or double-charged); validation via the moulinette's
-own Docker eval (fresh container, pristine checkout); hold-outs via
+artifact; retry ONCE a first attempt that made no progress — no
+loadable artifact, or an unsuccessful one that records no model
+work (zero iterations, requests and tokens, no steps), after
+exit 0 or a signal death (a timeout, a usage error or any artifact
+that records model work is never re-run or double-charged); validation
+via the moulinette's own Docker eval (fresh container, pristine
+checkout); hold-outs via
 `list_instances --repo-pattern "django|requests|scikit-learn|astropy"`.
 Tuning: the 6 example-pool instances; categorize failures (exploration
 waste, no test rerun before submit, patch context drift, budget

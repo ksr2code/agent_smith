@@ -36,4 +36,4 @@ bench-mbpp:
 	uv run python -m benchmarks.mbpp_bench $(ARGS)
 
 bench-swebench:
-	@echo "benchmark harness lands in a later task"
+	uv run python -m benchmarks.swebench_bench $(ARGS)

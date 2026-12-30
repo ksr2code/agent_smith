@@ -176,24 +176,46 @@ def append_event(ledger: Path, event: dict[str, object]) -> None:
         stream.write(json.dumps(event) + "\n")
 
 
-def runs_used(ledger: Path) -> int:
+def runs_used(ledger: Path, phase: str | None = None) -> int:
+    """Runs charged to the ledger, or to one phase when given.
+
+    Without a phase: starts, manual counts and torn lines count, as
+    before. With a phase: starts and manuals carrying that phase count
+    (a manual without a readable count counts one); torn lines and
+    events without the phase do not.
+    """
     if not ledger.is_file():
         return 0
     used = 0
     for line in ledger.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
+        entry: Any
         try:
             entry = json.loads(line)
         except ValueError:
-            used += 1  # a torn line counts as used, conservatively
+            entry = None
+        if entry is None:
+            if phase is None:
+                used += 1  # a torn line counts as used, conservatively
             continue
-        if not isinstance(entry, dict) or entry.get("event") == "start":
-            used += 1
-        elif entry.get("event") == "manual":
+        if not isinstance(entry, dict):
+            if phase is None:
+                used += 1
+            continue
+        event = entry.get("event")
+        if event == "start":
+            if phase is None or entry.get("phase") == phase:
+                used += 1
+        elif event == "manual":
+            if phase is not None and entry.get("phase") != phase:
+                continue
             try:
-                used += int(entry.get("n", 0))
-            except (TypeError, ValueError):
+                if phase is None:
+                    used += int(entry.get("n", 0))
+                else:
+                    used += int(entry["n"])
+            except (TypeError, ValueError, KeyError):
                 used += 1  # an unreadable count still counts as one run
     return used
 

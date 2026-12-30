@@ -1,6 +1,8 @@
 """Keep worker results and partial output within the same character limit."""
 
 OUTPUT_CAP = 10_000
+# Far above any legitimate patch, far below the channel's 16 MiB lines.
+FINAL_ANSWER_CAP = 1_000_000
 
 
 def capped_output(text: str, total: int) -> str:

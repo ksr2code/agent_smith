@@ -1305,13 +1305,24 @@ def test_sanity_check_usage_quiet_when_aligned(
     assert sanity_check_usage(resp.text, resp) is None
 
 
-def test_duplicate_provider_name_rejected() -> None:
+def test_duplicate_provider_name_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # Discriminates: a duplicate provider name silently dropping that
     # provider's keys (last-wins dict write).
+    monkeypatch.setenv("T15_KEY_A1", "test-key")
     models = {
         "providers": [
-            {"name": "prov_a", "api_url": "https://a", "keys_env": []},
-            {"name": "prov_a", "api_url": "https://b", "keys_env": []},
+            {
+                "name": "prov_a",
+                "api_url": "https://a",
+                "keys_env": ["T15_KEY_A1"],
+            },
+            {
+                "name": "prov_a",
+                "api_url": "https://b",
+                "keys_env": ["T15_KEY_A1"],
+            },
         ],
         "models": [],
     }
@@ -1319,12 +1330,19 @@ def test_duplicate_provider_name_rejected() -> None:
         LLMClient(models)
 
 
-def test_duplicate_canonical_model_rejected() -> None:
+def test_duplicate_canonical_model_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # Discriminates: two entries claiming the same canonical model,
     # only the last alias mapping surviving.
+    monkeypatch.setenv("T15_KEY_A1", "test-key")
     models = {
         "providers": [
-            {"name": "prov_a", "api_url": "https://a", "keys_env": []},
+            {
+                "name": "prov_a",
+                "api_url": "https://a",
+                "keys_env": ["T15_KEY_A1"],
+            },
         ],
         "models": [
             {"canonical": "zephyr", "providers": {"prov_a": "a/z1"}},
