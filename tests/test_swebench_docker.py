@@ -417,3 +417,24 @@ def test_container_base_commit_isolated_by_id(
     assert first.base_commit() == "first"
     assert second.base_commit() == "second"
     assert run.call_count == 2
+
+
+@real
+def test_container_patch_requires_project_root(
+    container: docker_env.Container, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject a nested project and include new files in an empty repository."""
+    monkeypatch.setenv("AGENT_CONTAINER", container.id)
+    container.exec(["git", "init", "-q", "/testbed"])
+
+    # Git can find the parent repository from pkg. Reject that parent.
+    monkeypatch.setenv("TESTBED_PATH", "/testbed/pkg")
+    with pytest.raises(tools.ToolError, match="repository root"):
+        tools.get_patch()
+
+    # With no initial commit, compare the project against the empty tree.
+    monkeypatch.setenv("TESTBED_PATH", "/testbed")
+    tools.run_command("mkdir build && touch build/generated.py")
+    patch = tools.get_patch()
+    assert "+def add(a, b):" in patch
+    assert "generated.py" not in patch
