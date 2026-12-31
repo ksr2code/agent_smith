@@ -278,7 +278,11 @@ def test_shim_leaves_an_existing_del_untouched(tmp_path: Path) -> None:
 
 
 def test_shim_stays_quiet_when_the_import_fails(tmp_path: Path) -> None:
-    proc = _run_python_with_shim(tmp_path, None, 'print("started")')
+    proc = _run_python_with_shim(
+        tmp_path,
+        'raise ImportError("resource_tracker unavailable in this test")',
+        'print("started")',
+    )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "started"
     assert "sitecustomize" not in proc.stderr
