@@ -71,7 +71,10 @@ T23_DOCKER_TESTS=1 uv run pytest -q tests/test_swebench_docker.py
 
 The real tests compare all nine tools on the host and in temporary
 containers. Search results use each project's absolute path prefix.
-The suite also checks timeouts and patch generation in empty repositories.
+The suite also checks missing files, timeouts, scan limits and patch
+generation in empty repositories. Docker searches and file listings allow
+30 seconds and 64 MiB of JSON output per scan. An incomplete scan raises
+an error so callers never receive partial results.
 
 Set `AGENT_CONTAINER` to the running container ID and `TESTBED_PATH` to
 its project directory (usually `/testbed`). Set `EVAL_SCRIPT_PATH` to the

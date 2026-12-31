@@ -5,6 +5,7 @@ default, "http" serves streamable HTTP.
 
 import ast
 import builtins
+import errno
 import fnmatch
 import io
 import json
@@ -48,6 +49,8 @@ SEARCH_LINE_CAP = 2000
 SEARCH_HIT_CAP = 200
 PATCH_ADD_CHUNK = 100  # git add -N argv chunk size (very many paths)
 STREAM_CAP_BYTES = 4 * 1024 * 1024  # kept per stream; the rest is counted
+SCAN_TIMEOUT_S = 30
+SCAN_CAP_BYTES = 64 * 1024 * 1024  # One scan can span many source files.
 DRAIN_GRACE_S = 2.0  # Seconds allowed for output to finish.
 
 mcp = FastMCP("swebench-tools")
@@ -365,6 +368,7 @@ def _spawn_and_capture(
     strict: bool,
     fail_label: str,
     docker_deadline: float | None = None,
+    stdout_limit: int | None = None,
 ) -> CommandResult:
     """Spawn in BYTES mode; capture with bounded, threaded drains."""
     try:
@@ -388,7 +392,7 @@ def _spawn_and_capture(
     readers = [
         threading.Thread(
             target=_drain_stream,
-            args=(proc.stdout, out_buf, dropped_out),
+            args=(proc.stdout, out_buf, dropped_out, stdout_limit),
             daemon=True,
         ),
         threading.Thread(
@@ -467,9 +471,14 @@ def _spawn_and_capture(
 
 
 def _drain_stream(
-    pipe: IO[bytes], sink: list[bytes], dropped: list[int]
+    pipe: IO[bytes],
+    sink: list[bytes],
+    dropped: list[int],
+    limit: int | None = None,
 ) -> None:
-    """Drain a pipe to EOF, keeping at most STREAM_CAP_BYTES."""
+    """Drain a pipe to EOF, counting bytes beyond the capture limit."""
+    if limit is None:
+        limit = STREAM_CAP_BYTES
     reader = cast(io.BufferedReader, pipe)  # Popen PIPE is buffered
     kept = 0
     while True:
@@ -477,8 +486,8 @@ def _drain_stream(
         chunk = reader.read1(65536)
         if not chunk:
             return
-        if kept < STREAM_CAP_BYTES:
-            keep = chunk[: STREAM_CAP_BYTES - kept]
+        if kept < limit:
+            keep = chunk[: limit - kept]
             sink.append(keep)
             # Credit only bytes actually kept.
             kept += len(keep)
@@ -535,7 +544,7 @@ class DockerBackend:
         Raise ToolError if the identifier is invalid, the root is relative
         or contains NUL, or the directory check in the container fails.
         """
-        # Start with a letter or digit. Later characters may include _, . and -.
+        # Start with a letter or digit. Then allow _, . and - too.
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", container_id):
             raise ToolError("Invalid AGENT_CONTAINER")
         # Require a leading slash and reject NUL anywhere in the root.
@@ -572,7 +581,7 @@ class DockerBackend:
         # If raw is already absolute, join returns it as given.
         path = posixpath.join(self.root, raw)
         # 2. Normalize the path with the same rule used for the root.
-        # Keep one leading slash and simplify redundant slashes and dot segments.
+        # Keep one leading slash and simplify dot segments.
         # For example, /testbed/pkg/../core.py becomes /testbed/core.py.
         display = posixpath.normpath("/" + path.lstrip("/"))
         # 3. Check that the common directory is the project root.
@@ -644,6 +653,12 @@ class DockerBackend:
         """
         display = self.confine(display)
         if not self._test("-f", display):
+            if not self._test("-e", display):
+                # Match the local os.stat error, including the quoted path.
+                exc = FileNotFoundError(
+                    errno.ENOENT, os.strerror(errno.ENOENT), display
+                )
+                raise ToolError(f"cannot read {display}: {exc}")
             raise ToolError(f"not a regular file: {display}")
         result = self._exec("cat", display)
         if result.returncode:
@@ -664,6 +679,7 @@ class DockerBackend:
         timeout: float,
         *,
         strict: bool = False,
+        stdout_limit: int | None = None,
     ) -> CommandResult:
         """Run a program in the already-running container without a shell.
 
@@ -705,6 +721,7 @@ class DockerBackend:
             strict=strict,
             fail_label="docker exec",
             docker_deadline=time.monotonic() + timeout,
+            stdout_limit=stdout_limit,
         )
 
     def run_shell(
@@ -751,17 +768,29 @@ class DockerBackend:
         if result.exit_code:
             raise ToolError(f"cannot write {path}: {result.stderr.strip()}")
 
-    def _scan_files(self, directory: str, mode: str) -> Iterator[bytes]:
-        """Collect all records in one Docker call or raise ToolError."""
+    def _scan_files(self, directory: str, mode: str) -> Iterator[str]:
+        """Run one timed scan. Never parse truncated JSON as a full result."""
         ignored = [p[:-1] for p in PATCH_IGNORE if p.endswith("/")]
-        # A complete source tree can exceed the user command output cap.
-        result = self._exec(
-            "python3", "-I", "-S", "-c", _SCAN_FILES, directory, mode, *ignored
-        )
-        if result.returncode:
-            detail = result.stderr.decode("utf-8", "replace").strip()
-            raise ToolError(f"cannot scan {directory}: {detail}")
-        yield from io.BytesIO(result.stdout)
+        argv = ["python3", "-I", "-S", "-c", _SCAN_FILES, directory, mode]
+        try:
+            result = self.run(
+                [*argv, *ignored],
+                ".",
+                None,
+                SCAN_TIMEOUT_S,
+                stdout_limit=SCAN_CAP_BYTES,
+            )
+        except CommandTimeout as exc:
+            raise ToolError(f"scan timed out: {directory}") from exc
+        if result.exit_code:
+            raise ToolError(
+                f"cannot scan {directory}: {result.stderr.strip()}"
+            )
+        if result.dropped_bytes or result.abandoned:
+            raise ToolError(f"cannot scan {directory}: incomplete output")
+        # Iterate without copying all records into a second list.
+        for record in re.finditer(r"[^\n]+", result.stdout):
+            yield record.group()
 
     def list_files(self, directory: str) -> list[str]:
         """Return sorted project-relative paths, excluding .git entries."""

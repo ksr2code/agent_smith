@@ -71,7 +71,7 @@ def test_read_file_from_container_copy_matches_original_host_snapshot(
     container: docker_env.Container,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Check that read_file reads the container copy and matches local output."""
+    """Compare the container copy with the original host output."""
     # Pytest gives this test and the container fixture the same project path.
     # A and C are paths. B is the saved, line-numbered text from A.
     original_host_file = project / "pkg" / "core.py"
@@ -88,6 +88,29 @@ def test_read_file_from_container_copy_matches_original_host_snapshot(
     monkeypatch.setenv("TESTBED_PATH", "/testbed")
     container_copy_output = read_file("pkg/core.py")
     assert container_copy_output == original_host_snapshot
+
+    with pytest.raises(tools.ToolError) as missing:
+        read_file("missing.py")
+    assert str(missing.value) == (
+        "cannot read /testbed/missing.py: [Errno 2] "
+        "No such file or directory: '/testbed/missing.py'"
+    )
+    with pytest.raises(tools.ToolError, match="not a regular file"):
+        read_file("pkg")
+
+
+def test_missing_file_matches_local_error(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compare the full read_file error at the same project path."""
+    with pytest.raises(tools.ToolError) as local:
+        read_file("missing.py")
+    monkeypatch.setenv("AGENT_CONTAINER", "box-a")
+    monkeypatch.setattr(tools.DockerBackend, "is_dir", Mock(return_value=True))
+    monkeypatch.setattr(tools.DockerBackend, "_test", Mock(return_value=False))
+    with pytest.raises(tools.ToolError) as docker:
+        read_file("missing.py")
+    assert str(docker.value) == str(local.value)
 
 
 def test_container_paths(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -330,19 +353,65 @@ def test_one_docker_call_reads_all_python_files(
     )
     monkeypatch.setattr(tools.DockerBackend, "is_dir", Mock(return_value=True))
     backend = tools.DockerBackend("box-a", "/testbed")
-    records = b'["/testbed/a.py", "a = 1"]\n["/testbed/b.py", "b = 2"]\n'
-    scan = Mock(return_value=subprocess.CompletedProcess([], 0, records, b""))
-    monkeypatch.setattr(backend, "_exec", scan)
+    records = '["/testbed/a.py", "a = 1"]\n["/testbed/b.py", "b = 2"]\n'
+    scan = Mock(return_value=tools.CommandResult(0, records, "", 0, False))
+    monkeypatch.setattr(tools, "_spawn_and_capture", scan)
     assert list(backend.iter_python_files()) == [
         ("/testbed/a.py", "a = 1"),
         ("/testbed/b.py", "b = 2"),
     ]
     scan.assert_called_once()
+    command = scan.call_args.args[0]
+    assert command[5:11] == ["timeout", "-s", "KILL", "--", "30", "python3"]
+    assert tools._SCAN_FILES in command
 
     # A failed scan must not look like a project with no Python files.
-    scan.return_value = subprocess.CompletedProcess([], 1, b"", b"scan failed")
+    scan.return_value = tools.CommandResult(1, "", "scan failed", 0, False)
     with pytest.raises(tools.ToolError, match="scan failed"):
         list(backend.iter_python_files())
+
+
+def test_incomplete_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reject partial records before returning any search or list results."""
+    monkeypatch.setattr(tools.DockerBackend, "is_dir", Mock(return_value=True))
+    backend = tools.DockerBackend("box-a", "/testbed")
+    capture = Mock()
+    monkeypatch.setattr(tools, "_spawn_and_capture", capture)
+    for dropped, abandoned in [(1, False), (0, True)]:
+        capture.return_value = tools.CommandResult(
+            0, '["a.py", "partial', "", dropped, abandoned
+        )
+        with pytest.raises(tools.ToolError, match="incomplete"):
+            next(backend.iter_python_files())
+    capture.side_effect = tools.CommandTimeout("", "", 0, False)
+    with pytest.raises(tools.ToolError, match="scan timed out"):
+        backend.list_files(".")
+
+
+@real
+def test_scan_output_limit(
+    container: docker_env.Container, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check that the scan cap is enforced by the real pipe reader."""
+    backend = tools.DockerBackend(container.id, "/testbed")
+    monkeypatch.setattr(tools, "SCAN_CAP_BYTES", 8)
+    with pytest.raises(tools.ToolError, match="incomplete"):
+        backend.list_files(".")
+
+
+@real
+def test_scan_timeout(
+    container: docker_env.Container, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timed-out scanner must stop before it can create a late file."""
+    backend = tools.DockerBackend(container.id, "/testbed")
+    monkeypatch.setattr(tools, "SCAN_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(
+        tools, "_SCAN_FILES", "import time; time.sleep(2); open('late', 'w')"
+    )
+    with pytest.raises(tools.ToolError, match="scan timed out"):
+        list(backend.iter_python_files())
+    container.exec(["sh", "-c", "sleep 2; test ! -e /testbed/late"])
 
 
 @real
