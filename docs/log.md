@@ -221,10 +221,14 @@ Pool with `gemini-3.5-flash-lite`:
 | pydata__xarray-4629 | pass | 7 | 45 s |
 
 All three and the Django gate instance pass again on a second run.
-`sympy__sympy-14711` hits the iteration limit twice (30): its image
-runs Python 3.9 and the checkout does not import on 3.10; on 3.9 the
-model wrote bare function definitions into the sandbox in 8 of 30
-steps instead of calling `edit_file`, so the patch stayed empty.
+`sympy__sympy-14711` hits the iteration limit in both tune runs (30
+iterations each). Its image runs Python 3.9 and the checkout does not
+import on 3.10; tune-1's sandbox ran 3.10, and the model still called
+`edit_file` four times, so a partial patch was rescued from the
+testbed after the budget ran out. On tune-2 the sandbox ran 3.9 like
+the image, but the model never called `edit_file`: 8 of 30 steps put
+something other than a tool call into the sandbox, five of them bare
+function definitions, so no patch existed.
 `scikit-learn__scikit-learn-13439` was not run in local mode
 (compiled extensions).
 
