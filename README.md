@@ -23,6 +23,64 @@ uv sync          # Python 3.10 project environment
 make test        # unit tests (no network, no LLM calls)
 ```
 
+### Docker lifecycle tests (T22)
+
+Run `uv run pytest -q tests/test_docker_env.py` for the default tests.
+They simulate Docker to check CLI arguments, ownership, cleanup retries,
+signal time limits and the age threshold for removing old containers.
+
+The Docker CLI uses your Docker context or `DOCKER_HOST`. For a direct
+run with rootless Docker, select the rootless context or export the
+user socket in the same shell if you use the default Linux context:
+
+```bash
+export DOCKER_HOST="unix://${XDG_RUNTIME_DIR}/docker.sock"
+docker info
+```
+
+The harness detects the user socket for the grader when
+`DOCKER_HOST` is unset. Direct runs do not inherit that setting.
+
+For real containers, start Docker and cache the test image first:
+
+```bash
+docker pull --platform=linux/amd64 debian:bookworm-slim
+T22_DOCKER_TESTS=1 uv run pytest -v tests/test_docker_env.py
+```
+
+This also checks the local image cache, startup, command execution, file
+copying, removal, normal exit, SIGTERM cleanup, SIGKILL self-removal and
+an isolated sweep. The tests use Debian and do not require a SWE-bench task.
+
+`uv run python -m docker_env sweep` removes containers labeled
+`agent-smith=1` older than 30 minutes. **`make clean-containers` removes
+all containers with that label, including active tasks.**
+If Docker cannot list containers, manual cleanup exits with an error.
+The startup sweep logs a warning and lets the task continue.
+
+### SWE-bench tools in Docker (T23)
+
+Run `uv run pytest -q tests/test_swebench_docker.py` for local reads and
+mocked checks of paths, command arguments, bulk scans and Git base commits.
+For real containers, start Docker and cache the test image with Git and Python:
+
+```bash
+docker pull --platform=linux/amd64 python:3.10-bookworm
+T23_DOCKER_TESTS=1 uv run pytest -q tests/test_swebench_docker.py
+```
+
+The real tests compare all nine tools on the host and in temporary
+containers. Search results use each project's absolute path prefix.
+The suite also checks missing files, timeouts, scan limits and patch
+generation in empty repositories. Docker searches and file listings allow
+30 seconds and 64 MiB of JSON output per scan. An incomplete scan raises
+an error so callers never receive partial results.
+
+Set `AGENT_CONTAINER` to the running container ID and `TESTBED_PATH` to
+its project directory (usually `/testbed`). Set `EVAL_SCRIPT_PATH` to the
+script inside that container (usually `/eval.sh`). The image needs Python 3,
+Git, Bash and GNU coreutils. Unset `AGENT_CONTAINER` to use local tools.
+
 ### Grader (moulinette)
 
 The grader lives NEXT TO this repository — the exam's own layout

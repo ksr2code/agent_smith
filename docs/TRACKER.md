@@ -50,8 +50,8 @@ under "Milestones and gates" — that section stays authoritative.)
 | T19 | MBPP CLI | A | done | merged to main (PR #17, merge cca55cf); real run dump → run → `moulinette_eval validate mbpp` → PASSED with limits off and on (docs/log.md, 2026-12-23) |
 | T20 | MBPP harness + tuning ≥80% | A | done | merged to main (PR #18, merge 9cb11b5); official test-split measurement at commit 50dd17e, seeds 101 and 102: official-sandbox 37/40 (92.5%), official-mcp 38/40 (95.0%), wall p95 19.3 s / 25.8 s, both targets met (pass rate ≥ 80%, p95 ≤ 100 s); records in benchmarks/metrics and the devlog; 113/120 task runs used |
 | T21 | SWE-bench layout ADR-0003 | A | done | merged to main (PR #23, merge 691dbbd); ADR-0003 Accepted by both members, 2026-12-25 |
-| T22 | Docker lifecycle + cleanup | B | todo | may be pulled forward after T02 study |
-| T23 | SWE-bench tools, Docker mode | B | todo | — |
+| T22 | Docker lifecycle + cleanup | B | in-progress | review on `feat/sys-docker-lifecycle` (ADR-0008 proposed) |
+| T23 | SWE-bench tools, Docker mode | B | in-progress | review on `feat/sys-swebench-docker` (based on T22) |
 | T24 | SWE-bench CLI + hard gate | A | in-progress | critical path — hard gate PASSED 2026-12-28 in local mode: `django__django-11066`, `gemini-3.5-flash-lite`, 9 of 30 iterations, 29,445 input / 302 output tokens, 61.6 s (`moulinette_eval validate swebench` → PASSED; docs/log.md 2026-12-28, benchmarks/swebench_devlog.md); open: the Docker-mode run (waits on T22/T23) and the elapsed-time item D3 |
 | T25 | SWE-bench harness + tuning ≥4/6 | A+B | in-progress | harness on feat/agt-swebench-bench (stage A: PR #26); tuning started 2026-12-28: four of five pool instances attempted pass in local mode with `gemini-3.5-flash-lite` and reproduce; `sympy-14711` open (bare definitions instead of `edit_file`); scikit-learn needs Docker mode; the seeded `--pool` and hold-out runs wait for Docker mode; model probes started (benchmarks/swebench_devlog.md) |
 | T26 | Red-team pass + allowlist audit | B+A | todo | never cut |
