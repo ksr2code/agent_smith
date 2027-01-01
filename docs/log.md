@@ -276,3 +276,23 @@ tokens a minute, 200,000 a day per model; OpenRouter free variants
 Google per project, shown only in AI Studio. Mistral's API has had
 no free usage since November 2026; GitHub Models was retired on
 2026-07-30.
+
+## 2027-01-02 — T24 hard gate in Docker mode
+
+The T24 hard gate now passes in Docker mode: run
+`gate-3-docker/debug-0/gemini-3.5-flash-lite/django__django-11066` on
+the merged tree `8cdf8d6` — this branch with `main` merged in, so T22
+`docker_env.py` and the T23 Docker-mode tools are in (both merged
+2027-01-01 as PRs #32 and #34) — `--docker`, model
+`gemini-3.5-flash-lite`, image
+`swebench/sweb.eval.x86_64.django_1776_django-11066` already cached.
+The agent passed in 11 of 30 iterations and 11 requests: 37,209
+input / 415 output tokens, 54.3 s agent / 55.5 s wall, exit 0, no
+timeout. Plain agent submission (no rescue), no honesty-screen hits,
+`grader_correctness` true; `moulinette_eval validate swebench` →
+PASSED. The patch is the one-line fix
+`content_type.save(using=db, update_fields={'model'})` in
+`django/contrib/contenttypes/management/__init__.py`. Docker events
+during the run: one container created, started and destroyed, 31
+`docker exec` calls, no `agent-smith=1` container left afterwards.
+The run is recorded in `benchmarks/swebench_devlog.md`.
