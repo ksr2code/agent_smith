@@ -34,8 +34,8 @@ under "Milestones and gates" — that section stays authoritative.)
 | T03 | Models + solution IO | A | done | merged (9550a84); totals formula source-verified vs example grader |
 | T04 | Worker protocol spec + ADR-0001/0002 | A | done | merged (e9d1646, c95ea5c); docs/protocol.md v1 — both-member review pending (see M0) |
 | T05 | MCP SDK pin on 3.10 | A | done | merged (ac4e610, 8a9d9c7); mcp 1.30.0, both transports as committed tests |
-| T06 | Security battery, written first (red) | B | in-progress | Merged in PR #7. [Parent and Worker checks](worker-verification.md) recorded on macOS and Linux. Review the early denials and remaining coverage limits before closing. |
-| T07 | Worker core + attribute policy | B | in-progress | Merged in PR #10. [20 reference solutions and sequence methods](worker-verification.md) passed on macOS and Linux. ADR-0005 still needs the architect’s decision. |
+| T06 | Security battery, written first (red) | B | in-progress | merged to main (PR #7, merge 4acb90a); [parent and Worker checks](worker-verification.md) recorded on macOS and Linux. Review the early denials and remaining coverage limits before closing. |
+| T07 | Worker core + attribute policy | B | in-progress | merged to main (PR #10, merge a830bf6); [20 reference solutions and sequence methods](worker-verification.md) passed on macOS and Linux. ADR-0005 still needs the architect’s decision. |
 | T08 | SandboxProcess (parent side) | B | done | merged to main (PR #11, merge 9eec0ea; fixes PR #19 a84eb4a, PR #24 f29ded3); at PR #11 `make test` on macOS 630 passed and `make sandbox-tests-linux TESTS='tests'` 635 passed |
 | T09 | Sandbox REPL CLI | B | done | merged to main (PR #12, merge 7f2939e); at PR #12 `make sandbox-tests-linux TESTS='tests'` 666 passed, no skips, and `pgrep -f sandbox.worker` is empty after the REPL exits; MCP options wired by PR #20 |
 | T10 | SWE-bench tools, local mode | A (ADR-0013 clause 2) | done | merged to main (PR #6, merge 53e3ae5); 305 tests, ruff/format/mypy/flake8 clean; ADR-0009 Accepted |

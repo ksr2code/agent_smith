@@ -83,9 +83,9 @@ the matching worker tests.
 `BuiltinFunctionType`, `CodeType`, `Formatter`, `ForwardRef`, `FrameType`,
 `FunctionType`, `LambdaType`, `MethodType`, `ModuleType`, `TracebackType`,
 `attrgetter`, `clock_settime`, `clock_settime_ns`, `eval`, `exec`,
-`fdopen`, `get_field`, `get_type_hints`, `methodcaller`, `open`,
+`fdopen`, `get_args`, `get_field`, `get_type_hints`, `methodcaller`, `open`,
 `open_code`, `vformat`, `singledispatch`, `singledispatchmethod`,
-`UserString`
+`update_wrapper`, `UserString`, `wraps`
 
 ### FORMAT_NAMES
 
@@ -103,7 +103,7 @@ Use the following lines for each operation. File denials already use
 | Relative import, regardless of package context | `ImportError: relative import denied` |
 | Other disallowed module or submodule import | `ImportError: module import denied` |
 | Restricted attribute read, write or deletion, including template fields | `PermissionError: attribute access denied` |
-| File access outside the allowed directories | `PermissionError: file access denied` |
+| File access outside the allowed directories | `PermissionError: allowed directories: (...)` |
 
 A traceback may precede the line. Do not append a hint or a second
 message after it. Keep file contents, private values and secrets out of

@@ -17,8 +17,9 @@ The 330 cases include the nine focused checks below.
 
 The same nine cases in `tests/test_worker_security.py` passed on macOS
 and Linux. Each denied request returned an error to the parent with
-empty stdout and the reason `PermissionError: attribute access denied`.
-The control requests below ran separately.
+the reason `PermissionError: attribute access denied`. Five cases also
+explicitly assert that the parent received empty stdout. The control
+requests below ran separately.
 
 | Cases | What the tests established | Where the evidence stops |
 |---|---|---|
