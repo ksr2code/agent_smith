@@ -18,6 +18,7 @@ ROOT_MODULES = [
     "mcp_tools_mbpp",
     "agent_mbpp",
     "agent_swebench",
+    "docker_env",
 ]
 PACKAGES = ["sandbox", "agent", "llm", "mcp_client", "benchmarks"]
 

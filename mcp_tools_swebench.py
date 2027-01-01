@@ -5,9 +5,12 @@ default, "http" serves streamable HTTP.
 
 import ast
 import builtins
+import errno
 import fnmatch
 import io
+import json
 import os
+import posixpath
 import re
 import signal
 import stat as stat_module
@@ -46,7 +49,9 @@ SEARCH_LINE_CAP = 2000
 SEARCH_HIT_CAP = 200
 PATCH_ADD_CHUNK = 100  # git add -N argv chunk size (very many paths)
 STREAM_CAP_BYTES = 4 * 1024 * 1024  # kept per stream; the rest is counted
-DRAIN_GRACE_S = 2.0  # post-kill deadline for reader threads
+SCAN_TIMEOUT_S = 30
+SCAN_CAP_BYTES = 64 * 1024 * 1024  # One scan can span many source files.
+DRAIN_GRACE_S = 2.0  # Seconds allowed for output to finish.
 
 mcp = FastMCP("swebench-tools")
 
@@ -78,6 +83,7 @@ class CommandTimeout(Exception):
 _BASE_COMMITS: dict[str, str | None] = {}
 _BASE_CAPTURED_ROOTS: set[str] = set()
 _BASE_COMMIT_LOCK = threading.Lock()
+_DOCKER_BASES: dict[tuple[str, str], str | None] = {}
 
 
 class Backend(Protocol):
@@ -323,8 +329,14 @@ class LocalBackend:
     ) -> CommandResult:
         if not argv:
             raise ToolError("argv must not be empty")
-        return self._spawn_and_capture(
-            argv, False, workdir, stdin, timeout, strict, argv[0]
+        return _spawn_and_capture(
+            argv,
+            shell=False,
+            cwd=self.root if workdir == "." else Path(workdir),
+            stdin=stdin,
+            timeout=timeout,
+            strict=strict,
+            fail_label=argv[0],
         )
 
     def run_shell(
@@ -335,119 +347,138 @@ class LocalBackend:
         *,
         strict: bool = False,
     ) -> CommandResult:
-        return self._spawn_and_capture(
-            command, True, workdir, None, timeout, strict, "command"
+        return _spawn_and_capture(
+            command,
+            shell=True,
+            cwd=self.root if workdir == "." else Path(workdir),
+            stdin=None,
+            timeout=timeout,
+            strict=strict,
+            fail_label="command",
         )
 
-    def _spawn_and_capture(
-        self,
-        args: list[str] | str,
-        shell: bool,
-        workdir: str,
-        stdin: str | None,
-        timeout: float,
-        strict: bool,
-        fail_label: str,
-    ) -> CommandResult:
-        """Spawn in BYTES mode; capture with bounded, threaded drains."""
-        try:
-            proc = subprocess.Popen(
-                args,
-                cwd=self.root if workdir == "." else Path(workdir),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                shell=shell,
-                start_new_session=True,
-                env=_child_env(),
-            )
-        except OSError as exc:
-            raise ToolError(f"cannot run {fail_label}: {exc}") from exc
-        out_buf: list[bytes] = []
-        err_buf: list[bytes] = []
-        dropped_out = [0]
-        dropped_err = [0]
-        assert proc.stdout is not None and proc.stderr is not None
-        readers = [
-            threading.Thread(
-                target=_drain_stream,
-                args=(proc.stdout, out_buf, dropped_out),
-                daemon=True,
-            ),
-            threading.Thread(
-                target=_drain_stream,
-                args=(proc.stderr, err_buf, dropped_err),
-                daemon=True,
-            ),
-        ]
-        for reader in readers:
-            reader.start()
-        # The stdin write can block forever; keep it off the timed wait.
-        if stdin is not None and proc.stdin is not None:
-            payload = stdin.encode("utf-8")
 
-            def _write_stdin() -> None:
-                try:
-                    proc.stdin.write(payload)  # type: ignore[union-attr]
-                    proc.stdin.close()  # type: ignore[union-attr]
-                except OSError:
-                    pass  # the child exited before reading stdin
+def _spawn_and_capture(
+    args: list[str] | str,
+    *,
+    shell: bool,
+    cwd: Path | None,
+    stdin: str | None,
+    timeout: float,
+    strict: bool,
+    fail_label: str,
+    docker_deadline: float | None = None,
+    stdout_limit: int | None = None,
+) -> CommandResult:
+    """Spawn in BYTES mode; capture with bounded, threaded drains."""
+    try:
+        proc = subprocess.Popen(
+            args,
+            cwd=cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=shell,
+            start_new_session=True,
+            env=_child_env(),
+        )
+    except OSError as exc:
+        raise ToolError(f"cannot run {fail_label}: {exc}") from exc
+    out_buf: list[bytes] = []
+    err_buf: list[bytes] = []
+    dropped_out = [0]
+    dropped_err = [0]
+    assert proc.stdout is not None and proc.stderr is not None
+    readers = [
+        threading.Thread(
+            target=_drain_stream,
+            args=(proc.stdout, out_buf, dropped_out, stdout_limit),
+            daemon=True,
+        ),
+        threading.Thread(
+            target=_drain_stream,
+            args=(proc.stderr, err_buf, dropped_err),
+            daemon=True,
+        ),
+    ]
+    for reader in readers:
+        reader.start()
+    # The stdin write can block forever; keep it off the timed wait.
+    if stdin is not None and proc.stdin is not None:
+        payload = stdin.encode("utf-8")
 
-            writer = threading.Thread(target=_write_stdin, daemon=True)
-            writer.start()
-        elif proc.stdin is not None:
+        def _write_stdin() -> None:
             try:
-                proc.stdin.close()  # EOF for children reading stdin
+                proc.stdin.write(payload)  # type: ignore[union-attr]
+                proc.stdin.close()  # type: ignore[union-attr]
             except OSError:
-                pass
-        timed_out = False
+                pass  # the child exited before reading stdin
+
+        writer = threading.Thread(target=_write_stdin, daemon=True)
+        writer.start()
+    elif proc.stdin is not None:
         try:
-            proc.wait(timeout=timeout)
+            proc.stdin.close()  # EOF for children reading stdin
+        except OSError:
+            pass
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_tree(proc)
+    # After the process exits or we kill it, give both readers up to
+    # 2 more seconds total to read any remaining stdout and stderr.
+    drain_deadline = time.monotonic() + DRAIN_GRACE_S
+    for reader in readers:
+        remaining = drain_deadline - time.monotonic()
+        if remaining > 0:
+            reader.join(remaining)
+    if timed_out:
+        # Reap the killed child; ignore this wait's own expiry.
+        try:
+            proc.wait(timeout=0.5)
         except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_tree(proc)
-        # Bounded drain: a stray descendant costs at most DRAIN_GRACE_S.
-        drain_deadline = time.monotonic() + DRAIN_GRACE_S
-        for reader in readers:
-            remaining = drain_deadline - time.monotonic()
-            if remaining > 0:
-                reader.join(remaining)
-        if timed_out:
-            # Reap the killed child; ignore this wait's own expiry.
+            pass
+    raw_out = b"".join(out_buf)
+    raw_err = b"".join(err_buf)
+    dropped_total = dropped_out[0] + dropped_err[0]
+    abandoned = any(reader.is_alive() for reader in readers)
+    stdout = raw_out.decode("utf-8", errors="replace")
+    stderr = raw_err.decode("utf-8", errors="replace")
+    # GNU timeout kills its own process group (128 + SIGKILL = 137).
+    # Preserve an explicit exit 137 if it arrived before the deadline.
+    if docker_deadline is not None and proc.returncode == 137:
+        timed_out = timed_out or time.monotonic() >= docker_deadline
+    if timed_out:
+        # A timeout wins over the strict encoding check.
+        raise CommandTimeout(stdout, stderr, dropped_total, abandoned)
+    if strict:
+        for label, raw in (("stdout", raw_out), ("stderr", raw_err)):
             try:
-                proc.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                pass
-        raw_out = b"".join(out_buf)
-        raw_err = b"".join(err_buf)
-        dropped_total = dropped_out[0] + dropped_err[0]
-        abandoned = any(reader.is_alive() for reader in readers)
-        stdout = raw_out.decode("utf-8", errors="replace")
-        stderr = raw_err.decode("utf-8", errors="replace")
-        if timed_out:
-            # A timeout wins over the strict encoding check.
-            raise CommandTimeout(stdout, stderr, dropped_total, abandoned)
-        if strict:
-            for label, raw in (("stdout", raw_out), ("stderr", raw_err)):
-                try:
-                    raw.decode("utf-8")
-                except UnicodeDecodeError as exc:
-                    raise ToolError(
-                        f"command {label} is not valid UTF-8: {exc}"
-                    ) from exc
-        return CommandResult(
-            exit_code=proc.returncode if proc.returncode is not None else -1,
-            stdout=stdout,
-            stderr=stderr,
-            dropped_bytes=dropped_total,
-            abandoned=abandoned,
-        )
+                raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ToolError(
+                    f"command {label} is not valid UTF-8: {exc}"
+                ) from exc
+    return CommandResult(
+        exit_code=proc.returncode if proc.returncode is not None else -1,
+        stdout=stdout,
+        stderr=stderr,
+        dropped_bytes=dropped_total,
+        abandoned=abandoned,
+    )
 
 
 def _drain_stream(
-    pipe: IO[bytes], sink: list[bytes], dropped: list[int]
+    pipe: IO[bytes],
+    sink: list[bytes],
+    dropped: list[int],
+    limit: int | None = None,
 ) -> None:
-    """Drain a pipe to EOF, keeping at most STREAM_CAP_BYTES."""
+    """Drain a pipe to EOF, counting bytes beyond the capture limit."""
+    if limit is None:
+        limit = STREAM_CAP_BYTES
     reader = cast(io.BufferedReader, pipe)  # Popen PIPE is buffered
     kept = 0
     while True:
@@ -455,8 +486,8 @@ def _drain_stream(
         chunk = reader.read1(65536)
         if not chunk:
             return
-        if kept < STREAM_CAP_BYTES:
-            keep = chunk[: STREAM_CAP_BYTES - kept]
+        if kept < limit:
+            keep = chunk[: limit - kept]
             sink.append(keep)
             # Credit only bytes actually kept.
             kept += len(keep)
@@ -473,16 +504,389 @@ def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
         proc.kill()
 
 
+# Run once per scan. Send one JSON line per file so embedded newlines
+# and quotes survive the trip from the container to the host.
+_SCAN_FILES = """
+import fnmatch
+import json
+import os
+import sys
+from pathlib import Path
+
+directory, mode, *ignored = sys.argv[1:]
+for parent, dirs, names in os.walk(directory, followlinks=False):
+    if ".git" in dirs:
+        dirs.remove(".git")
+    if mode == "python":
+        dirs[:] = [d for d in dirs if not any(
+            fnmatch.fnmatch(d, pattern) for pattern in ignored
+        )]
+    for name in names:
+        path = Path(parent) / name
+        if mode == "list":
+            print(json.dumps(str(path)))
+        elif name.endswith(".py") and path.is_file():
+            try:
+                text = path.read_bytes().decode("utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            print(json.dumps([str(path), text]))
+"""
+
+
+class DockerBackend:
+    """Use the running container selected by AGENT_CONTAINER."""
+
+    def __init__(self, container_id: str, root: str) -> None:
+        """Store the container identifier and its normalized project root.
+
+        For example, box-a and /testbed/pkg/.. select /testbed in box-a.
+        Raise ToolError if the identifier is invalid, the root is relative
+        or contains NUL, or the directory check in the container fails.
+        """
+        # Start with a letter or digit. Then allow _, . and - too.
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", container_id):
+            raise ToolError("Invalid AGENT_CONTAINER")
+        # Require a leading slash and reject NUL anywhere in the root.
+        if not posixpath.isabs(root) or "\x00" in root:
+            raise ToolError("TESTBED_PATH must be an absolute container path")
+        self.container_id = container_id
+        # Example root: "//testbed/pkg/.."
+        # lstrip("/") removes leading slashes -> "testbed/pkg/..".
+        # "/" + ... puts back one slash -> "/testbed/pkg/..".
+        # normpath collapses pkg/.. -> "/testbed".
+        self.root = posixpath.normpath("/" + root.lstrip("/"))
+        # Check the directory in this container, even if it is absent locally.
+        if not self.is_dir(self.root):
+            raise ToolError(
+                f"TESTBED_PATH is not an existing directory: {root}"
+            )
+
+        # Pin HEAD before the first tool can edit files or commit changes.
+        self.base_commit()
+
+    def confine(self, raw: str) -> str:
+        """Return the normalized absolute path within the project root.
+
+        For root /testbed, pkg/core.py returns /testbed/pkg/core.py.
+        Raise ToolError if the input contains NUL or if the normalized
+        path is outside the root, such as ../outside becoming /outside.
+        This check uses path strings. The caller checks file existence.
+        """
+        # Reject a NUL character anywhere in the requested path.
+        if "\x00" in raw:
+            raise ToolError(f"invalid path: {raw!r}")
+        # 1. Join a relative path to the root to make it absolute.
+        # With root /testbed, pkg/core.py becomes /testbed/pkg/core.py.
+        # If raw is already absolute, join returns it as given.
+        path = posixpath.join(self.root, raw)
+        # 2. Normalize the path with the same rule used for the root.
+        # Keep one leading slash and simplify dot segments.
+        # For example, /testbed/pkg/../core.py becomes /testbed/core.py.
+        display = posixpath.normpath("/" + path.lstrip("/"))
+        # 3. Check that the common directory is the project root.
+        # With root /testbed, /testbed-other/core.py shares only /.
+        if posixpath.commonpath([self.root, display]) != self.root:
+            raise ToolError(f"path escapes the testbed root: {raw}")
+        return display
+
+    def relative_of(self, display: str) -> str:
+        """Return the path relative to the project root.
+
+        Project root: /testbed
+        Before (display): /testbed/pkg/core.py
+        After (return value): pkg/core.py
+
+        confine() raises ToolError if the path contains NUL or escapes
+        the root. relpath() runs only after that check passes.
+        """
+        return posixpath.relpath(self.confine(display), self.root)
+
+    def _exec(self, *args: str) -> subprocess.CompletedProcess[bytes]:
+        """Run docker exec and return its exit code and output as bytes.
+
+        For example, ("cat", "/testbed/core.py") runs cat in the selected
+        container. Nonzero exit codes are returned to the caller.
+        Raise ToolError if Docker cannot be started or times out.
+        """
+        try:
+            return subprocess.run(
+                ["docker", "exec", self.container_id, *args],
+                check=False,  # A failed file test returns exit code 1.
+                capture_output=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ToolError(f"docker exec failed: {exc}") from exc
+
+    def _test(self, flag: str, display: str) -> bool:
+        """Run the container's test command and interpret its exit code.
+
+        For example, -d checks that the path is a directory. With empty
+        stderr, exit code 0 returns True and exit code 1 returns False.
+        Raise ToolError if stderr has output, Docker cannot run, or the
+        command returns any other exit code.
+        """
+        result = self._exec("test", flag, display)
+        if result.returncode not in (0, 1) or result.stderr:
+            raise ToolError(
+                result.stderr.decode("utf-8", "replace").strip()
+                or f"cannot check {display}"
+            )
+        return result.returncode == 0
+
+    def is_dir(self, display: str) -> bool:
+        """Return whether the path is an existing directory in the container.
+
+        Check the project boundary with confine() before running test -d.
+        A missing directory or a regular file returns False. An invalid
+        path, an escape from the root, or a Docker failure raises ToolError.
+        """
+        return self._test("-d", self.confine(display))
+
+    def read_text(self, display: str) -> str:
+        """Read a regular file inside the project and return its UTF-8 text.
+
+        Check the project boundary and file type before running cat.
+        Raise ToolError for an invalid path, a missing or non-regular
+        file, a Docker or read failure, or invalid UTF-8.
+        """
+        display = self.confine(display)
+        if not self._test("-f", display):
+            if not self._test("-e", display):
+                # Match the local os.stat error, including the quoted path.
+                exc = FileNotFoundError(
+                    errno.ENOENT, os.strerror(errno.ENOENT), display
+                )
+                raise ToolError(f"cannot read {display}: {exc}")
+            raise ToolError(f"not a regular file: {display}")
+        result = self._exec("cat", display)
+        if result.returncode:
+            detail = result.stderr.decode("utf-8", "replace").strip()
+            raise ToolError(f"cannot read {display}: {detail}")
+        try:
+            return result.stdout.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ToolError(
+                f"cannot decode {display} as UTF-8: {exc}"
+            ) from exc
+
+    def run(
+        self,
+        argv: list[str],
+        workdir: str,
+        stdin: str | None,
+        timeout: float,
+        *,
+        strict: bool = False,
+        stdout_limit: int | None = None,
+    ) -> CommandResult:
+        """Run a program in the already-running container without a shell.
+
+        For example, run(["cat"], "pkg", "hello\\n", 5) starts cat in
+        /testbed/pkg when the project root is /testbed. Docker sends
+        "hello\\n" to cat's standard input. None sends no input.
+
+        Return the program's exit code, stdout, and stderr in CommandResult.
+        If the command exceeds its time limit, raise CommandTimeout with
+        whatever output was captured before it stopped.
+        Raise ToolError if argv is empty, the working directory path contains
+        NUL or escapes the project root, Docker cannot be started, or output
+        contains invalid UTF-8 with strict=True.
+        """
+        if not argv:
+            raise ToolError("argv must not be empty")
+        directory = self.confine(workdir)
+        # Example: run(["cat"], "pkg", "hello\n", 5) in box-a.
+        # Each row adds to the command above it:
+        #   docker exec
+        #     + -i                          (let cat read the input)
+        #     + -w /testbed/pkg box-a        (folder, then container)
+        #     + timeout -s KILL -- 5 cat     (run cat for up to 5 seconds)
+        # Input: "hello\n" -> cat -> stdout: "hello\n".
+        command = ["docker", "exec"]
+        if stdin is not None:
+            command.append("-i")  # Add one list item.
+        command.extend(["-w", directory, self.container_id])  # Add each item.
+        command.extend(["timeout", "-s", "KILL", "--", str(timeout), *argv])
+        return _spawn_and_capture(
+            command,
+            shell=False,
+            cwd=None,  # -w defaults to the project root (e.g. /testbed).
+            stdin=stdin,
+            # With timeout=5, cat has 5 seconds inside the container.
+            # On the host, Python waits up to 5 + 2 = 7 seconds for
+            # docker exec to exit. The reader wait starts after that.
+            timeout=timeout + DRAIN_GRACE_S,
+            strict=strict,
+            fail_label="docker exec",
+            docker_deadline=time.monotonic() + timeout,
+            stdout_limit=stdout_limit,
+        )
+
+    def run_shell(
+        self,
+        command: str,
+        workdir: str,
+        timeout: float,
+        *,
+        strict: bool = False,
+    ) -> CommandResult:
+        """Run a shell command in the container and return its captured output.
+
+        Only the container shell interprets pipes and redirects. A timeout
+        raises CommandTimeout with any output collected before the kill.
+        """
+        return self.run(
+            ["sh", "-c", command], workdir, None, timeout, strict=strict
+        )
+
+    def write_text(self, display: str, text: str) -> None:
+        """Write UTF-8 bytes from stdin to a new or existing regular file.
+
+        Reject paths outside the project and special files before writing.
+        Raise ToolError if the container cannot finish the write.
+        """
+        path = self.confine(display)
+        if self._test("-e", path) and not self._test("-f", path):
+            raise ToolError(f"not a regular file: {path}")
+        # Keep quotes, dollar signs and line endings exactly as supplied.
+        script = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())"
+        )
+        try:
+            result = self.run(
+                ["python3", "-I", "-S", "-c", script, path],
+                ".",
+                text,
+                COMMAND_TIMEOUT_S,
+            )
+        except CommandTimeout as exc:
+            raise ToolError(f"write timed out: {path}") from exc
+        if result.exit_code:
+            raise ToolError(f"cannot write {path}: {result.stderr.strip()}")
+
+    def _scan_files(self, directory: str, mode: str) -> Iterator[str]:
+        """Run one timed scan. Never parse truncated JSON as a full result."""
+        ignored = [p[:-1] for p in PATCH_IGNORE if p.endswith("/")]
+        argv = ["python3", "-I", "-S", "-c", _SCAN_FILES, directory, mode]
+        try:
+            result = self.run(
+                [*argv, *ignored],
+                ".",
+                None,
+                SCAN_TIMEOUT_S,
+                stdout_limit=SCAN_CAP_BYTES,
+            )
+        except CommandTimeout as exc:
+            raise ToolError(f"scan timed out: {directory}") from exc
+        if result.exit_code:
+            raise ToolError(
+                f"cannot scan {directory}: {result.stderr.strip()}"
+            )
+        if result.dropped_bytes or result.abandoned:
+            raise ToolError(f"cannot scan {directory}: incomplete output")
+        # Iterate without copying all records into a second list.
+        for record in re.finditer(r"[^\n]+", result.stdout):
+            yield record.group()
+
+    def list_files(self, directory: str) -> list[str]:
+        """Return sorted project-relative paths, excluding .git entries."""
+        directory = self.confine(directory)
+        paths = []
+        for record in self._scan_files(directory, "list"):
+            rel = self.relative_of(json.loads(record))
+            if ".git" not in Path(rel).parts:
+                paths.append(rel)
+        return sorted(paths)
+
+    def iter_python_files(self) -> Iterator[tuple[str, str]]:
+        """Yield each searchable Python file's absolute path and UTF-8 text.
+
+        Skip ignored paths, non-regular files and unreadable source files.
+        The host tools use the same search and formatting rules in both modes.
+        """
+        for record in self._scan_files(self.root, "python"):
+            path, text = json.loads(record)
+            if not _file_ignored(self.relative_of(path)):
+                yield path, text
+
+    def is_repo_top_level(self) -> bool:
+        """Check that Git found the project itself and not a parent repo."""
+        try:
+            result = self.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                ".",
+                None,
+                COMMAND_TIMEOUT_S,
+            )
+        except (CommandTimeout, ToolError):
+            return False
+        return (
+            result.exit_code == 0 and result.stdout.rstrip("\n") == self.root
+        )
+
+    def base_commit(self) -> str | None:
+        """Remember the first HEAD for this container and project directory.
+
+        Cache an empty repository as None. Retry failed checks next time.
+        """
+        key = (self.container_id, self.root)
+        with _BASE_COMMIT_LOCK:
+            if key in _DOCKER_BASES:
+                return _DOCKER_BASES[key]
+        if not self.is_repo_top_level():
+            return None
+        try:
+            result = self.run(
+                ["git", "rev-parse", "--verify", "--quiet", "HEAD"],
+                ".",
+                None,
+                COMMAND_TIMEOUT_S,
+            )
+        except (CommandTimeout, ToolError):
+            return None
+        commit = result.stdout.strip()
+        if result.exit_code == 0 and commit:
+            base: str | None = commit
+        elif result.exit_code == 1 and not result.stderr.strip():
+            base = None  # Git confirmed the repo has no commits yet.
+        else:
+            return None
+        with _BASE_COMMIT_LOCK:
+            return _DOCKER_BASES.setdefault(key, base)
+
+
 def get_backend() -> Backend:
-    """Select the backend for this call; TESTBED_PATH re-read per call."""
-    return LocalBackend(_testbed_root())
+    """Return the backend selected by the current environment variables.
+
+    Use LocalBackend when AGENT_CONTAINER is unset. Otherwise, use
+    DockerBackend with that container identifier and TESTBED_PATH.
+    Raise ToolError if the configuration or project root is unusable.
+    """
+    container_id = os.environ.get("AGENT_CONTAINER")
+    if container_id is None:
+        return LocalBackend(_testbed_root())
+    return DockerBackend(container_id, _configured_root())
 
 
-def _testbed_root() -> Path:
-    """Read TESTBED_PATH per call; resolve it; never cache."""
+def _configured_root() -> str:
+    """Return TESTBED_PATH as configured, or raise ToolError if empty."""
     raw = os.environ.get("TESTBED_PATH")
     if not raw:
         raise ToolError("TESTBED_PATH is not set")
+    return raw
+
+
+def _testbed_root() -> Path:
+    """Return the resolved host project directory as a Path.
+
+    Raise ToolError if TESTBED_PATH is unset or points to a path that
+    is missing or is not a directory on the host.
+    """
+    raw = _configured_root()
     root = Path(raw)
     if not root.is_dir():
         raise ToolError(f"TESTBED_PATH is not an existing directory: {raw}")

@@ -30,7 +30,7 @@ sandbox-tests-linux:
 		uv run pytest $(TESTS)
 
 clean-containers:
-	@echo "clean-containers: implemented with docker_env.py in a later task"
+	uv run python -m docker_env sweep --older-than-minutes 0
 
 bench-mbpp:
 	uv run python -m benchmarks.mbpp_bench $(ARGS)
