@@ -50,7 +50,7 @@ under "Milestones and gates" — that section stays authoritative.)
 | T19 | MBPP CLI | A | done | merged to main (PR #17, merge cca55cf); real run dump → run → `moulinette_eval validate mbpp` → PASSED with limits off and on (docs/log.md, 2026-12-23) |
 | T20 | MBPP harness + tuning ≥80% | A | done | merged to main (PR #18, merge 9cb11b5); official test-split measurement at commit 50dd17e, seeds 101 and 102: official-sandbox 37/40 (92.5%), official-mcp 38/40 (95.0%), wall p95 19.3 s / 25.8 s, both targets met (pass rate ≥ 80%, p95 ≤ 100 s); records in benchmarks/metrics and the devlog; 113/120 task runs used |
 | T21 | SWE-bench layout ADR-0003 | A | done | merged to main (PR #23, merge 691dbbd); ADR-0003 Accepted by both members, 2026-12-25 |
-| T22 | Docker lifecycle + cleanup | B | todo | may be pulled forward after T02 study |
+| T22 | Docker lifecycle + cleanup | B | in-progress | review on `feat/sys-docker-lifecycle` (ADR-0008 proposed) |
 | T23 | SWE-bench tools, Docker mode | B | todo | — |
 | T24 | SWE-bench CLI + hard gate | A | in-progress | critical path — PR #21 on `feat/agt-swebench-cli` (local path, patch rescue, container path); the hard gate (one real pool task: `moulinette_eval validate swebench` → PASSED) waits on T22/T23 |
 | T25 | SWE-bench harness + tuning ≥4/6 | A+B | in-progress | harness on feat/agt-swebench-bench (stage A: PR #26); tuning ≥4/6 and the official runs pending. |
