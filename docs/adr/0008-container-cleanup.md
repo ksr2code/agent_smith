@@ -1,6 +1,6 @@
 # ADR-0008 — SWE-bench container lifetime
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-23
 - Owners: Systems and Architect
 
