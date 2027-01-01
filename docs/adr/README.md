@@ -9,6 +9,7 @@
 | 0005 | [Sandbox imports and attribute access](0005-import-policy.md) | Proposed |
 | 0006 | LLM access via one OpenAI-compatible client | Accepted |
 | 0007 | Async MCP SDK on a dedicated thread with a synchronous bridge | Accepted |
+| 0008 | [SWE-bench container lifetime](0008-container-cleanup.md) | Accepted |
 | 0009 | SWE-bench tool environment | Accepted |
 | 0010 | Keep code packages at the repository root (no nested student/ directory) | Accepted |
 | 0013 | Role assignments and task-ownership moves | Accepted |
