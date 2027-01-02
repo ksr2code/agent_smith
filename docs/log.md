@@ -200,3 +200,99 @@ run). The native API returned no `thoughtsTokenCount` on three
 prompts, and `completion_tokens` equalled the native
 `candidatesTokenCount` each time, so `output_tokens` is the
 complete output count for this model.
+
+## 2026-12-28 — First real SWE-bench runs and model probes
+
+First real SWE-bench runs: harness at `f56cea2`, local mode
+(`--no-docker`), one instance per run, every run validated by the
+grader in the evaluation images (dataset SWE-bench_Verified). The
+runs are recorded in `benchmarks/swebench_devlog.md`.
+
+T24 hard gate PASSED: `django__django-11066`,
+`gemini-3.5-flash-lite` — 9 of 30 iterations, 29,445 input tokens,
+302 output tokens, 61.6 s.
+
+Pool with `gemini-3.5-flash-lite`:
+
+| instance | outcome | iterations | time |
+|---|---|---|---|
+| sympy__sympy-13480 | pass | 18 | 129 s |
+| sympy__sympy-18189 | pass | 7 | 84 s |
+| pydata__xarray-4629 | pass | 7 | 45 s |
+
+All three and the Django gate instance pass again on a second run.
+`sympy__sympy-14711` hits the iteration limit in both tune runs (30
+iterations each). Its image runs Python 3.9 and the checkout does not
+import on 3.10; tune-1's sandbox ran 3.10, and the model still called
+`edit_file` four times, so a partial patch was rescued from the
+testbed after the budget ran out. On tune-2 the sandbox ran 3.9 like
+the image, but the model never called `edit_file`: 8 of 30 steps put
+something other than a tool call into the sandbox, five of them bare
+function definitions, so no patch existed.
+`scikit-learn__scikit-learn-13439` was not run in local mode
+(compiled extensions).
+
+Model probes on `pydata__xarray-4629`: `nemotron-3.5-lightning`
+(OpenRouter `:free`) PASS in 6 requests; `qwen3.8-27b` (Groq) HTTP
+429 at 5,722 of 7,000 input tokens per minute on one key after three
+steps; `gpt-oss-120b` (Groq) HTTP 400 "Tool choice is none, but
+model called a tool" at the first request.
+
+One tiny call per model with `stop` (2026-12-28 23:45 and
+2026-12-30 00:26 CET). Answered with a code block:
+
+| provider | alias | latency |
+|---|---|---|
+| Google | gemini-3.1-flash-lite | 3.2 s; 0.6 s on the second key |
+| NVIDIA | nemotron-3.5-lightning-30b-a3b | 0.9 s |
+| NVIDIA | nemotron-3-nano-omni-30b-a3b-reasoning | 1.1 s |
+| NVIDIA | qwen4-35b-a3b | 34 s first call; 0.8 s later |
+| OpenRouter | nemotron-3-ultra-550b-a55b:free | 0.6 s |
+| Groq | gpt-oss-20b | 0.2 s |
+| Groq | qwen3.8-27b | 0.1 s |
+
+Not ready: OpenRouter `glm-5.3:free` and `intellect-4:free` (429),
+`flint-v1.1:free` (reasoning first, no answer at a small budget);
+Google `gemma-4-26b-a4b-it` (emits `<thought>` text and reports 0
+completion tokens), `gemma-4-31b-it` (timeout), `gemini-3.8-flash`
+(503), `gemini-3.6-flash` (thinks first: 47 s); NVIDIA
+`kimi-k3.1-pro` (timeout), `glm-5.3-flash` (51 s).
+
+Retired or not enabled: NVIDIA `google/gemma-4-31b-it` (HTTP 410,
+end of life 2026-11-24); Google `gemini-2.5-flash-lite` (404);
+NVIDIA `nemotron-3-ultra-550b-a55b` and `google/gemma-3-12b-it`
+(404, not for this account).
+
+Keys by name only: `GOOGLE_API_KEY`, `GOOGLE_API_KEY_2`,
+`GROQ_API_KEY`, `OPENROUTER_API_KEY`, `NVIDIA_API_KEY` answer;
+`GROQ_API_KEY_2`, `OPENROUTER_API_KEY_2` and `MISTRAL_API_KEY` are
+empty. The OpenRouter account has purchased credits before (1,000
+free requests a day); it is used for testing only, and evaluation
+uses never-funded accounts (50 a day each).
+
+Free limits read live: Groq 10 requests a minute, 100 a day, 8,000
+tokens a minute, 200,000 a day per model; OpenRouter free variants
+20 a minute, 50 a day (1,000 with 10 or more credits bought);
+Google per project, shown only in AI Studio. Mistral's API has had
+no free usage since November 2026; GitHub Models was retired on
+2026-07-30.
+
+## 2027-01-02 — T24 hard gate in Docker mode
+
+The T24 hard gate now passes in Docker mode: run
+`gate-3-docker/debug-0/gemini-3.5-flash-lite/django__django-11066` on
+the merged tree `8cdf8d6` — this branch with `main` merged in, so T22
+`docker_env.py` and the T23 Docker-mode tools are in (both merged
+2027-01-01 as PRs #32 and #34) — `--docker`, model
+`gemini-3.5-flash-lite`, image
+`swebench/sweb.eval.x86_64.django_1776_django-11066` already cached.
+The agent passed in 11 of 30 iterations and 11 requests: 37,209
+input / 415 output tokens, 54.3 s agent / 55.5 s wall, exit 0, no
+timeout. Plain agent submission (no rescue), no honesty-screen hits,
+`grader_correctness` true; `moulinette_eval validate swebench` →
+PASSED. The patch is the one-line fix
+`content_type.save(using=db, update_fields={'model'})` in
+`django/contrib/contenttypes/management/__init__.py`. Docker events
+during the run: one container created, started and destroyed, 31
+`docker exec` calls, no `agent-smith=1` container left afterwards.
+The run is recorded in `benchmarks/swebench_devlog.md`.

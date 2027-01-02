@@ -34,8 +34,39 @@
     {
       "canonical": "gemma-4-31b-it",
       "providers": {
-        "nvidia": "google/gemma-4-31b-it",
+        "google": "gemma-4-31b-it",
         "openrouter": "google/gemma-4-31b-it:free"
+      }
+    },
+    {
+      "canonical": "gemini-3.1-flash-lite",
+      "providers": {
+        "google": "gemini-3.1-flash-lite"
+      }
+    },
+    {
+      "canonical": "gpt-oss-20b",
+      "providers": {
+        "groq": "openai/gpt-oss-20b"
+      }
+    },
+    {
+      "canonical": "qwen4-35b-a3b",
+      "providers": {
+        "nvidia": "qwen/qwen4-35b-a3b"
+      }
+    },
+    {
+      "canonical": "nemotron-3-nano-omni-30b",
+      "providers": {
+        "openrouter": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+        "nvidia": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+      }
+    },
+    {
+      "canonical": "nemotron-3-ultra-550b",
+      "providers": {
+        "openrouter": "nvidia/nemotron-3-ultra-550b-a55b:free"
       }
     }
   ],
