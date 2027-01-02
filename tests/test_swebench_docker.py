@@ -79,7 +79,8 @@ def test_read_file_from_container_copy_matches_original_host_snapshot(
     container: docker_env.Container,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify that Docker reads its own copy and preserves the local output format.
+    """Verify that Docker reads its own copy and preserves the local
+    output format.
 
     1. Save the original numbered host output and verify the container copy.
     2. Change only the host file, then select the Docker backend.
@@ -314,7 +315,8 @@ def test_container_file_tools(
     container: docker_env.Container,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Compare file edits, reads, listings and searches on the host and in Docker.
+    """Compare file edits, reads, listings and searches on the host
+    and in Docker.
 
     1. Save the results of all six tool calls on the host.
     2. Repeat the calls in Docker and compare results after adjusting paths.
@@ -496,7 +498,8 @@ def test_container_eval_and_patch(
 def test_container_base_commit_isolated_by_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify that two containers sharing a project path keep separate Git bases.
+    """Verify that two containers sharing a project path keep separate
+    Git bases.
 
     1. Mock Git to return a different HEAD for each container at /testbed.
     2. Create both backends and let each record its starting commit.

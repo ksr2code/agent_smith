@@ -790,7 +790,8 @@ class DockerBackend:
 
         In "list" mode each line contains an absolute path.
         In "python" mode it contains [absolute path, full source text].
-        Raise ToolError if the scan fails, times out, or returns partial output.
+        Raise ToolError if the scan fails, times out, or returns
+        partial output.
         """
         # Keep directory patterns only ("build/", not "*.pyc").
         # Strip the final "/" because os.walk gives us names like "build".
@@ -817,7 +818,8 @@ class DockerBackend:
             yield record.group()
 
     def list_files(self, directory: str) -> list[str]:
-        """Return a sorted list of paths under directory, relative to the project.
+        """Return a sorted list of paths under directory,
+        relative to the project.
 
         "list" mode skips .git and lists files without reading their contents.
         For example, /testbed/pkg/core.py becomes pkg/core.py.
@@ -832,7 +834,8 @@ class DockerBackend:
         return sorted(paths)
 
     def iter_python_files(self) -> Iterator[tuple[str, str]]:
-        """Yield each Python file's absolute path and full text for code search.
+        """Yield each Python file's absolute path and full text
+        for code search.
 
         "python" mode skips .git and ignored directories. It reads regular
         .py files and skips files it cannot read or decode as UTF-8.
