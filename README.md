@@ -99,6 +99,18 @@ yourself for anything else; when it is unset, the bench harness uses
 exists first — enable one with e.g. `systemctl --user enable --now
 docker` or `podman.socket`.
 
+## Worker tests (T06 and T07)
+
+- `make sandbox-tests` runs `tests/test_worker_security.py` through the
+  parent process. Use `make sandbox-tests-linux` for Linux memory checks.
+- `T07_MBPP_TESTS=1 uv run pytest -q tests/test_worker_compatibility.py`
+  checks Python sequence methods and 20 local training and fewshot solutions.
+  Set `MOULINETTE_DIR` as described above. Without the opt-in flag only the
+  sequence example runs in this file.
+
+See [Worker verification](docs/worker-verification.md) for the full test
+list, Linux commands and results on both platforms.
+
 ## Benchmarks (MBPP)
 
 ```bash
