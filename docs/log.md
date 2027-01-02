@@ -296,3 +296,73 @@ PASSED. The patch is the one-line fix
 during the run: one container created, started and destroyed, 31
 `docker exec` calls, no `agent-smith=1` container left afterwards.
 The run is recorded in `benchmarks/swebench_devlog.md`.
+
+## 2027-01-02 — T25 tuning in Docker mode
+
+The T25 tuning runs went through in Docker mode on tree `7e83fa4`
+(= `main`, which carries T22 `docker_env.py` and the T23 Docker-mode
+tools): `--docker`, model `gemini-3.5-flash-lite`, clean tree, images
+cached, every run graded with `moulinette_eval validate swebench`.
+Docker mode is the evaluation mode. Acceptance for the pool is ≥4/6
+within limits, reproducible on a re-draw: draw 1 passes 6/6, the
+re-draw passes 5/6. Four hold-outs were recorded with their real
+outcomes, two of them pass. The runs are recorded in
+`benchmarks/swebench_devlog.md` under the labels `tune-3-docker`
+(pool-0, seed 0), `tune-4-docker` (pool-1, seed 1) and
+`holdout-1-docker` (holdout-0, seed 0).
+
+Pool, draw 1 vs draw 2 (outcome, iterations, wall):
+
+| instance | draw 1 | draw 2 |
+|---|---|---|
+| django__django-11066 | pass, 9 it, 48.7 s | pass, 7 it, 32.5 s |
+| pydata__xarray-4629 | pass, 7 it, 33.2 s | pass, 10 it, 46.8 s |
+| scikit-learn__scikit-learn-13439 | pass, 19 it, 154.5 s | pass, 22 it, 102.3 s |
+| sympy__sympy-13480 | pass, 9 it, 54.6 s | pass, 11 it, 49.9 s |
+| sympy__sympy-14711 | pass, 27 it, 200.5 s | budget, 30/30 it, 151.8 s |
+| sympy__sympy-18189 | pass, 10 it, 65.2 s | pass, 11 it, 95.2 s |
+
+Draw 1 totals 283,326 input / 2,627 output tokens and 557 s, all six
+submissions plain agent, no retries, honesty screen clean. It is the
+first Docker-mode run of `scikit-learn__scikit-learn-13439`, which
+compiled extensions had kept out of local mode. `sympy__sympy-14711`,
+open in local mode since 2026-12-28, passes in Docker mode because the
+sandbox runs the image's Python 3.9 and the checkout imports. On the
+re-draw the same instance hits the iteration limit without a single
+`edit_file` call: bare code went into the sandbox at steps 20, 25 and
+29, steps 15–16 were empty turns, and 8 of the `run_command` steps
+include the test-runner hunt — no patch existed, submission `none`.
+
+Hold-outs (outcome, iterations, wall, submission):
+
+| instance | outcome | iterations | wall | submission |
+|---|---|---|---|---|
+| django__django-14493 | pass | 30/30 | 144.6 s | rescue |
+| scikit-learn__scikit-learn-14141 | pass | 27/30 | 143.1 s | agent |
+| django__django-14315 | budget | 30/30 | 143.5 s | rescue |
+| psf__requests-1766 | logic | 22 | 137.9 s | agent |
+
+`django__django-14493` passes through the rescue: the budget ran out
+and the rescued partial patch passed the grader.
+`django__django-14315` ends in budget with 17 `read_file` calls, and
+its rescued partial patch (561 characters) fails the grader.
+`psf__requests-1766` submits a plain patch the grader rejects (logic).
+
+Hand metrics on the draw-1 traces: `run_tests()` is used in 0/6
+traces; `run_command` steps spent finding a test runner: 3, 2, 6, 0,
+6, 4 (21 total); empty turns: 1, 0, 4, 0, 3, 1; first read → first
+edit of the patched file: 3→7, 2→5, 6→16, 2→5, 5→23, 2→7;
+iterations between the first green test run after the edit and
+`final_answer`: 1, 1, 2, 2, 3, 2 — the plan's 0–1 target is met in
+2 of 6, the extra steps being a standalone `get_patch` and one more
+check.
+
+Failure categories seen: exploration waste (empty turns, the
+test-runner hunt, `django__django-14315`); budget overrun with bare
+code instead of `edit_file` (`sympy__sympy-14711`, draw 2); logic
+(`psf__requests-1766`).
+
+Budget ledger after these runs: 56/120 runs; phase tune 25/35, gate
+3/5, matrix 28/45. The prompt is unchanged — it is the final prompt;
+the levers (steer to `run_tests()`, no bare code) are documented
+follow-ups, not applied.
