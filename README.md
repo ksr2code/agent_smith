@@ -120,3 +120,42 @@ task runs (`--max-total-runs`, default 120). One batch, or one manual
 `ledger` update, runs at a time per artifacts directory; a second is
 refused while `.batch.lock` is held. Tune on the `train` split;
 `test` requires a clean tree (`--allow-dirty` overrides).
+
+## System architecture
+
+### SWE-bench in Docker: who starts each process?
+
+Each box is a process on the host. Arrows point from parent to child.
+**① starts ② and ③. Only ③ starts ④ for this file write.**
+
+```mermaid
+flowchart TD
+    A["① Agent main process<br/>Main thread runs the agent loop<br/>Reader thread receives messages from ②<br/>MCP client thread talks to ③"]
+    B["② Sandbox Worker<br/>Runs the model's Python code"]
+    C["③ MCP tool server<br/>Reader 1 reads stdout from ④<br/>Reader 2 reads stderr from ④<br/>Writer sends file contents to ④ via stdin"]
+    D["④ Docker CLI<br/>Runs docker exec for this write"]
+    A -->|starts| B
+    A -->|starts| C
+    C -->|starts via Popen| D
+    classDef agent fill:#dbeafe,stroke:#2563eb,color:#172554
+    classDef worker fill:#f1f5f9,stroke:#64748b,color:#0f172a
+    classDef server fill:#dcfce7,stroke:#16a34a,color:#14532d
+    classDef cli fill:#ffedd5,stroke:#ea580c,color:#7c2d12
+    class A agent
+    class B worker
+    class C server
+    class D cli
+```
+
+**Write request** — ② asks ① to call a tool. ① sends the request to ③ over MCP.
+③ starts ④ to run a Python script in the existing container.
+
+**Result** — ③ reads the output from ④ and replies to ①. The tool call
+returns in ②, and the model's Python code continues.
+
+| Process | Direct parent | Code |
+| --- | --- | --- |
+| ① Agent | Entry point | [Worker reader](sandbox/process.py#L192) · [MCP client thread](mcp_client/manager.py#L52) |
+| ② Sandbox Worker | ① Agent | [Start Worker](sandbox/process.py#L179) · [Send tool request](sandbox/worker_protocol.py#L132) |
+| ③ MCP tool server | ① Agent | [Start server](mcp_client/manager.py#L370) · [Prepare write](mcp_tools_swebench.py#L756) · [Two readers](mcp_tools_swebench.py#L403) · [Writer](mcp_tools_swebench.py#L428) |
+| ④ Docker CLI | ③ MCP tool server | [Start CLI with Popen](mcp_tools_swebench.py#L386) |

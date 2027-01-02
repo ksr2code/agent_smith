@@ -370,7 +370,18 @@ def _spawn_and_capture(
     docker_deadline: float | None = None,
     stdout_limit: int | None = None,
 ) -> CommandResult:
-    """Spawn in BYTES mode; capture with bounded, threaded drains."""
+    """Start the command, send its input, and collect its output.
+
+    Start -> launch a child process on the host. For a container command,
+    the child is Docker CLI, which runs the command inside the container.
+    Input -> if provided, send UTF-8 bytes to the child's stdin.
+    Output -> read stdout and stderr separately, with a byte limit for each.
+    Return -> exit code, output text, bytes dropped, and whether a reader
+    was still running when we stopped waiting.
+
+    On timeout, raise CommandTimeout with the output read so far.
+    Raise ToolError if the process cannot start or strict decoding fails.
+    """
     try:
         proc = subprocess.Popen(
             args,
@@ -518,6 +529,7 @@ for parent, dirs, names in os.walk(directory, followlinks=False):
     if ".git" in dirs:
         dirs.remove(".git")
     if mode == "python":
+        # Skip directories that match any ignore pattern (e.g. build*).
         dirs[:] = [d for d in dirs if not any(
             fnmatch.fnmatch(d, pattern) for pattern in ignored
         )]
@@ -744,24 +756,28 @@ class DockerBackend:
     def write_text(self, display: str, text: str) -> None:
         """Write UTF-8 bytes from stdin to a new or existing regular file.
 
-        Reject paths outside the project and special files before writing.
-        Raise ToolError if the container cannot finish the write.
+        Raise ToolError if the normalized path is outside the project or
+        the target is a directory, named pipe, device, or other existing
+        object that is not a regular file.
+        Raise ToolError if the write fails or times out.
         """
         path = self.confine(display)
         if self._test("-e", path) and not self._test("-f", path):
             raise ToolError(f"not a regular file: {path}")
-        # Keep quotes, dollar signs and line endings exactly as supplied.
         script = (
             "import sys\n"
             "from pathlib import Path\n"
             "Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())"
         )
         try:
+            # -I ignores PYTHON* settings and the user site-packages directory.
+            # -S skips the automatic import of site at startup.
+            # -c runs the script above. It reads the path from sys.argv[1].
             result = self.run(
                 ["python3", "-I", "-S", "-c", script, path],
-                ".",
-                text,
-                COMMAND_TIMEOUT_S,
+                ".",  # Run from the container's project root.
+                text,  # stdin receives the full edited file from edit_file().
+                COMMAND_TIMEOUT_S,  # Time limit in seconds.
             )
         except CommandTimeout as exc:
             raise ToolError(f"write timed out: {path}") from exc
@@ -769,7 +785,14 @@ class DockerBackend:
             raise ToolError(f"cannot write {path}: {result.stderr.strip()}")
 
     def _scan_files(self, directory: str, mode: str) -> Iterator[str]:
-        """Run one timed scan. Never parse truncated JSON as a full result."""
+        """Run one scan in the container and yield one JSON line per file.
+
+        In "list" mode each line contains an absolute path.
+        In "python" mode it contains [absolute path, full source text].
+        Raise ToolError if the scan fails, times out, or returns partial output.
+        """
+        # Keep directory patterns only ("build/", not "*.pyc").
+        # Strip the final "/" because os.walk gives us names like "build".
         ignored = [p[:-1] for p in PATCH_IGNORE if p.endswith("/")]
         argv = ["python3", "-I", "-S", "-c", _SCAN_FILES, directory, mode]
         try:
@@ -793,7 +816,12 @@ class DockerBackend:
             yield record.group()
 
     def list_files(self, directory: str) -> list[str]:
-        """Return sorted project-relative paths, excluding .git entries."""
+        """Return a sorted list of paths under directory, relative to the project.
+
+        "list" mode skips .git and lists files without reading their contents.
+        For example, /testbed/pkg/core.py becomes pkg/core.py.
+        Raise ToolError if the path escapes the project or the scan fails.
+        """
         directory = self.confine(directory)
         paths = []
         for record in self._scan_files(directory, "list"):
@@ -803,10 +831,12 @@ class DockerBackend:
         return sorted(paths)
 
     def iter_python_files(self) -> Iterator[tuple[str, str]]:
-        """Yield each searchable Python file's absolute path and UTF-8 text.
+        """Yield each Python file's absolute path and full text for code search.
 
-        Skip ignored paths, non-regular files and unreadable source files.
-        The host tools use the same search and formatting rules in both modes.
+        "python" mode skips .git and ignored directories. It reads regular
+        .py files and skips files it cannot read or decode as UTF-8.
+        Decode each JSON line into a (path, text) pair and skip ignored paths.
+        Raise ToolError if the scan fails.
         """
         for record in self._scan_files(self.root, "python"):
             path, text = json.loads(record)
@@ -814,13 +844,28 @@ class DockerBackend:
                 yield path, text
 
     def is_repo_top_level(self) -> bool:
-        """Check that Git found the project itself and not a parent repo."""
+        """Return True only if Git reports self.root as the repository root.
+
+        TESTBED_PATH sets the project directory (self.root). Git can find
+        a repository in a parent directory, so a successful command alone
+        is not enough. Compare the path Git prints to stdout with self.root.
+
+        For self.root = /testbed/pkg:
+        - Git prints /testbed/pkg -> True. The project is the repo root.
+        - Git prints /testbed -> False. The repo starts one level above.
+
+        Return False if Git fails or the command times out.
+        """
         try:
             result = self.run(
-                ["git", "rev-parse", "--show-toplevel"],
-                ".",
-                None,
-                COMMAND_TIMEOUT_S,
+                [
+                    "git",  # Run Git inside the container.
+                    "rev-parse",  # Ask Git about the current repository.
+                    "--show-toplevel",  # Print its absolute root path.
+                ],
+                ".",  # run() calls confine(".") -> self.root (e.g. /testbed).
+                None,  # Send no input to Git via stdin.
+                COMMAND_TIMEOUT_S,  # Limit this Git command to 120 seconds.
             )
         except (CommandTimeout, ToolError):
             return False
@@ -829,9 +874,14 @@ class DockerBackend:
         )
 
     def base_commit(self) -> str | None:
-        """Remember the first HEAD for this container and project directory.
+        """Return the starting Git commit used by get_patch().
 
-        Cache an empty repository as None. Retry failed checks next time.
+        Use the first confirmed result for each container ID and project path:
+        - HEAD points to a commit -> save and return its ID. Later commits
+          do not change which version get_patch() compares against.
+        - No commit yet -> save None and return None. Skip future checks.
+        - Check failed -> return None without saving it. Try again on
+          the next call.
         """
         key = (self.container_id, self.root)
         with _BASE_COMMIT_LOCK:
@@ -841,10 +891,16 @@ class DockerBackend:
             return None
         try:
             result = self.run(
-                ["git", "rev-parse", "--verify", "--quiet", "HEAD"],
-                ".",
-                None,
-                COMMAND_TIMEOUT_S,
+                [
+                    "git",  # Run Git inside the container.
+                    "rev-parse",  # Look up the ID for a Git revision.
+                    "--verify",  # Require one valid revision.
+                    "--quiet",  # Suppress errors for an unknown revision.
+                    "HEAD",  # The current commit. Its ID goes to stdout.
+                ],
+                ".",  # run() calls confine(".") -> self.root (e.g. /testbed).
+                None,  # Send no input to Git via stdin.
+                COMMAND_TIMEOUT_S,  # Limit this Git command to 120 seconds.
             )
         except (CommandTimeout, ToolError):
             return None
@@ -856,6 +912,10 @@ class DockerBackend:
         else:
             return None
         with _BASE_COMMIT_LOCK:
+            # The normal tool flow calls this one at a time.
+            # Guard against concurrent calls while Git runs outside the lock.
+            # If another caller saved a value first, keep and return it.
+            # Otherwise, store and return base (a commit ID or None).
             return _DOCKER_BASES.setdefault(key, base)
 
 

@@ -61,7 +61,13 @@ def container(project: Path) -> Iterator[docker_env.Container]:
 def test_read_file_returns_numbered_lines_from_original_host_file(
     project: Path,
 ) -> None:
-    """With AGENT_CONTAINER unset, read the local file with line numbers."""
+    """Read a local Python file with the same line numbers used by Docker.
+
+    1. Use the temporary host project with AGENT_CONTAINER unset.
+    2. Read core.py and check that both source lines include their numbers.
+    """
+    # 1. The project fixture selects the host backend and creates core.py.
+    # 2. Check the exact text and line numbers returned by read_file().
     assert read_file("pkg/core.py") == "1: def add(a, b):\n2:     return a + b"
 
 
@@ -71,24 +77,30 @@ def test_read_file_from_container_copy_matches_original_host_snapshot(
     container: docker_env.Container,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Compare the container copy with the original host output."""
-    # Pytest gives this test and the container fixture the same project path.
-    # A and C are paths. B is the saved, line-numbered text from A.
+    """Verify that Docker reads its own copy and preserves the local output format.
+
+    1. Save the original numbered host output and verify the container copy.
+    2. Change only the host file, then select the Docker backend.
+    3. Compare the Docker output with the saved host output and check
+       errors for a missing file and a directory.
+    """
+    # 1. Save the host output and verify the container copy before editing.
     original_host_file = project / "pkg" / "core.py"
     original_host_snapshot = read_file("pkg/core.py")
     container_copy = "/testbed/pkg/core.py"
 
-    # Check that C starts with the same contents as A.
     assert container.exec(["cat", container_copy]) == (
         original_host_file.read_text(encoding="utf-8").strip()
     )
-    # Change A. The saved text (B) and container copy (C) stay the same.
+    # 2. Edit the host file and direct read_file() to the container.
     original_host_file.write_text("changed on the host\n", encoding="utf-8")
     monkeypatch.setenv("AGENT_CONTAINER", container.id)
     monkeypatch.setenv("TESTBED_PATH", "/testbed")
+    # 3. The container still returns the original numbered text.
     container_copy_output = read_file("pkg/core.py")
     assert container_copy_output == original_host_snapshot
 
+    # Still in step 3, check that invalid read targets report errors.
     with pytest.raises(tools.ToolError) as missing:
         read_file("missing.py")
     assert str(missing.value) == (
@@ -114,11 +126,11 @@ def test_missing_file_matches_local_error(
 
 
 def test_container_paths(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Check three path scenarios with mocked Docker commands.
+    """Check Docker project paths with a mock that records directory checks.
 
-    1. Check that /testbed is a directory in box-a.
-    2. Normalize project paths, make them relative, and reject escapes.
-    3. Check /missing in box-b and raise ToolError for the missing root.
+    1. Select box-a and verify the exact command used to check /testbed.
+    2. Check path normalization, relative paths and escape errors.
+    3. Switch to box-b and verify that a missing root raises ToolError.
     """
     monkeypatch.setattr(
         tools.DockerBackend, "base_commit", Mock(return_value=None)
@@ -266,11 +278,12 @@ def test_container_command_output(
 
 @real
 def test_container_command_timeout(container: docker_env.Container) -> None:
-    """Check that a timeout stops a real command and keeps its output.
+    """Verify that a timeout stops a real command and preserves partial output.
 
-    1. Give the command 0.5 seconds to print, sleep, and create a file.
-    2. Expect CommandTimeout with the output it printed before stopping.
-    3. Check that the file is still absent after the planned write time.
+    1. Give the command 0.5 seconds. It prints before a 2-second sleep and
+       would create a file afterward.
+    2. Expect CommandTimeout with stdout and the replaced invalid stderr byte.
+    3. Wait past the planned write time and verify the file is absent.
     """
     backend = tools.DockerBackend(container.id, "/testbed")
     # 1. Test run_shell() with a command that lasts longer than 0.5 s.
@@ -299,11 +312,12 @@ def test_container_file_tools(
     container: docker_env.Container,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Compare file edits, listings and searches on the host and in Docker.
+    """Compare file edits, reads, listings and searches on the host and in Docker.
 
-    1. Run the same edit and searches on both copies.
-    2. Compare results after accounting for the different project roots.
-    3. Check that later Docker writes leave the host copy alone.
+    1. Save the results of all six tool calls on the host.
+    2. Repeat the calls in Docker and compare results after adjusting paths.
+    3. Verify that a Docker write preserves the input and leaves the host
+       file alone. Also reject writes outside the project or to a directory.
     """
 
     def exercise() -> list[str]:
@@ -338,6 +352,7 @@ def test_container_file_tools(
     backend.write_text("pkg/core.py", text)
     assert backend.read_text("pkg/core.py") == text
     assert "a - b" in (package / "core.py").read_text(encoding="utf-8")
+    # Still in step 3, check that invalid write targets raise ToolError.
     with pytest.raises(tools.ToolError, match="escapes"):
         backend.write_text("../outside", text)
     with pytest.raises(tools.ToolError, match="regular file"):
@@ -347,7 +362,11 @@ def test_container_file_tools(
 def test_one_docker_call_reads_all_python_files(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Read two source files in one call and report a failed scan."""
+    """Check the batch scan command and its results with a mock.
+
+    1. Get both files from one Docker call and verify the scan timeout.
+    2. Raise ToolError if the command reports a failed scan.
+    """
     monkeypatch.setattr(
         tools.DockerBackend, "base_commit", Mock(return_value=None)
     )
@@ -356,6 +375,7 @@ def test_one_docker_call_reads_all_python_files(
     records = '["/testbed/a.py", "a = 1"]\n["/testbed/b.py", "b = 2"]\n'
     scan = Mock(return_value=tools.CommandResult(0, records, "", 0, False))
     monkeypatch.setattr(tools, "_spawn_and_capture", scan)
+    # 1. Read both files with one timed Docker command.
     assert list(backend.iter_python_files()) == [
         ("/testbed/a.py", "a = 1"),
         ("/testbed/b.py", "b = 2"),
@@ -365,7 +385,7 @@ def test_one_docker_call_reads_all_python_files(
     assert command[5:11] == ["timeout", "-s", "KILL", "--", "30", "python3"]
     assert tools._SCAN_FILES in command
 
-    # A failed scan must not look like a project with no Python files.
+    # 2. Report a failed scan as an error.
     scan.return_value = tools.CommandResult(1, "", "scan failed", 0, False)
     with pytest.raises(tools.ToolError, match="scan failed"):
         list(backend.iter_python_files())
@@ -420,11 +440,13 @@ def test_container_eval_and_patch(
     container: docker_env.Container,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Compare the same evaluation and Git patch on the host and in Docker.
+    """Compare evaluation output and the Git patch between the host and Docker.
 
-    1. Pin the starting commit before editing a tracked file.
-    2. Run the evaluation script against the edit.
-    3. Include both a later commit and an untracked file in the patch.
+    1. Commit the original source and confirm that the patch is empty.
+    2. Edit the source and verify that the evaluation script sees the edit.
+    3. Commit the edit, add an untracked file and check that both changes
+       appear in the patch against the original commit.
+    4. Run the same sequence in Docker and compare the report and patch.
     """
     script = project.parent / (project.name + "-eval.sh")
     script.write_text("grep 'return a - b' pkg/core.py\n", encoding="utf-8")
@@ -445,19 +467,23 @@ def test_container_eval_and_patch(
             result = backend.run([*argv, *args], ".", None, 10)
             assert result.exit_code == 0, result.stderr
 
+        # 1. Create the starting commit and confirm there are no changes.
         git("init", "-q")
         git("add", "pkg")
         git("commit", "-qm", "base")
         assert tools.get_patch() == "No changes detected"
+        # 2. Edit the tracked file and run the evaluation script.
         tools.edit_file("pkg/core.py", "a + b", "a - b")
         report = tools.run_tests()
         assert "Exit code: 0" in report and "return a - b" in report
+        # 3. Require both the committed edit and the untracked file.
         git("commit", "-qam", "edit")
         backend.write_text(backend.confine("new file.py"), "value = 1\n")
         patch = tools.get_patch()
         assert "+    return a - b" in patch and "+value = 1" in patch
         return report, patch
 
+    # 4. Compare the full host report and patch with the Docker results.
     host = exercise()
     monkeypatch.setenv("AGENT_CONTAINER", container.id)
     monkeypatch.setenv("TESTBED_PATH", "/testbed")
@@ -468,7 +494,13 @@ def test_container_eval_and_patch(
 def test_container_base_commit_isolated_by_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Keep distinct starting commits for two containers using /testbed."""
+    """Verify that two containers sharing a project path keep separate Git bases.
+
+    1. Mock Git to return a different HEAD for each container at /testbed.
+    2. Create both backends and let each record its starting commit.
+    3. Read both bases again and verify that Git ran only once per backend.
+    """
+    # 1. Start with an empty cache and give each container its own HEAD.
     monkeypatch.setattr(tools, "_DOCKER_BASES", {})
     monkeypatch.setattr(tools.DockerBackend, "is_dir", Mock(return_value=True))
     monkeypatch.setattr(
@@ -481,8 +513,10 @@ def test_container_base_commit_isolated_by_id(
         ]
     )
     monkeypatch.setattr(tools.DockerBackend, "run", run)
+    # 2. Both backends use /testbed but have different container IDs.
     first = tools.DockerBackend("box-a", "/testbed")
     second = tools.DockerBackend("box-b", "/testbed")
+    # 3. Read the cached bases without running Git again.
     assert first.base_commit() == "first"
     assert second.base_commit() == "second"
     assert run.call_count == 2
@@ -492,18 +526,26 @@ def test_container_base_commit_isolated_by_id(
 def test_container_patch_requires_project_root(
     container: docker_env.Container, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Reject a nested project and include new files in an empty repository."""
+    """Check patch generation in a Docker Git repository with no commits.
+
+    1. Set the project path to /testbed/pkg and expect a repository-root
+       error because Git finds the parent repository at /testbed.
+    2. Set the project path to /testbed and check that the patch includes
+       the existing source as an addition against Git's empty tree.
+    3. Check that the generated file under build/ is excluded.
+    """
     monkeypatch.setenv("AGENT_CONTAINER", container.id)
     container.exec(["git", "init", "-q", "/testbed"])
 
-    # Git can find the parent repository from pkg. Reject that parent.
+    # 1. Reject pkg because Git reports /testbed as the repository root.
     monkeypatch.setenv("TESTBED_PATH", "/testbed/pkg")
     with pytest.raises(tools.ToolError, match="repository root"):
         tools.get_patch()
 
-    # With no initial commit, compare the project against the empty tree.
+    # 2. At the repository root, compare the source against the empty tree.
     monkeypatch.setenv("TESTBED_PATH", "/testbed")
     tools.run_command("mkdir build && touch build/generated.py")
     patch = tools.get_patch()
     assert "+def add(a, b):" in patch
+    # 3. Exclude the generated file in the ignored build directory.
     assert "generated.py" not in patch
