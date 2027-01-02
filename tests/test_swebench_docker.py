@@ -1,4 +1,6 @@
-"""T23 tests for identical SWE-bench tool output on the host and in Docker."""
+"""T23 tests for identical SWE-bench tool output on the host and in Docker.
+T23 L811-824 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 import os
 import subprocess

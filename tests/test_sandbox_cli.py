@@ -1,4 +1,6 @@
-"""The tests start the CLI and check its output and Worker cleanup."""
+"""The tests start the CLI and check its output and Worker cleanup.
+T09 L463-469 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 import os
 import select

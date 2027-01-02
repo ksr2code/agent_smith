@@ -1,4 +1,6 @@
-"""The tests run Worker attribute and format checks in the test process."""
+"""The tests run Worker attribute and format checks in the test process.
+T07 L370-386 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 from types import CodeType, ModuleType, SimpleNamespace
 

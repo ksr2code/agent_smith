@@ -1,4 +1,6 @@
-"""Read-only module access for the worker."""
+"""Read-only module access for the worker.
+T07 L364-369 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 from collections.abc import Callable
 from types import ModuleType

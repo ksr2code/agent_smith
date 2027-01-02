@@ -1,4 +1,6 @@
-"""Worker side of the JSON Lines protocol in docs/protocol.md, section 4."""
+"""Worker side of the JSON Lines protocol in docs/protocol.md, section 4.
+T07 L397-403 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 import json
 import sys

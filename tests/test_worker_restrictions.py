@@ -1,4 +1,6 @@
-"""The tests check how the Worker restricts and runs user code."""
+"""The tests check how the Worker restricts and runs user code.
+T07 L387-395 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 import builtins
 import resource

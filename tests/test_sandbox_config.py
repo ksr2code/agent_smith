@@ -1,4 +1,6 @@
-"""The tests check the settings the parent loads for the Worker."""
+"""The tests check the settings the parent loads for the Worker.
+T07 L319-327 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 import json
 from pathlib import Path

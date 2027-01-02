@@ -1,6 +1,7 @@
 """SWE-bench MCP tools (T10): the FastMCP server "swebench-tools".
 Thin tools over the Backend Protocol I/O seam (ADR-0009); stdio by
 default, "http" serves streamable HTTP.
+T23 L811-824 | docs/planning/IMPLEMENTATION_PLAN.md
 """
 
 import ast

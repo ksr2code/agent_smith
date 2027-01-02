@@ -1,4 +1,6 @@
-"""T07 attribute checks for worker code, including string templates."""
+"""T07 attribute checks for worker code, including string templates.
+T07 L370-386 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 import _string  # type: ignore[import-not-found]
 import ast

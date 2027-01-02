@@ -1,4 +1,6 @@
-"""The tests check which module attributes the proxy lets user code read."""
+"""The tests check which module attributes the proxy lets user code read.
+T07 L364-369 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 import math
 from types import ModuleType

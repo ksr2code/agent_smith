@@ -1,4 +1,6 @@
-"""Shared tool names, arguments and replies for the worker and MCP client."""
+"""Shared tool names, arguments and replies for the worker and MCP client.
+T07 L404-407 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 import keyword
 import re

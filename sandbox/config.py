@@ -1,4 +1,6 @@
-"""The parent loads the sandbox settings before starting the Worker."""
+"""The parent loads the sandbox settings before starting the Worker.
+T07 L319-327 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 import json
 from pathlib import Path

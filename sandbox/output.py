@@ -1,4 +1,6 @@
-"""Keep worker results and partial output within the same character limit."""
+"""Keep worker results and partial output within the same character limit.
+T08 L450-453 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 OUTPUT_CAP = 10_000
 # Far above any legitimate patch, far below the channel's 16 MiB lines.

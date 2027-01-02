@@ -1,4 +1,6 @@
-"""The tests exchange JSON Lines messages directly with the Worker."""
+"""The tests exchange JSON Lines messages directly with the Worker.
+T07 L397-403 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 import json
 import os

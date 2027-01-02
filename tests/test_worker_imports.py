@@ -1,4 +1,6 @@
-"""The tests check how the Worker handles standard-library imports."""
+"""The tests check how the Worker handles standard-library imports.
+T07 L357-363 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 import builtins
 import collections.abc

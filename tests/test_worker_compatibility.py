@@ -1,4 +1,6 @@
-"""Run ordinary Python idioms and optional MBPP examples in fresh Workers."""
+"""Run ordinary Python idioms and optional MBPP examples in fresh Workers.
+T07 L408-410 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 import json
 import os

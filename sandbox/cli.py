@@ -1,4 +1,6 @@
-"""The CLI starts a Worker and runs Python code entered by the user."""
+"""The CLI starts a Worker and runs Python code entered by the user.
+T09 L463-469 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 import argparse
 import codeop

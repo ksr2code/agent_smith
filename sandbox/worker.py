@@ -1,4 +1,6 @@
-"""Import rules, restricted builtins and resource limits for the worker."""
+"""Import rules, restricted builtins and resource limits for the worker.
+T07 L357-363, L387-403 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 import builtins
 import os

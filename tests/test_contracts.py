@@ -1,4 +1,6 @@
-"""The tests check the tool data the parent and Worker share."""
+"""The tests check the tool data the parent and Worker share.
+T07 L404-407 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 import pytest
 from pydantic import ValidationError

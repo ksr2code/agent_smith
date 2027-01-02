@@ -1,4 +1,6 @@
-"""T22 lifecycle tests. Real Docker tests use only their own container IDs."""
+"""T22 lifecycle tests. Real Docker tests use only their own container IDs.
+T22 L783-807 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 import os
 import select

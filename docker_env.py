@@ -1,4 +1,6 @@
-"""Manage short-lived SWE-bench containers from the host agent."""
+"""Manage short-lived SWE-bench containers from the host agent.
+T22 L783-803 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 import argparse
 import atexit

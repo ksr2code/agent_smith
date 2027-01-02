@@ -1,4 +1,6 @@
-"""The parent process manages the sandbox Worker."""
+"""The parent process manages the sandbox Worker.
+T08 L418-448 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 import json
 import os

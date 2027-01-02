@@ -1,4 +1,6 @@
-"""Access rules for code running in the sandbox worker."""
+"""Access rules for code running in the sandbox worker.
+T07 L329-354 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 from typing import Final
 

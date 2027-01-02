@@ -1,4 +1,6 @@
-"""The tests exercise how the parent starts, uses and stops a Worker."""
+"""The tests exercise how the parent starts, uses and stops a Worker.
+T08 L433-459 | docs/planning/IMPLEMENTATION_PLAN.md
+"""
 
 import os
 import signal
